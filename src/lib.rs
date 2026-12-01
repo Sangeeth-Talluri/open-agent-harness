@@ -19,6 +19,10 @@
 //! - [`verify`] — honest checks, canary self-test, revert test.
 //! - [`config`] — `oah.toml`.
 //! - [`pricing`] — the model price table (unknown stays unknown).
+//! - [`memory`] — JSONL memory store: episodic records of finished
+//!   runs, token-overlap recall before planning.
+//! - [`graph`] — JSONL knowledge graph (Agent Graph paper schema):
+//!   deterministic trace extraction + the three invariants.
 
 pub mod agent;
 pub mod auth;
@@ -35,3 +39,5 @@ pub mod trace;
 pub mod types;
 pub mod verify;
 pub mod economics;
+pub mod memory;
+pub mod graph;
