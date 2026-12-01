@@ -410,6 +410,24 @@ impl EvalRunner {
         }
     }
 
+    /// Honest-cost rule, applied at the verdict layer: when the trace
+    /// itself says its cost is unknown (`meta.cost_unknown`), no
+    /// per-resolved dollar figure is reported, even if `oae` printed
+    /// one — `oae` prices models from its own table and reports $0
+    /// for models it does not know, which would present an unknown
+    /// cost as free. Unknown stays unknown.
+    fn apply_cost_unknown(&self, mut verdict: EvalVerdict, trace: &Trace) -> EvalVerdict {
+        let cost_unknown = trace
+            .meta
+            .get("cost_unknown")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if cost_unknown {
+            verdict.dollars_per_resolved = None;
+        }
+        verdict
+    }
+
     /// Grade one trace against its own synthesised one-case dataset
     /// (see module docs): trajectory evaluators only, no expected
     /// answer. For a real dataset, use [`EvalRunner::run_with_dataset`].
@@ -515,7 +533,7 @@ impl EvalRunner {
             },
         };
         std::fs::remove_dir_all(&workdir).ok();
-        verdict
+        self.apply_cost_unknown(verdict, trace)
     }
 }
 
@@ -662,6 +680,30 @@ mod tests {
             README_OUTPUT.to_string(),
         );
         assert!(!v2.passed, "default bar is all cases resolved");
+    }
+
+    #[test]
+    fn unknown_trace_cost_clears_dollars_per_resolved() {
+        // oae prices unknown models at $0; the harness must not
+        // present that as a real per-resolved figure.
+        let runner = EvalRunner::new(EvaluatorLocation::NotFound);
+        let verdict = EvalVerdict {
+            resolved: 1,
+            total: 1,
+            dollars_per_resolved: Some(0.01),
+            passed: true,
+            raw_output: REAL_PASS_OUTPUT.to_string(),
+            evaluator: "test".to_string(),
+        };
+        let mut b = TraceBuilder::new("t-unknown", "fake-1");
+        b.push(Span::new("tool", "bash"));
+        let unknown = b.finish("completed", json!("done"), true);
+        let cleared = runner.apply_cost_unknown(verdict.clone(), &unknown);
+        assert_eq!(cleared.dollars_per_resolved, None);
+        assert!(cleared.passed, "only the dollar figure is cleared, not the grade");
+        let known = sample_trace();
+        let kept = runner.apply_cost_unknown(verdict, &known);
+        assert_eq!(kept.dollars_per_resolved, Some(0.01));
     }
 
     #[test]

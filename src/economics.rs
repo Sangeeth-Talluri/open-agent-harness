@@ -165,7 +165,7 @@ impl SpendLedger {
     }
 
     /// Human-readable spend line for step boundaries and the end of
-    /// a run, e.g. `"$0.0123 spent / $0.50 budget (2.5%)"`.
+    /// a run, e.g. `"$0.0123 spent / $0.5000 budget (2.5%)"`.
     ///
     /// When the total cost is unknown the line says so instead of
     /// printing a number; when no budget is set it says that too.
@@ -181,7 +181,7 @@ impl SpendLedger {
                     (Some(c), true) => format!(" ({:.1}%)", c / b * 100.0),
                     _ => String::new(),
                 };
-                format!("{spent_s} spent / ${b:.2} budget{pct}")
+                format!("{spent_s} spent / ${b:.4} budget{pct}")
             }
             None => format!("{spent_s} spent / no budget set"),
         }
@@ -632,7 +632,7 @@ mod tests {
         // 0.003 / 0.50 = 0.6%
         assert_eq!(
             l.spent_vs_budget(Some(0.50)),
-            "$0.0030 spent / $0.50 budget (0.6%)"
+            "$0.0030 spent / $0.5000 budget (0.6%)"
         );
         assert_eq!(l.spent_vs_budget(None), "$0.0030 spent / no budget set");
     }
@@ -643,7 +643,7 @@ mod tests {
         l.record(entry(None, 10, 10));
         assert_eq!(
             l.spent_vs_budget(Some(0.50)),
-            "cost unknown spent / $0.50 budget"
+            "cost unknown spent / $0.5000 budget"
         );
         assert_eq!(
             l.spent_vs_budget(None),
@@ -656,7 +656,7 @@ mod tests {
         let l = known_ledger();
         assert_eq!(
             l.spent_vs_budget(Some(0.0)),
-            "$0.0030 spent / $0.00 budget"
+            "$0.0030 spent / $0.0000 budget"
         );
     }
 

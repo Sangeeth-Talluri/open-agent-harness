@@ -129,6 +129,43 @@ child run with its own step cap and a **smaller context cap**
 (default 100k vs the parent's 200k), a max depth of 1 by default, and a
 trace that nests inside the parent's tool span.
 
+## 11. No orchestrator: one loop, no roles, no economics, no memory
+
+**Gap.** The loop is a single model doing everything: no planner /
+executor / verifier split, no build contract, no phase gates, no
+per-step spend accounting, no dollars-per-task gate, no MCP tools, no
+auto-eval after a run, no memory of earlier runs, no knowledge graph
+of what the system knows about its own operation. Each of those is a
+separate subsystem in most harnesses — or absent entirely.
+
+**Closed by** the unified loop (design: `docs/plans/unified-loop-orchestrator.md`;
+map: `docs/ORCHESTRATOR.md`), built Dec 1, 2026:
+
+- Roles + build contract + phase gates (`src/orchestrator.rs`,
+  `oah orchestrate`): planner → executor → verifier, spec → plan →
+  build → test → review → ship, with a Ship gate that requires
+  verify + critic evidence.
+- Token economics (`src/economics.rs`): per-step ledger, the
+  prospective dollars-per-task gate (refuses before tools run),
+  delegation log, spend-limit observability in trace meta.
+- MCP (`src/tools/mcp.rs`, `src/tools/mcp_server.rs`): stdio client
+  and server through the same registry, gate, and budgets.
+- Code mode (`skills/release-check/SKILL.md`, `oah verify
+  --release-check`): passed / failed / untested, never an unrun
+  check described as passed.
+- Auto-evals (`src/eval.rs`, `oah run --eval`): the run's own trace
+  graded by `oae replay`; a failed eval fails the run; an absent
+  evaluator is an honest skip.
+- Memory + knowledge graph (`src/memory.rs`, `src/graph.rs`): recall
+  before planning, deterministic extraction into the Agent Graph
+  paper's schema, the three invariants checked by `oah graph check`.
+- One model out of the box (`oah init`, the built-in demo): a fresh
+  clone runs with no key, no account, clearly labelled scripted.
+
+Still open (documented in `docs/ORCHESTRATOR.md`): swarm fan-out,
+per-role models in config, keep-warm enforcement, and live-model
+verification — no real model calls were made while building this.
+
 ## What is deliberately not claimed
 
 - **Sandboxing.** Like pi, `oah` runs tools with the user's permissions;

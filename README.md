@@ -47,6 +47,26 @@ oah chat
 # Verify a change — honest checks, then the revert test
 oah verify
 oah verify --revert-test
+oah verify --release-check        # three-section report: passed / failed / untested
+
+# Orchestrate: planner -> executor -> verifier, phase gates to ship
+oah orchestrate "Add a --json flag to oah models"
+oah orchestrate --contract BUILD.md "Implement the contract"
+
+# One model out of the box: no key, no account — the built-in demo
+oah init                          # writes a working oah.toml (demo default)
+oah run "say hi"                  # works on a fresh clone, scripted demo
+
+# Auto-eval: grade the run's own trace with OpenAgentEval
+oah run --eval "Find the TODO comments in src/"
+
+# Memory + knowledge graph (Agent Graph paper schema)
+oah memory search "cargo test failure"
+oah graph file src/verify.rs
+oah graph check                   # the paper's three invariants
+
+# MCP: serve the built-in tools, or connect a server from oah.toml
+oah mcp serve
 ```
 
 No API key handy? Run the scripted end-to-end demo — it drives the real
@@ -88,7 +108,33 @@ each credential comes from (never the secret).
   signature N times stops the run).
 - **Budgets** — per-run token and cost caps, checked before tools run.
   Costs come from a published-price table; an unknown model's cost is
-  reported as **unknown**, never as $0.
+  reported as **unknown**, never as $0. A per-step spend ledger records
+  every LLM call; the prospective gate refuses the next step before it
+  runs when its projected cost would exceed the remaining budget, and
+  refuses outright in cost-capped mode when the model's price is
+  unknown. `print_outcome` prints `$ spent / $ budget` every run, and
+  a budget stop lands a `spend_limit` event in the trace meta.
+  Delegated (subagent) spend is logged per parent task and counts in
+  the parent's totals.
+- **Orchestrator** — `oah orchestrate` runs planner → executor →
+  verifier with a build contract (result, inputs, constraints,
+  ownership, proof) and phase gates spec → plan → build → test →
+  review → ship. Phase-scoped tools (plan/review read-only) are
+  enforced as a definition allowlist plus a registry second layer.
+  A checkpoint is written to the session file before every compaction.
+  See [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md).
+- **MCP** — stdio MCP client (`[[mcp.servers]]` in `oah.toml`):
+  discovered tools register through the same registry, so the
+  human-only gate, budgets, and trace spans apply with no second path.
+  Discovery fails closed; a broken server warns and is skipped.
+  `oah mcp serve` exposes the built-in tools over stdio.
+- **Auto-evals** — `oah run --eval` grades the run's own trace with
+  `oae replay` and exits 2 when the eval fails. When OpenAgentEval is
+  not installed the verdict is an honest skip, never a fake grade.
+- **Memory + knowledge graph** — token-overlap recall before planning
+  (failures rank first) and a JSONL knowledge graph in the Agent Graph
+  paper's schema. Every run records its trace and appends a memory;
+  `oah graph check` verifies the paper's three invariants.
 - **Honest checks** — `oah verify` runs your `[[checks]]` from
   `oah.toml`. A check must report how many items it checked; exiting 0
   with zero checked is a *vacuous pass* and fails. A canary self-test
@@ -141,6 +187,15 @@ provider = "openai"
 model = "gpt-5"
 blocking = false
 
+[eval]
+auto_eval = false
+# oae_path = "/path/to/open-agent-eval"  # or set OAH_OAE_PATH
+
+[[mcp.servers]]
+name = "filesystem"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+
 [[checks]]
 name = "tests"
 command = "cargo test"
@@ -155,7 +210,10 @@ min_checked = 1
   SigV4 against AWS's documented test vector, OAuth refresh, ADC
   exchange), and the loop against a scripted fake provider. That
   verifies *plumbing*, not model skill — expect the first live runs to
-  teach us things mocks cannot.
+  teach us things mocks cannot. The same applies to the orchestrator
+  phases: roles, gates, budgets, MCP, evals, memory, and the graph are
+  all exercised against the scripted provider and mock servers; no live
+  model has run them yet.
 - **Not a sandbox.** Tools run with your permissions. The human-only
   gate is a policy boundary, not OS isolation — run untrusted tasks in
   a container or VM.
@@ -167,12 +225,12 @@ min_checked = 1
 - **No CI workflow yet**: the maintainer's `gh` token lacks the
   `workflow` scope, so `.github/workflows` cannot be pushed from here —
   the same known blocker as the sister repos. `cargo test` is the gate;
-  44 tests pass locally (35 unit + 9 integration).
+  146 tests pass locally (115 unit + 31 integration, 1 ignored).
 
 ## Development
 
 ```bash
-cargo test            # 44 tests: loop, tools, gate, verify, providers (mock), auth, SigV4
+cargo test            # 146 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals
 cargo run --example demo
 ```
 

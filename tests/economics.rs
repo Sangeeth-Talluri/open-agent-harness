@@ -92,7 +92,7 @@ async fn ledger_matches_agent_outcome_end_to_end() {
     // The spent-vs-budget line the CLI will print (see INTEGRATION.md).
     assert_eq!(
         ledger.spent_vs_budget(Some(0.50)),
-        "$0.0030 spent / $0.50 budget (0.6%)"
+        "$0.0030 spent / $0.5000 budget (0.6%)"
     );
 
     // Gate: the next step is affordable under a $0.50 cap for a

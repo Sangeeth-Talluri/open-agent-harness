@@ -11,9 +11,17 @@
 //!   the wire-format adapters (Anthropic, OpenAI Chat + Responses,
 //!   Gemini, Cohere, Bedrock Converse, plus a scripted fake).
 //! - [`tools`] — bash/read/write/edit/grep/glob/ls with result
-//!   budgets and the human-only gate.
+//!   budgets and the human-only gate; `tools::mcp` is the stdio MCP
+//!   client and `tools::mcp_server` serves the built-ins over stdio.
 //! - [`agent`] — the loop: attempt limits, circuit breaker, budgets,
 //!   compaction, subagents, spec gate, cross-family critic.
+//! - [`orchestrator`] — planner/executor/verifier roles, the build
+//!   contract, swarm plans, phase gates, tool policy, checkpoints.
+//! - [`economics`] — per-step spend ledger, the dollars-per-task
+//!   mechanical gate, delegation log, spend-limit observability.
+//! - [`memory`] — JSONL memory store, token-overlap recall.
+//! - [`graph`] — JSONL knowledge graph (Agent Graph paper schema).
+//! - [`eval`] — auto-evals: grade a trace with `oae replay`.
 //! - [`session`] — JSONL session persistence.
 //! - [`trace`] — OpenAgentEval-compatible trace export.
 //! - [`verify`] — honest checks, canary self-test, revert test.

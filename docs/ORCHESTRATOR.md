@@ -5,23 +5,29 @@ Hydrogen executor, `/swarm`, verifier agents), adapted for Claude
 Code in `claude-agent-team/plans/orchestrator-prompt-claude-code.md`,
 applied *inside* the harness in
 `docs/plans/unified-loop-orchestrator.md`. This document maps each
-concept to the code that implements it. It grows one slice at a time;
-sections for later slices are stubs at the bottom.
+concept to the code that implements it. All five build-order phases
+landed Dec 1, 2026, and are wired into the loop and the CLI — this
+is the completed map, not a plan.
 
-## This slice (build-order phases 1 + 6)
+## The map
 
 | Antigravity / orchestrator-prompt concept | Harness implementation |
 |---|---|
 | Planner / Executor / Verifier roles (Opus planner-reviewer + Sonnet executor + different-family verifier in the Claude adaptation) | `src/orchestrator.rs`: `Role` (Planner / Executor / Verifier), `RoleConfig { provider, model }`, `resolve_roles()` mapping each role to a provider/model. `oah orchestrate` runs three agents in sequence: planner → executor → verifier. |
-| Cross-family verifier (never the same model that wrote the code) | `resolve_roles()` reuses `crate::agent::validate_critic`: verifier family must differ from builder family. Same-family is rejected unless `--single-model` is passed, in which case the verifier is advisory-only and the run prints a visible warning. `AgentConfig.single_model: bool` (default `false`) records the opt-in. |
+| Cross-family verifier (never the same model that wrote the code) | `resolve_roles()` reuses `crate::agent::validate_critic`: verifier family must differ from builder family. Same-family is rejected unless `--single-model` is passed, in which case the verifier is advisory-only, the run prints a visible warning, and `trace.meta.single_model` records it (wired in `Agent::run`). |
 | Build contract (result, inputs, constraints, ownership, proof) | `src/orchestrator.rs`: `BuildContract` (serde). `parse()` reads JSON or short Markdown (`## Result` / `## Inputs` / `## Constraints` / `## Ownership` / `## Proof`); `validate()` fails naming every missing part; `to_markdown()` renders the shared plan file. `oah orchestrate --contract <file>` loads and validates it before any agent runs. |
-| `/swarm` — parallel workers, one verifier per 2–4 workers | `src/orchestrator.rs`: `SwarmPlan { tracks: Vec<Track> }`, `Track { name, task, owned_files, done_criteria }`. `verifier_count()` + `validate()` (error on 0 verifiers) + `ratio_warning()` (warn when workers-per-verifier is outside 2–4). Note: this slice defines the plan shape and the ratio rule; actually spawning one subagent per track rides the existing `task` subagent mechanism and is wired by a later slice (see INTEGRATION.md). |
-| Phase gates — spec → plan → build → test → review → ship | `src/orchestrator.rs`: `Phase` + `PhaseEvidence { verify_passed, critic_passed }` + `can_advance(from, to, evidence)`. Phases advance one step at a time; Ship additionally requires `verify_passed` **and** `critic_passed == Some(true)`. `oah orchestrate` walks the gates and prints a phase report; a blocked gate means NOT SHIPPED (exit 2). |
-| Phase-scoped tools (plan read-only, build adds write/edit/bash) | `src/orchestrator.rs`: `ToolPolicy::allowed_tools(phase)` + `check(phase, tool)`. Plan/Spec/Review: read, grep, glob, ls. Build: + write, edit, bash, task. Test: + bash. Ship: none — ship-shaped actions go through the human-only gate only. `oah orchestrate` enforces this at execution time via per-phase registries (see "Known limits" below). |
-| Checkpoint before compaction (goal, owned paths, interfaces, test results, next action) | `src/orchestrator.rs`: `Checkpoint` (serde) + `to_json()` / `from_json()`. `oah orchestrate` builds one from the contract + run outcomes and prints it at the phase boundary. Persisting it into the session file before compaction needs a `SessionEvent` change — see INTEGRATION.md. |
-| One model out of the box (Layer 0: scripted fake as demo default) | `src/orchestrator.rs`: `DEMO_SCRIPT_JSON` — one read + one bash + finish. `src/main.rs` `setup()`: when no provider is given on the CLI or in config and no credential source exists for the default provider, the run falls back to the fake provider with this script and prints `no model configured — running the built-in demo (scripted fake provider, no model skill)`. Behaviour is unchanged when a real provider/key is configured. `oah run --provider fake` without `--script` now uses the same built-in demo instead of erroring. |
-| `oah init` | `src/main.rs` `cmd_init()`: writes a working `oah.toml` (demo default `provider = "fake"`, `model = "fake-1"`, budgets, the full human-only list, one commented `[mcp]` server slot) in the current directory; refuses to overwrite an existing file. |
-| `--single-model` | Flag on `run` and `orchestrate`. Stored in `AgentConfig.single_model`, prints a visible warning, and passes the override into the critic validation (`allow_same_family || single_model`). Recording it in the trace meta is the integrator's job (INTEGRATION.md). |
+| `/swarm` — parallel workers, one verifier per 2–4 workers | `src/orchestrator.rs`: `SwarmPlan { tracks: Vec<Track> }`, `Track { name, task, owned_files, done_criteria }`. `verifier_count()` + `validate()` (error on 0 verifiers) + `ratio_warning()` (warn when workers-per-verifier is outside 2–4). Spawning one subagent per track is still open (see "Still open"): the plan shape and ratio are implemented; the fan-out rides the existing `task` subagent mechanism and is not yet wired into `oah orchestrate`. |
+| Phase gates — spec → plan → build → test → review → ship | `src/orchestrator.rs`: `Phase` + `PhaseEvidence { verify_passed, critic_passed }` + `can_advance(from, to, evidence)`. Phases advance one step at a time; Ship additionally requires `verify_passed` **and** `critic_passed == Some(true)`. `oah orchestrate` walks the gates and prints a phase report; a blocked gate means NOT SHIPPED (exit 2). Test evidence: with `[[checks]]` configured, `oah verify` runs and its result is the evidence; with no checks configured the gate blocks Ship — except in the scripted-demo mode, where there is nothing real to verify. |
+| Phase-scoped tools (plan read-only, build adds write/edit/bash) | `src/orchestrator.rs`: `ToolPolicy::allowed_tools(phase)` + `check(phase, tool)`. Plan/Spec/Review: read, grep, glob, ls. Build: + write, edit, bash, task. Test: + bash. Ship: none — ship-shaped actions go through the human-only gate only. Enforced two ways: `AgentConfig.tool_allowlist` filters the tool *definitions* offered to the model (`Agent::tool_defs`), and the per-phase registry adds disallowed tools to the human-only list as a second layer. |
+| Checkpoint before compaction (goal, owned paths, interfaces, test results, next action) | `src/orchestrator.rs`: `Checkpoint` (serde) + `to_json()` / `from_json()`. `Agent::run` writes a `SessionEvent::Checkpoint` to the session file before every compaction, built from the messages so far (goal = first user message, owned paths = files read/written/edited). `oah orchestrate` also builds one from the contract + run outcomes and prints it at the phase boundary. |
+| One model out of the box (Layer 0: scripted fake as demo default) | `src/orchestrator.rs`: `DEMO_SCRIPT_JSON` — one read + one bash + finish. `src/main.rs` `setup()`: when no provider is given on the CLI or in config and no credential source exists for the default provider, the run falls back to the fake provider with this script and prints `no model configured — running the built-in demo (scripted fake provider, no model skill)`. Behaviour is unchanged when a real provider/key is configured. `oah run --provider fake` without `--script` now uses the same built-in demo instead of erroring. `oah init` writes a working `oah.toml` (demo default, budgets, full human-only list, one commented `[mcp]` server slot) and refuses to overwrite an existing file. |
+| Token economics — per-step spend, dollars-per-task gate, delegation log | `src/economics.rs`: `SpendLedger` (one entry per LLM step; unknown cost stays unknown, never $0), `QueryBudget` + `check_before_step()` (the mechanical gate — refuses the next step before any tool runs when its projected cost would exceed the remaining budget; refuses outright in cost-capped mode when the model's price is unknown), `DelegationLog` (JSONL, delegated spend attributable per parent task), `SpendLimitEvent` (written to `trace.meta` when a run stops on a budget, so a cap is observable), `CacheReport` (cache-read accounting from `Usage`, priced from `pricing.rs`), `dollars_per_resolved()`. Wired in `Agent::run`: the ledger records every step (executor/critic/subagent), the gate runs before tool execution, delegated spend counts in the parent's totals, and `print_outcome` prints the spent-vs-budget line every run. |
+| MCP system — stdio client + server, same registry/gate/budgets | `src/tools/mcp.rs`: stdio JSON-RPC 2.0 client (`McpClient::spawn` → `initialize` → `tools/list` → `tools/call` → `ping`), 30 s default timeout, stderr passthrough, clean shutdown, kill-on-drop. `McpTool` implements the same `Tool` trait as the built-ins; its gate subject is `mcp:<server>:<tool>:<args-summary>`, so the human-only gate sees MCP calls. `src/tools/mcp_server.rs`: minimal stdio server exposing the 7 built-in tools (`oah mcp serve`), executing through `ToolRegistry` + `DenyGate`. Config: `[[mcp.servers]]` in `oah.toml`. `setup()` discovers each configured server at startup and registers its tools; a broken server warns and is skipped, never fails the run. Discovery fails closed: a server that cannot be described registers zero tools. Non-text content blocks are an honest error, never silently dropped. |
+| Code mode — release-check as a built-in skill | `skills/release-check/SKILL.md`: the release-check skill (read task + acceptance cases + changed files → run the repo's real lint/type/build/test commands → exercise runtime behaviour → review diffs → return each failure with reproduction steps and an owner → report passed/failed/untested separately; never describe an unrun check as passed). `oah verify --release-check` prints the three-section report. "Untested" is precise: not executed (spawn failed, exit −1) or exited 0 having checked 0 items. A non-zero exit is failed even with 0 checked. |
+| Tracing — every run emits a trace; the whole loop is visible in it | `src/trace.rs` (unchanged format) + wiring: every `oah run` and `oah chat` (last turn) writes its trace; spans now cover plan/tool-selection (via the ledger), compaction checkpoints, MCP calls (through the shared registry), eval results (`eval` span), and memory ids (`trace.meta.memory_ids`) plus `single_model` and `spend_limit`. |
+| Auto evals — `oae replay` as the verifier gate | `src/eval.rs`: `EvalRunner` locates `oae` (PATH → `OAH_OAE_PATH` / `[eval] oae_path` → `python3 -m openagenteval` from the repo checkout) and grades the run's own trace with `oae replay` against a synthesised one-case dataset with trajectory-only evaluators (no expected answer is invented). `oah run --eval` (or `[eval] auto_eval`) appends the eval span and exits 2 when the eval fails. When no evaluator is found the verdict is an honest skip, never a fake grade. Honest-cost rule at the verdict layer: when the trace says its cost is unknown, `dollars_per_resolved` is forced to `None` even if `oae` printed a figure — `oae` prices unknown models at $0. |
+| Memory — session memory + recall before planning | `src/memory.rs`: `MemoryStore` (JSONL, same layout as sessions), token-overlap retrieval (shared-token score, ×1.5 for failure verdicts/signatures, recency bonus; zero-overlap is never a hit). `Agent::run` recalls before planning and inserts the brief as a user message after the task; the injected memory ids go in `trace.meta.memory_ids`. `oah memory search <query>` lists hits. No embeddings, no SQLite, no new dependencies. |
+| Knowledge graph — agent-graph state | `src/graph.rs`: the Agent Graph paper's node types (Agent, Run, Task, Span, Artifact, Check, Verdict, Failure, Memory, EvalCase) and edge families (causal, dependency, provenance, similarity + Used, ProducedBy, Verifies, DerivedFrom, DependsOn, FailedWith), stored as two JSONL files. `extract_from_trace` is deterministic extraction from recorded facts only (files touched, commands run, failure signatures, check outcomes). `verify_invariants` checks the paper's three invariants (every Verdict justified by a Check; every Memory derived from a Run; spans form a causal chain). Every run records its trace in the graph and appends a memory (with the `DerivedFrom` edge); verify runs record their checks. `oah graph file|failures|memories|check`. |
 
 ## What was deliberately NOT copied, and why
 
@@ -35,72 +41,47 @@ sections for later slices are stubs at the bottom.
 - **`/swarm` as a command.** Antigravity's `/swarm` has no harness
   equivalent; the native pattern is subagents (the existing `task`
   tool), one per independent track, with the coordinator judging
-  results. This slice defines the swarm plan + ratio; the spawning
-  wiring is a later step.
-- **A picked default real model.** No Layer-1 model is chosen here —
-  that is a user decision (design doc, decision 1). The out-of-the-box
-  default is the scripted demo only, clearly labelled as having no
-  model skill.
-- **A picked MCP server / crate.** No MCP code exists in this slice;
-  the `oah.toml` template carries one commented server slot only.
-  MCP is build-order phase 3.
+  results.
+- **A picked default real model.** No Layer-1 model is chosen —
+  that is a user decision (design doc, decision 1). The
+  out-of-the-box default is the scripted demo only, clearly labelled
+  as having no model skill.
+- **A picked MCP server.** No server is chosen; `oah.toml` carries
+  one commented slot and the user picks which server to connect.
 - **Blind trust in the verifier.** A same-family verifier is not
   silently accepted: it is rejected by default and, under
   `--single-model`, downgraded to advisory-only with a printed
-  warning. A same-family verifier rubber-stamps; the harness says so.
+  warning and a trace record.
+- **`oae` as a hard dependency.** Auto-eval degrades to an honest
+  skip when OpenAgentEval is not installed; nothing is graded by a
+  grader that is not there.
+- **Embeddings / vector search / SQLite for memory.** Retrieval is
+  token-overlap over JSONL; learned similarity edges are future
+  work, not implemented. The graph is two JSONL files, same format
+  as sessions.
 
-## Known limits of this slice (honest, not hidden)
+## Still open (not hidden)
 
-- **Tool-policy enforcement is at execution time, not at the
-  definition level.** The planner/verifier registries block
-  disallowed tools through the human-only gate (deny in
-  non-interactive runs), and read-only phases get no subagents, but
-  the model is still *offered* the full tool list in its request.
-  Restricting the offered definitions needs an `Agent` change —
-  INTEGRATION.md item 1.
-- **Test evidence is the executor's completed run when no
-  `[[checks]]` are configured.** When checks *are* configured,
-  `oah orchestrate` runs `oah verify` and uses its result. Wiring the
-  verify report (and the revert test) into the Ship gate as a matter
-  of course is INTEGRATION.md item 3.
-- **The verifier's verdict is textual.** `critic_passed` is derived
-  from the verifier agent's final text containing `VERDICT: PASS` /
-  `VERDICT: BLOCK`. A verifier that never utters a verdict yields
-  `None` and the Ship gate blocks — fail-closed, by design.
-- **No per-step cost display, no dollars-per-task gate** (phase 2),
-  **no MCP** (phase 3), **no memory/KG** (phase 4), **no auto-eval**
-  (phase 5), **no new trace spans** for plan/tool-selection/
-  checkpoint. Those are later build-order phases.
-
-## Later slices (stubs — other slices add their sections here)
-
-### Token economics (stub)
-
-Live per-step `$ spent / $ budget`, the dollars-per-task mechanical
-gate, and `oah run --budget-usd X` as the one-line form of the
-existing `AgentConfig` budgets. Builds on `src/pricing.rs` (unknown
-price stays unknown, never $0).
-
-### MCP (stub)
-
-stdio MCP client in `src/tools/mcp.rs`; discovered MCP tools register
-as `ToolDef`s through the same registry, so the human-only gate,
-budgets, and trace spans apply with no second path. Discovery fails
-closed: a server that cannot be described is not registered. One
-server at a time to start — the user picks which.
-
-### Memory + knowledge graph (stub)
-
-From the user's Paper 1, "The Agent Graph": nodes are files,
-decisions, checks, tools, runs; edges are *depends on*, *verifies*,
-*used*. JSONL first (same format as sessions, no new dependency).
-The loop queries the graph before planning and writes decisions +
-check outcomes back after verify; compaction summarises *from* the
-graph.
-
-### Auto-evals (stub)
-
-`oah run --eval`: grade the run's own trace with OpenAgentEval after
-it finishes and append the score to the run outcome; a run that fails
-its eval is reported as failed. The revert test counts as an eval.
-No new eval framework — reuse OpenAgentEval.
+- **Swarm fan-out.** `SwarmPlan`/`Track` and the verifier ratio are
+  implemented; `oah orchestrate` still runs a single executor agent.
+  Fan-out (one executor per track, results posted to the shared
+  plan) is the next step; file-scoping a track's tools needs a
+  further `ToolRegistry` change.
+- **Per-role models in config.** There is no `[orchestrator]`
+  section in `oah.toml` yet; per-role models can only be set by a
+  future flag, not from config. Do not invent model names — the
+  user picks the Layer-1 model first.
+- **Keep-warm enforcement / cache-safe compaction.** `keep_warm` is
+  a policy flag plus accounting (`CacheReport`); compaction still
+  drops the middle of the message list, which can include cached
+  prefix content. Do not claim keep-warm is enforced.
+- **Subagent traces as separate run subgraphs.** `extract_from_trace`
+  flattens nested spans depth-first; a subagent's spans appear in
+  the parent's chain, not as their own Run node.
+- **MCP non-text content blocks** (images, resources) are an honest
+  error today, not rendered. Multi-server tool-name collisions are
+  not namespaced (one server at a time is the supported shape).
+- **Live-model runs.** No real model calls were made while building
+  this — no API keys exist in the development environment. The
+  first live run needs the user's API key via the secure flow, never
+  in chat.
