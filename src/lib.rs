@@ -1,0 +1,35 @@
+//! OpenAgentHarness — a Rust agent harness for every major LLM.
+//!
+//! Library layout:
+//! - [`types`] — the canonical conversation model.
+//! - [`spec`] — the provider catalogue (ids, endpoints, families).
+//! - [`auth`] — the credential-resolution chain, credential store,
+//!   and OAuth PKCE flows.
+//! - [`cloud`] — AWS credential chain + SigV4, Azure Entra ID,
+//!   Google ADC.
+//! - [`provider`] / [`providers`] — the unified provider trait and
+//!   the wire-format adapters (Anthropic, OpenAI Chat + Responses,
+//!   Gemini, Cohere, Bedrock Converse, plus a scripted fake).
+//! - [`tools`] — bash/read/write/edit/grep/glob/ls with result
+//!   budgets and the human-only gate.
+//! - [`agent`] — the loop: attempt limits, circuit breaker, budgets,
+//!   compaction, subagents, spec gate, cross-family critic.
+//! - [`session`] — JSONL session persistence.
+//! - [`trace`] — OpenAgentEval-compatible trace export.
+//! - [`verify`] — honest checks, canary self-test, revert test.
+//! - [`config`] — `oah.toml`.
+//! - [`pricing`] — the model price table (unknown stays unknown).
+
+pub mod agent;
+pub mod auth;
+pub mod cloud;
+pub mod config;
+pub mod pricing;
+pub mod provider;
+pub mod providers;
+pub mod session;
+pub mod spec;
+pub mod tools;
+pub mod trace;
+pub mod types;
+pub mod verify;

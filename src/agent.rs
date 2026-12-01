@@ -1,0 +1,881 @@
+//! The agent loop: model → tool calls → results → repeat, with the
+//! harness-engineering controls built in rather than bolted on:
+//!
+//! - **Attempt limits**: a hard cap on steps.
+//! - **Circuit breaker**: stops after N consecutive failing steps, or
+//!   when the *same* failure signature occurs N times in a run.
+//! - **Budgets**: per-run token and cost caps that stop the loop.
+//! - **Context compaction**: when the context passes a configurable
+//!   cap, older messages are replaced by a deterministic extractive
+//!   summary (files touched, commands run, tools used). Subagents get
+//!   a smaller cap than the parent.
+//! - **Spec gate**: a run can refuse to start without a spec.
+//! - **Cross-family critic**: an optional second-model review whose
+//!   configuration is rejected when builder and critic share a model
+//!   family.
+//! - **Subagents**: the model can call the `task` tool to spawn a
+//!   child run with its own caps; the child's trace nests in the
+//!   parent's trace.
+//! - Every step is recorded in an OpenAgentEval-compatible trace and,
+//!   optionally, a JSONL session file.
+
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::provider::Provider;
+use crate::session::{SessionEvent, SessionWriter};
+use crate::tools::{ToolContext, ToolRegistry};
+use crate::trace::{Span, Trace, TraceBuilder};
+use crate::types::*;
+
+#[derive(Clone)]
+pub struct CriticConfig {
+    pub provider: Arc<dyn Provider>,
+    pub model: String,
+    /// When true, a critic VERDICT: BLOCK fails the run.
+    pub blocking: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub max_steps: usize,
+    pub max_consecutive_errors: usize,
+    pub max_same_failure: usize,
+    pub token_budget: Option<u64>,
+    pub cost_budget_usd: Option<f64>,
+    pub context_cap_tokens: u64,
+    /// Compact when context exceeds cap * threshold.
+    pub compact_threshold: f64,
+    pub keep_recent_messages: usize,
+    pub subagent_context_cap_tokens: u64,
+    pub subagent_max_steps: usize,
+    pub max_subagent_depth: usize,
+    pub enable_subagents: bool,
+    pub stream: bool,
+    pub max_tokens: u32,
+    pub system_prompt: Option<String>,
+    pub spec: Option<String>,
+    pub require_spec: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        AgentConfig {
+            max_steps: 50,
+            max_consecutive_errors: 3,
+            max_same_failure: 3,
+            token_budget: None,
+            cost_budget_usd: None,
+            context_cap_tokens: 200_000,
+            compact_threshold: 0.8,
+            keep_recent_messages: 6,
+            subagent_context_cap_tokens: 100_000,
+            subagent_max_steps: 20,
+            max_subagent_depth: 1,
+            enable_subagents: true,
+            stream: false,
+            max_tokens: 4096,
+            system_prompt: None,
+            spec: None,
+            require_spec: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentStop {
+    Completed,
+    MaxSteps,
+    CircuitBreaker(String),
+    TokenBudget,
+    CostBudget,
+    CriticBlocked(String),
+    ProviderError(String),
+}
+
+impl AgentStop {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentStop::Completed => "completed",
+            AgentStop::MaxSteps => "max_steps",
+            AgentStop::CircuitBreaker(_) => "circuit_breaker",
+            AgentStop::TokenBudget => "token_budget",
+            AgentStop::CostBudget => "cost_budget",
+            AgentStop::CriticBlocked(_) => "critic_blocked",
+            AgentStop::ProviderError(_) => "provider_error",
+        }
+    }
+    pub fn trace_status(&self) -> &'static str {
+        match self {
+            AgentStop::Completed => "completed",
+            AgentStop::ProviderError(_) | AgentStop::CriticBlocked(_) => "failed",
+            _ => "incomplete",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RunOutcome {
+    pub final_text: String,
+    pub stop: AgentStop,
+    pub steps: usize,
+    pub usage: Usage,
+    /// Total cost, or None when any call's price was unknown.
+    pub cost_usd: Option<f64>,
+    pub trace: Trace,
+    pub critic_review: Option<String>,
+    pub warnings: Vec<String>,
+    pub compactions: usize,
+    /// The full conversation at the end of the run (for chat resume).
+    pub messages: Vec<Message>,
+}
+
+/// Live events for front ends (CLI printing). All methods default to
+/// no-ops.
+pub trait EventSink: Send {
+    fn text_delta(&mut self, _s: &str) {}
+    fn tool_call(&mut self, _name: &str, _input: &Value) {}
+    fn tool_result(&mut self, _name: &str, _is_error: bool) {}
+    fn notice(&mut self, _s: &str) {}
+}
+
+pub struct NullEvents;
+impl EventSink for NullEvents {}
+
+const TASK_TOOL_NAME: &str = "task";
+
+fn task_tool_def() -> ToolDef {
+    ToolDef {
+        name: TASK_TOOL_NAME.to_string(),
+        description: "Spawn a subagent to handle a self-contained sub-task and return its final answer. The subagent has its own smaller context and step budget. Use for independent research or implementation chunks.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "The complete, self-contained task for the subagent."}
+            },
+            "required": ["task"]
+        }),
+    }
+}
+
+/// Validate the cross-family critic invariant: builder and critic must
+/// be from different model families. Returns Err when they match and
+/// the caller has not explicitly overridden the rule.
+pub fn validate_critic(
+    builder_provider: &str,
+    builder_model: &str,
+    critic_provider: &str,
+    critic_model: &str,
+    allow_same_family: bool,
+) -> Result<()> {
+    let bf = crate::spec::model_family(builder_provider, builder_model);
+    let cf = crate::spec::model_family(critic_provider, critic_model);
+    if bf == cf && !allow_same_family {
+        return Err(anyhow!(
+            "cross-family critic invariant violated: builder ({builder_provider}/{builder_model}) and critic ({critic_provider}/{critic_model}) are both family '{bf}'. Configure a critic from a different model family, or pass allow_same_family_critic to override explicitly."
+        ));
+    }
+    Ok(())
+}
+
+pub struct Agent {
+    pub provider: Arc<dyn Provider>,
+    pub model: String,
+    pub tools: Arc<ToolRegistry>,
+    pub tool_ctx: ToolContext,
+    pub config: AgentConfig,
+    pub critic: Option<CriticConfig>,
+    pub depth: usize,
+}
+
+struct SinkAdapter<'a> {
+    events: &'a mut dyn EventSink,
+}
+
+#[async_trait::async_trait]
+impl StreamSink for SinkAdapter<'_> {
+    async fn on_event(&mut self, event: StreamEvent) {
+        if let StreamEvent::TextDelta(t) = event {
+            self.events.text_delta(&t);
+        }
+    }
+}
+
+impl Agent {
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        model: impl Into<String>,
+        tools: Arc<ToolRegistry>,
+        config: AgentConfig,
+    ) -> Self {
+        Agent {
+            provider,
+            model: model.into(),
+            tools,
+            tool_ctx: ToolContext::default(),
+            config,
+            critic: None,
+            depth: 0,
+        }
+    }
+
+    fn tool_defs(&self) -> Vec<ToolDef> {
+        let mut defs = self.tools.defs();
+        if self.config.enable_subagents && self.depth < self.config.max_subagent_depth {
+            defs.push(task_tool_def());
+        }
+        defs
+    }
+
+    fn system_prompt(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(s) = &self.config.system_prompt {
+            parts.push(s.clone());
+        }
+        if let Some(spec) = &self.config.spec {
+            parts.push(format!(
+                "The following spec governs this task. Follow it; do not break what it says must not break.\n\n{spec}"
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
+    }
+
+    pub async fn run(
+        &self,
+        task_id: &str,
+        initial_messages: Vec<Message>,
+        mut session: Option<&mut SessionWriter>,
+        events: &mut dyn EventSink,
+    ) -> Result<RunOutcome> {
+        // Spec gate: refuse to start when a spec is required but absent.
+        if self.config.require_spec
+            && self
+                .config
+                .spec
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        {
+            return Err(anyhow!(
+                "spec gate: this run requires a spec (require_spec is set) but none was provided. Write the spec first — what the change does, how you will know it works, what it must not break — then run again."
+            ));
+        }
+        let mut messages = initial_messages;
+        let mut builder = TraceBuilder::new(task_id, &self.model);
+        builder.trace.meta["provider"] = json!(self.provider.id());
+        builder.trace.meta["depth"] = json!(self.depth);
+        let mut total_usage = Usage::default();
+        let mut total_cost: Option<f64> = Some(0.0);
+        let mut warnings = Vec::new();
+        if self.config.cost_budget_usd.is_some() {
+            warnings.push(
+                "a cost budget is set; it can only be enforced for models with known prices"
+                    .to_string(),
+            );
+        }
+        let mut steps = 0usize;
+        let mut error_streak = 0usize;
+        let mut failure_sigs: HashMap<String, usize> = HashMap::new();
+        let mut compactions = 0usize;
+        let mut stop = AgentStop::Completed;
+        let mut final_text = String::new();
+
+        if let Some(w) = session.as_deref_mut() {
+            let _ = w.write_event(&SessionEvent::SessionStart {
+                session_id: task_id.to_string(),
+                provider: self.provider.id().to_string(),
+                model: self.model.clone(),
+                started_at: builder.trace.started_at,
+            });
+            for m in &messages {
+                let _ = w.write_event(&SessionEvent::Message { message: m.clone() });
+            }
+        }
+
+        loop {
+            if steps >= self.config.max_steps {
+                stop = AgentStop::MaxSteps;
+                break;
+            }
+            steps += 1;
+            let req = ChatRequest {
+                model: self.model.clone(),
+                system: self.system_prompt(),
+                messages: messages.clone(),
+                tools: self.tool_defs(),
+                max_tokens: self.config.max_tokens,
+                temperature: None,
+            };
+            let started = std::time::Instant::now();
+            let resp = if self.config.stream && self.provider.supports_streaming() {
+                let mut adapter = SinkAdapter { events };
+                self.provider.chat_stream(&req, &mut adapter).await
+            } else {
+                self.provider.chat(&req).await
+            };
+            let resp = match resp {
+                Ok(r) => r,
+                Err(e) => {
+                    stop = AgentStop::ProviderError(e.to_string());
+                    let mut span = Span::new("llm", "chat");
+                    span.error = Some(e.to_string());
+                    span.latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    builder.push(span);
+                    break;
+                }
+            };
+            let latency = started.elapsed().as_secs_f64() * 1000.0;
+            total_usage.add(&resp.usage);
+            match (total_cost, resp.cost_usd) {
+                (Some(acc), Some(c)) => total_cost = Some(acc + c),
+                _ => total_cost = None,
+            }
+            let mut llm_span = Span::new("llm", "chat");
+            llm_span.tokens_in = resp.usage.input_tokens;
+            llm_span.tokens_out = resp.usage.output_tokens;
+            llm_span.cost_usd = resp.cost_usd.unwrap_or(0.0);
+            llm_span.latency_ms = latency;
+            llm_span.outputs = json!({"text": resp.message.text()});
+            builder.push(llm_span);
+
+            messages.push(resp.message.clone());
+            if let Some(w) = session.as_deref_mut() {
+                let _ = w.write_event(&SessionEvent::Message {
+                    message: resp.message.clone(),
+                });
+            }
+            final_text = resp.message.text();
+
+            // Budgets are checked before any tool runs.
+            if let Some(budget) = self.config.token_budget {
+                if total_usage.total() > budget {
+                    stop = AgentStop::TokenBudget;
+                    break;
+                }
+            }
+            if let (Some(budget), Some(cost)) = (self.config.cost_budget_usd, total_cost) {
+                if cost > budget {
+                    stop = AgentStop::CostBudget;
+                    break;
+                }
+            }
+
+            let tool_uses = resp.message.tool_uses();
+            if tool_uses.is_empty() {
+                stop = AgentStop::Completed;
+                break;
+            }
+
+            // Execute the step's tool calls.
+            let mut results = Vec::new();
+            let mut step_had_error = false;
+            let mut step_had_success = false;
+            for (id, name, input) in &tool_uses {
+                events.tool_call(name, input);
+                let t0 = std::time::Instant::now();
+                let (output, is_error, child_trace) = if name == TASK_TOOL_NAME
+                    && self.config.enable_subagents
+                    && self.depth < self.config.max_subagent_depth
+                {
+                    let sub_task = input
+                        .get("task")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    match self.run_subagent(task_id, &sub_task, events).await {
+                        Ok((text, trace)) => (text, false, Some(trace)),
+                        Err(e) => (format!("subagent failed: {e}"), true, None),
+                    }
+                } else {
+                    let out = self.tools.execute(&self.tool_ctx, name, input).await;
+                    (out.content, out.is_error, None)
+                };
+                events.tool_result(name, is_error);
+                if is_error {
+                    step_had_error = true;
+                    let sig = format!("{}:{}", name, output.lines().next().unwrap_or(""));
+                    let count = {
+                        let e = failure_sigs.entry(sig).or_insert(0);
+                        *e += 1;
+                        *e
+                    };
+                    if count >= self.config.max_same_failure {
+                        stop = AgentStop::CircuitBreaker(format!(
+                            "same failure occurred {count} times: {name}"
+                        ));
+                    }
+                } else {
+                    step_had_success = true;
+                }
+                let mut span = Span::new("tool", name);
+                span.inputs = input.clone();
+                span.outputs = json!(output);
+                span.error = if is_error { Some(output.clone()) } else { None };
+                span.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if let Some(child) = child_trace {
+                    let mut agent_span = Span::new("agent", "subagent");
+                    agent_span.tokens_in = child.spans.iter().map(|s| s.tokens_in).sum();
+                    agent_span.tokens_out = child.spans.iter().map(|s| s.tokens_out).sum();
+                    agent_span.children = child.spans;
+                    span.children.push(agent_span);
+                }
+                builder.push(span);
+                results.push(Content::ToolResult {
+                    tool_use_id: id.clone(),
+                    content: output,
+                    is_error,
+                });
+            }
+            let result_msg = Message::tool_results(results);
+            messages.push(result_msg.clone());
+            if let Some(w) = session.as_deref_mut() {
+                let _ = w.write_event(&SessionEvent::Message { message: result_msg });
+            }
+
+            if matches!(stop, AgentStop::CircuitBreaker(_)) {
+                break;
+            }
+            // Circuit breaker on consecutive failing steps.
+            if step_had_error && !step_had_success {
+                error_streak += 1;
+                if error_streak >= self.config.max_consecutive_errors {
+                    stop = AgentStop::CircuitBreaker(format!(
+                        "{error_streak} consecutive failing steps"
+                    ));
+                    break;
+                }
+            } else {
+                error_streak = 0;
+            }
+
+            // Compaction: use the provider's own input-token count
+            // when available, else the estimate.
+            let context_tokens = if resp.usage.input_tokens > 0 {
+                resp.usage.input_tokens + resp.usage.output_tokens
+            } else {
+                crate::types::estimate_tokens(&messages)
+            };
+            let cap = if self.depth > 0 {
+                self.config.subagent_context_cap_tokens
+            } else {
+                self.config.context_cap_tokens
+            };
+            if (context_tokens as f64) > (cap as f64) * self.config.compact_threshold
+                && messages.len() > self.config.keep_recent_messages + 2
+            {
+                let (compacted, summary, dropped) = compact_messages(
+                    &messages,
+                    self.config.keep_recent_messages,
+                );
+                if dropped > 0 {
+                    compactions += 1;
+                    events.notice(&format!(
+                        "context compacted: {dropped} messages summarized"
+                    ));
+                    if let Some(w) = session.as_deref_mut() {
+                        let _ = w.write_event(&SessionEvent::Compaction {
+                            dropped_messages: dropped,
+                            summary: summary.clone(),
+                        });
+                    }
+                    let mut span = Span::new("other", "compaction");
+                    span.outputs = json!(summary);
+                    span.meta = json!({"dropped_messages": dropped});
+                    builder.push(span);
+                    messages = compacted;
+                }
+            }
+        }
+
+        // Cross-family critic (advisory unless configured blocking).
+        let mut critic_review = None;
+        if let Some(critic) = &self.critic {
+            if stop == AgentStop::Completed {
+                match run_critic(critic, task_id, &final_text).await {
+                    Ok((review, usage, cost)) => {
+                        total_usage.add(&usage);
+                        match (total_cost, cost) {
+                            (Some(acc), Some(c)) => total_cost = Some(acc + c),
+                            _ => total_cost = None,
+                        }
+                        let mut span = Span::new("llm", "critic");
+                        span.tokens_in = usage.input_tokens;
+                        span.tokens_out = usage.output_tokens;
+                        span.outputs = json!(review);
+                        builder.push(span);
+                        if critic.blocking
+                            && review.to_uppercase().contains("VERDICT: BLOCK")
+                        {
+                            stop = AgentStop::CriticBlocked(review.clone());
+                        }
+                        critic_review = Some(review);
+                    }
+                    Err(e) => {
+                        warnings.push(format!("critic call failed (advisory only): {e}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(w) = session.as_deref_mut() {
+            let _ = w.write_event(&SessionEvent::Stop {
+                reason: stop.as_str().to_string(),
+            });
+        }
+        let cost_unknown = total_cost.is_none();
+        let trace = builder.finish(
+            stop.trace_status(),
+            json!(final_text),
+            cost_unknown,
+        );
+        Ok(RunOutcome {
+            final_text,
+            stop,
+            steps,
+            usage: total_usage,
+            cost_usd: total_cost,
+            trace,
+            critic_review,
+            warnings,
+            compactions,
+            messages,
+        })
+    }
+
+    async fn run_subagent(
+        &self,
+        task_id: &str,
+        task: &str,
+        events: &mut dyn EventSink,
+    ) -> Result<(String, Trace)> {
+        let mut child_config = self.config.clone();
+        child_config.max_steps = self.config.subagent_max_steps;
+        child_config.context_cap_tokens = self.config.subagent_context_cap_tokens;
+        child_config.enable_subagents = self.depth + 1 < self.config.max_subagent_depth;
+        let child = Agent {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            tools: self.tools.clone(),
+            tool_ctx: self.tool_ctx.clone(),
+            config: child_config,
+            critic: None,
+            depth: self.depth + 1,
+        };
+        events.notice("subagent spawned");
+        // Boxed: the subagent call makes `run` recursive.
+        let outcome = Box::pin(child.run(
+            &format!("{task_id}/subagent"),
+            vec![Message::user_text(task)],
+            None,
+            events,
+        ))
+        .await?;
+        Ok((outcome.final_text.clone(), outcome.trace))
+    }
+}
+
+async fn run_critic(
+    critic: &CriticConfig,
+    task: &str,
+    final_text: &str,
+) -> Result<(String, Usage, Option<f64>)> {
+    let prompt = format!(
+        "You are a critic reviewing another model's completed work. Be strict and specific.\n\nTASK:\n{task}\n\nFINAL ANSWER:\n{final_text}\n\nReview for correctness, completeness, and anything the answer claims but does not support. End your review with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK' followed by the reason when blocking."
+    );
+    let req = ChatRequest::new(
+        critic.model.clone(),
+        vec![Message::user_text(prompt)],
+    );
+    let resp = critic.provider.chat(&req).await?;
+    Ok((resp.message.text(), resp.usage, resp.cost_usd))
+}
+
+/// Deterministic extractive compaction: keep the first user message
+/// (the task) and the most recent `keep_recent` messages; replace the
+/// middle with one summary message listing the tools used, files
+/// touched, and commands run in the dropped range.
+pub fn compact_messages(
+    messages: &[Message],
+    keep_recent: usize,
+) -> (Vec<Message>, String, usize) {
+    if messages.len() <= keep_recent + 1 {
+        return (messages.to_vec(), String::new(), 0);
+    }
+    let first = messages[0].clone();
+    let split = messages.len() - keep_recent;
+    let dropped = &messages[1..split];
+    let mut tool_counts: HashMap<String, usize> = HashMap::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut commands: Vec<String> = Vec::new();
+    for m in dropped {
+        for (id, name, input) in m.tool_uses() {
+            let _ = id;
+            *tool_counts.entry(name.clone()).or_insert(0) += 1;
+            match name.as_str() {
+                "write" | "edit" | "read" => {
+                    if let Some(p) = input.get("path").and_then(|p| p.as_str()) {
+                        if !files.contains(&p.to_string()) {
+                            files.push(p.to_string());
+                        }
+                    }
+                }
+                "bash" => {
+                    if let Some(c) = input.get("command").and_then(|c| c.as_str()) {
+                        let short: String = c.chars().take(60).collect();
+                        if commands.len() < 10 && !commands.contains(&short) {
+                            commands.push(short);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut summary = format!(
+        "[harness context compaction: {} earlier messages were summarized to stay within the context budget. Tools used: {}.",
+        dropped.len(),
+        tool_counts
+            .iter()
+            .map(|(k, v)| format!("{k} x{v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if !files.is_empty() {
+        summary.push_str(&format!(" Files touched: {}.", files.join(", ")));
+    }
+    if !commands.is_empty() {
+        summary.push_str(&format!(" Commands run: {}.", commands.join("; ")));
+    }
+    summary.push_str(" Re-read files if you need exact earlier content.]");
+    let mut out = vec![first, Message::user_text(summary.clone())];
+    out.extend_from_slice(&messages[split..]);
+    (out, summary, dropped.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::fake::{FakeProvider, ScriptStep, ScriptToolCall};
+    use crate::tools::{AllowGate, DenyGate, ToolRegistry};
+    use serde_json::json;
+
+    fn agent_with(steps: Vec<ScriptStep>, config: AgentConfig) -> Agent {
+        let provider = Arc::new(FakeProvider::new(steps));
+        let tools = Arc::new(ToolRegistry::new(Arc::new(AllowGate)));
+        Agent::new(provider, "fake-1", tools, config)
+    }
+
+    #[tokio::test]
+    async fn loop_completes_with_tool_use() {
+        let agent = agent_with(
+            vec![
+                ScriptStep {
+                    text: Some("working".into()),
+                    tool_calls: vec![ScriptToolCall {
+                        name: "bash".into(),
+                        input: json!({"argv": ["echo", "hi"]}),
+                    }],
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+                ScriptStep {
+                    text: Some("done".into()),
+                    tool_calls: vec![],
+                    input_tokens: 20,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+            ],
+            AgentConfig::default(),
+        );
+        let out = agent
+            .run("t1", vec![Message::user_text("say hi")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.final_text, "done");
+        assert_eq!(out.steps, 2);
+        assert_eq!(out.usage.total(), 40);
+        assert_eq!(out.cost_usd, Some(0.002));
+        // Trace contains one llm span per call and one tool span.
+        let kinds: Vec<&str> = out.trace.spans.iter().map(|s| s.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["llm", "tool", "llm"]);
+    }
+
+    #[tokio::test]
+    async fn max_steps_stops_loop() {
+        let step = ScriptStep {
+            text: None,
+            tool_calls: vec![ScriptToolCall {
+                name: "bash".into(),
+                input: json!({"argv": ["true"]}),
+            }],
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: None,
+        };
+        let mut cfg = AgentConfig::default();
+        cfg.max_steps = 3;
+        let agent = agent_with(vec![step.clone(), step.clone(), step.clone(), step], cfg);
+        let out = agent
+            .run("t2", vec![Message::user_text("loop")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::MaxSteps);
+        assert_eq!(out.cost_usd, None, "unknown cost must stay unknown");
+    }
+
+    #[tokio::test]
+    async fn token_budget_stops_loop() {
+        let mut cfg = AgentConfig::default();
+        cfg.token_budget = Some(15);
+        let agent = agent_with(
+            vec![ScriptStep {
+                text: Some("big".into()),
+                tool_calls: vec![ScriptToolCall {
+                    name: "bash".into(),
+                    input: json!({"argv": ["true"]}),
+                }],
+                input_tokens: 100,
+                output_tokens: 50,
+                cost_usd: None,
+            }],
+            cfg,
+        );
+        let out = agent
+            .run("t3", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::TokenBudget);
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_on_same_failure() {
+        let step = ScriptStep {
+            text: None,
+            tool_calls: vec![ScriptToolCall {
+                name: "bash".into(),
+                input: json!({"argv": ["false"]}),
+            }],
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: None,
+        };
+        let mut cfg = AgentConfig::default();
+        cfg.max_same_failure = 3;
+        cfg.max_consecutive_errors = 10;
+        let agent = agent_with(vec![step.clone(), step.clone(), step], cfg);
+        let out = agent
+            .run("t4", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert!(matches!(out.stop, AgentStop::CircuitBreaker(_)), "{:?}", out.stop);
+    }
+
+    #[tokio::test]
+    async fn spec_gate_refuses_without_spec() {
+        let mut cfg = AgentConfig::default();
+        cfg.require_spec = true;
+        let agent = agent_with(vec![], cfg);
+        let err = agent
+            .run("t5", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await;
+        assert!(err.is_err());
+        assert!(format!("{}", err.unwrap_err()).contains("spec gate"));
+    }
+
+    #[tokio::test]
+    async fn human_only_blocks_inside_loop() {
+        let provider = Arc::new(FakeProvider::new(vec![ScriptStep {
+            text: None,
+            tool_calls: vec![ScriptToolCall {
+                name: "bash".into(),
+                input: json!({"command": "git push origin main"}),
+            }],
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: None,
+        }]));
+        let tools = Arc::new(ToolRegistry::new(Arc::new(DenyGate)));
+        let mut cfg = AgentConfig::default();
+        cfg.max_consecutive_errors = 1;
+        let agent = Agent::new(provider, "fake-1", tools, cfg);
+        let out = agent
+            .run("t6", vec![Message::user_text("push it")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        // The push was blocked (tool error) and the breaker stopped the run.
+        assert!(matches!(out.stop, AgentStop::CircuitBreaker(_)));
+        let tool_span = out.trace.spans.iter().find(|s| s.kind == "tool").unwrap();
+        assert!(tool_span.error.as_ref().unwrap().contains("human-only"));
+    }
+
+    #[tokio::test]
+    async fn subagent_runs_and_nests_trace() {
+        let provider = Arc::new(FakeProvider::new(vec![
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "task".into(),
+                    input: json!({"task": "child task"}),
+                }],
+                input_tokens: 5,
+                output_tokens: 5,
+                cost_usd: None,
+            },
+            ScriptStep {
+                text: Some("child answer".into()),
+                tool_calls: vec![],
+                input_tokens: 5,
+                output_tokens: 5,
+                cost_usd: None,
+            },
+            ScriptStep {
+                text: Some("parent done".into()),
+                tool_calls: vec![],
+                input_tokens: 5,
+                output_tokens: 5,
+                cost_usd: None,
+            },
+        ]));
+        let tools = Arc::new(ToolRegistry::new(Arc::new(AllowGate)));
+        let agent = Agent::new(provider, "fake-1", tools, AgentConfig::default());
+        let out = agent
+            .run("t7", vec![Message::user_text("delegate")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.final_text, "parent done");
+        let tool_span = out.trace.spans.iter().find(|s| s.kind == "tool").unwrap();
+        assert_eq!(tool_span.children.len(), 1);
+        assert_eq!(tool_span.children[0].kind, "agent");
+    }
+
+    #[test]
+    fn critic_same_family_rejected() {
+        assert!(validate_critic("anthropic", "claude-sonnet-4-5", "anthropic", "claude-opus-4-5", false).is_err());
+        assert!(validate_critic("anthropic", "claude-sonnet-4-5", "openai", "gpt-5", false).is_ok());
+        assert!(validate_critic("anthropic", "claude-sonnet-4-5", "anthropic", "claude-opus-4-5", true).is_ok());
+        // Bedrock Claude is still the anthropic family.
+        assert!(validate_critic("anthropic", "claude-sonnet-4-5", "bedrock", "anthropic.claude-opus-4-5", false).is_err());
+    }
+
+    #[test]
+    fn compaction_summarizes_middle() {
+        let mut msgs = vec![Message::user_text("task")];
+        for i in 0..10 {
+            msgs.push(Message::assistant_text(format!("step {i}")));
+        }
+        let (out, summary, dropped) = compact_messages(&msgs, 3);
+        assert_eq!(dropped, 7);
+        assert_eq!(out.len(), 1 + 1 + 3);
+        assert!(summary.contains("summarized"));
+    }
+}
