@@ -69,6 +69,11 @@ enum Command {
     /// Write a working oah.toml in the current directory.
     /// Refuses to overwrite an existing file.
     Init,
+    /// MCP: serve the harness's built-in tools over stdio.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
 }
 
 #[derive(clap::Args)]
@@ -155,6 +160,14 @@ struct OrchestrateArgs {
     /// Where to write the OpenAgentEval-format trace (default: traces dir).
     #[arg(long)]
     trace_out: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Serve the built-in tools as an MCP server over stdio
+    /// (JSON-RPC 2.0, newline-delimited). Human-only actions are
+    /// denied by default, exactly as in the agent loop.
+    Serve,
 }
 
 #[derive(Subcommand)]
@@ -1224,6 +1237,11 @@ async fn main() {
         Command::Models { provider } => cmd_models(provider).map(|_| 0),
         Command::Orchestrate(args) => cmd_orchestrate(args).await,
         Command::Init => cmd_init().map(|_| 0),
+        Command::Mcp { action } => match action {
+            McpAction::Serve => open_agent_harness::tools::mcp_server::serve_stdio()
+                .await
+                .map(|_| 0),
+        },
     };
     match result {
         Ok(code) => std::process::exit(code),

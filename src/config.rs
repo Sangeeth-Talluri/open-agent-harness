@@ -35,9 +35,24 @@ pub struct Config {
     pub azure: Option<AzureSection>,
     #[serde(default)]
     pub checks: Vec<CheckDef>,
+    /// MCP servers to connect at startup (see `tools::mcp`).
+    /// ```toml
+    /// [[mcp.servers]]
+    /// name = "filesystem"
+    /// command = "npx"
+    /// args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    /// ```
+    #[serde(default)]
+    pub mcp: McpSection,
     /// Path the config was loaded from (not serialized).
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpSection {
+    #[serde(default)]
+    pub servers: Vec<crate::tools::mcp::McpServerConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +136,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mcp_server_defaults() {
+        let text = r#"
+[[mcp.servers]]
+name = "fs"
+command = "server-fs"
+"#;
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(cfg.mcp.servers.len(), 1);
+        let srv = &cfg.mcp.servers[0];
+        assert!(srv.args.is_empty());
+        assert!(srv.env.is_empty());
+        assert_eq!(srv.timeout_secs, 30);
+        let empty: Config = toml::from_str("").unwrap();
+        assert!(empty.mcp.servers.is_empty());
+    }
+
+    #[test]
     fn parses_full_config() {
         let text = r#"
 provider = "anthropic"
@@ -138,12 +170,28 @@ blocking = true
 name = "tests"
 command = "cargo test"
 min_checked = 1
+
+[[mcp.servers]]
+name = "stub"
+command = "mcp-stub"
+args = ["--fast"]
+timeout_secs = 10
+
+[mcp.servers.env]
+MCP_STUB_MODE = "test"
 "#;
         let cfg: Config = toml::from_str(text).unwrap();
         assert_eq!(cfg.provider.as_deref(), Some("anthropic"));
         assert_eq!(cfg.max_steps, Some(25));
         assert_eq!(cfg.checks.len(), 1);
         assert_eq!(cfg.checks[0].name, "tests");
+        assert_eq!(cfg.mcp.servers.len(), 1);
+        let srv = &cfg.mcp.servers[0];
+        assert_eq!(srv.name, "stub");
+        assert_eq!(srv.command, "mcp-stub");
+        assert_eq!(srv.args, vec!["--fast".to_string()]);
+        assert_eq!(srv.timeout_secs, 10);
+        assert_eq!(srv.env.get("MCP_STUB_MODE").map(|s| s.as_str()), Some("test"));
         let critic = cfg.critic.clone().unwrap();
         assert!(critic.blocking);
         let mut agent = AgentConfig::default();

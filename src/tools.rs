@@ -13,6 +13,14 @@ use std::sync::Arc;
 
 use crate::types::ToolDef;
 
+/// MCP client + `McpTool` (stdio JSON-RPC 2.0). See `mcp.rs`.
+pub mod mcp;
+/// Minimal stdio MCP server exposing the built-in tools. See
+/// `mcp_server.rs`.
+pub mod mcp_server;
+
+pub use mcp::{McpClient, McpError, McpServerConfig, McpTool};
+
 #[derive(Debug, Clone)]
 pub struct ToolOutput {
     pub content: String,
@@ -685,6 +693,17 @@ impl ToolRegistry {
 
     pub fn names(&self) -> Vec<String> {
         self.tools.iter().map(|t| t.def().name).collect()
+    }
+
+    /// Register an external tool (e.g. one discovered from an MCP
+    /// server) in the same registry as the built-ins. It goes through
+    /// the same human-only gate (`execute` consults `gate_subject`)
+    /// and the same result budget — there is no second path.
+    /// A name that collides with a built-in is shadowed by the
+    /// built-in (`execute` finds the first match), so a remote tool
+    /// can never override a local one.
+    pub fn register_external(&mut self, tool: Box<dyn Tool>) {
+        self.tools.push(tool);
     }
 
     /// Is this call on the human-only list?
