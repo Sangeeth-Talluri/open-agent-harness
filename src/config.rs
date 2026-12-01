@@ -32,6 +32,7 @@ pub struct Config {
     #[serde(default)]
     pub human_only_extra: Vec<String>,
     pub critic: Option<CriticSection>,
+    pub eval: Option<EvalSection>,
     pub azure: Option<AzureSection>,
     #[serde(default)]
     pub checks: Vec<CheckDef>,
@@ -63,6 +64,18 @@ pub struct CriticSection {
     pub blocking: bool,
     #[serde(default)]
     pub allow_same_family: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EvalSection {
+    /// Grade every run's trace automatically (default false).
+    #[serde(default)]
+    pub auto_eval: bool,
+    /// Path to an `oae` binary, or to an open-agent-eval checkout.
+    /// Same meaning as the `OAH_OAE_PATH` env var; the config value
+    /// wins when both are set.
+    #[serde(default)]
+    pub oae_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

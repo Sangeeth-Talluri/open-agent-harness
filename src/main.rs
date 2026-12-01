@@ -12,10 +12,14 @@ use std::sync::Arc;
 use open_agent_harness::agent::{
     validate_critic, Agent, AgentConfig, CriticConfig, EventSink,
 };
+use open_agent_harness::eval::{eval_span, EvalRunner};
+use open_agent_harness::graph::{extract_from_trace, Edge, EdgeType, Graph, Node, NodeType};
+use open_agent_harness::memory::{MemoryRecord, MemoryStore};
 use open_agent_harness::orchestrator::{
     can_advance, resolve_roles, BuildContract, Checkpoint, Phase, PhaseEvidence, ToolPolicy,
     ALL_TOOLS, DEMO_SCRIPT_JSON,
 };
+use open_agent_harness::trace::{Span, Trace, TraceBuilder};
 use open_agent_harness::auth::{
     self, CredentialStore, Resolver, Source, StoredCredential,
 };
@@ -24,9 +28,10 @@ use open_agent_harness::providers::fake::FakeProvider;
 use open_agent_harness::session::{self, SessionWriter};
 use open_agent_harness::spec;
 use open_agent_harness::tools::{
-    AllowGate, Approval, ApprovalGate, DenyGate, ToolContext, ToolRegistry,
+    mcp::McpClient, AllowGate, Approval, ApprovalGate, DenyGate, ToolContext, ToolRegistry,
 };
 use open_agent_harness::types::Message;
+use serde_json::json;
 
 #[derive(Parser)]
 #[command(name = "oah", version, about = "OpenAgentHarness — a Rust agent harness for every major LLM")]
@@ -56,6 +61,20 @@ enum Command {
         /// Working directory to verify.
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Also print the release-check report (passed / failed /
+        /// untested sections) after verify + canary.
+        #[arg(long)]
+        release_check: bool,
+    },
+    /// Search recalled memories from finished runs (token-overlap, no embeddings).
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
+    /// Query the knowledge graph: `oah graph <entity>`.
+    Graph {
+        #[command(subcommand)]
+        action: GraphAction,
     },
     /// List providers, models, families, and auth status.
     Models {
@@ -74,6 +93,41 @@ enum Command {
         #[command(subcommand)]
         action: McpAction,
     },
+}
+
+/// Subcommands for `oah memory`.
+#[derive(Subcommand)]
+enum MemoryAction {
+    /// Search memories: `oah memory search <query> [--limit N]`.
+    Search {
+        /// Query text (task description, file path, or failure signature).
+        query: String,
+        /// Max memories to show (default 5).
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
+}
+
+/// Subcommands for `oah graph`.
+#[derive(Subcommand)]
+enum GraphAction {
+    /// Show everything the graph knows about a file path.
+    File {
+        /// File path, e.g. `src/verify.rs`.
+        path: String,
+    },
+    /// Show failures with a matching signature, e.g. `exit code 4`.
+    Failures {
+        /// Failure-signature substring (case-insensitive).
+        signature: String,
+    },
+    /// Show memories relevant to a task description.
+    Memories {
+        /// Task description.
+        task: String,
+    },
+    /// Check the paper's three invariants and print violations.
+    Check,
 }
 
 #[derive(clap::Args)]
@@ -107,6 +161,10 @@ struct RunArgs {
     /// Where to write the OpenAgentEval-format trace (default: traces dir).
     #[arg(long)]
     trace_out: Option<PathBuf>,
+    /// Grade the run's own trace with OpenAgentEval after it finishes
+    /// (`[eval] auto_eval` in oah.toml does the same without the flag).
+    #[arg(long)]
+    eval: bool,
     /// Stream the model's text as it arrives (providers that support it).
     #[arg(long)]
     stream: bool,
@@ -260,6 +318,7 @@ struct Setup {
     registry: Arc<ToolRegistry>,
     agent_config: AgentConfig,
     critic: Option<CriticConfig>,
+    eval_config: open_agent_harness::eval::EvalConfig,
 }
 
 async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
@@ -311,6 +370,32 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     };
     let mut registry = ToolRegistry::new(gate);
     registry.human_only = cfg.human_only_list();
+
+    // MCP servers (design doc §5): discover each configured server
+    // and register its tools through the same registry — same gate,
+    // same budgets. Fail closed per server: a broken server registers
+    // zero tools and must not fail the whole run.
+    for srv in &cfg.mcp.servers {
+        match McpClient::spawn(srv.clone()).await {
+            Ok(client) => match client.discover().await {
+                Ok(tools) => {
+                    let n = tools.len();
+                    for t in tools {
+                        registry.register_external(Box::new(t));
+                    }
+                    eprintln!("[oah] mcp: registered {n} tools from '{}'", srv.name);
+                }
+                Err(e) => eprintln!(
+                    "[oah] mcp: server '{}' discovery failed, skipping: {e}",
+                    srv.name
+                ),
+            },
+            Err(e) => eprintln!(
+                "[oah] mcp: server '{}' unavailable, skipping: {e}",
+                srv.name
+            ),
+        }
+    }
 
     let mut provider_config = ProviderConfig::new();
     provider_config.base_url = args.base_url.clone().or_else(|| cfg.base_url.clone());
@@ -420,6 +505,14 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         registry: Arc::new(registry),
         agent_config,
         critic,
+        eval_config: cfg
+            .eval
+            .as_ref()
+            .map(|s| open_agent_harness::eval::EvalConfig {
+                auto_eval: s.auto_eval,
+                oae_path: s.oae_path.clone(),
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -456,7 +549,11 @@ fn trace_path(args: &RunArgs) -> Result<PathBuf> {
     Ok(dir.join(format!("trace-{ts}.json")))
 }
 
-fn print_outcome(outcome: &open_agent_harness::agent::RunOutcome, streamed: bool) {
+fn print_outcome(
+    outcome: &open_agent_harness::agent::RunOutcome,
+    streamed: bool,
+    budget_cost_usd: Option<f64>,
+) {
     if !streamed && !outcome.final_text.is_empty() {
         println!("{}", outcome.final_text);
     }
@@ -472,6 +569,30 @@ fn print_outcome(outcome: &open_agent_harness::agent::RunOutcome, streamed: bool
             .unwrap_or_else(|| "unknown".to_string()),
         outcome.compactions,
     );
+    // Token economics: the spent-vs-budget line at the end of every run.
+    eprintln!(
+        "[oah] spend: {}",
+        outcome.spend_ledger.spent_vs_budget(budget_cost_usd)
+    );
+    let cache = outcome.spend_ledger.cache_report(
+        outcome
+            .trace
+            .meta
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        &outcome.trace.model,
+    );
+    if cache.read_tokens > 0 {
+        eprintln!(
+            "[oah] cache: {} tokens read from cache{}",
+            cache.read_tokens,
+            cache
+                .estimated_saved_usd
+                .map(|s| format!(" (saved ${s:.4})"))
+                .unwrap_or_default()
+        );
+    }
     for w in &outcome.warnings {
         eprintln!("[oah] warning: {w}");
     }
@@ -505,14 +626,19 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         );
         let stdin = std::io::stdin();
         let mut lines = stdin.lock().lines();
+        // The chat path keeps only the last turn's trace (each turn
+        // is a full run over the accumulated messages) and writes it
+        // at exit, so a chat session is gradable like a run.
+        let mut last_trace: Option<Trace> = None;
         if let Some(first) = &args.task {
             messages.push(Message::user_text(first.clone()));
             let mut events = PrintEvents { streamed: false };
             let outcome = agent
                 .run("chat", messages.clone(), Some(&mut writer), &mut events)
                 .await?;
-            print_outcome(&outcome, events.streamed);
+            print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
             messages = outcome.messages.clone();
+            last_trace = Some(outcome.trace);
         }
         loop {
             eprint!("\n> ");
@@ -535,11 +661,18 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                 .await
             {
                 Ok(outcome) => {
-                    print_outcome(&outcome, events.streamed);
+                    print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
                     messages = outcome.messages.clone();
+                    last_trace = Some(outcome.trace);
                 }
                 Err(e) => eprintln!("[oah] error: {e}"),
             }
+        }
+        if let Some(trace) = last_trace {
+            let tp = trace_path(&args)?;
+            std::fs::write(&tp, trace.to_json())?;
+            eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
+            record_run_in_graph_and_memory(&trace, &session_path);
         }
         return Ok(0);
     }
@@ -549,17 +682,49 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         .ok_or_else(|| anyhow!("`oah run` needs a task: oah run \"your task\""))?;
     messages.push(Message::user_text(task.clone()));
     let mut events = PrintEvents { streamed: false };
-    let outcome = agent
+    let mut outcome = agent
         .run(&task, messages, Some(&mut writer), &mut events)
         .await?;
     let tp = trace_path(&args)?;
     std::fs::write(&tp, outcome.trace.to_json())?;
-    print_outcome(&outcome, events.streamed);
+    print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
     eprintln!("[oah] session: {}", session_path.display());
     eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
-    Ok(match outcome.stop {
-        open_agent_harness::agent::AgentStop::Completed => 0,
-        _ => 2,
+    // Memory + knowledge graph: record this run, then append a memory
+    // for the next run to recall. Best-effort (see the helper).
+    record_run_in_graph_and_memory(&outcome.trace, &session_path);
+    // --eval (or [eval] auto_eval): grade the run's own trace with
+    // OpenAgentEval, append the eval span, and re-write the trace so
+    // the grade is visible in the exported file. The eval never grades
+    // its own span: it is appended after grading.
+    let mut eval_failed = false;
+    if args.eval || setup.eval_config.auto_eval {
+        let runner = EvalRunner::from_config(&setup.eval_config);
+        let verdict = runner.run(&outcome.trace);
+        eprintln!(
+            "[oah] eval: {}/{} resolved{} — {}",
+            verdict.resolved,
+            verdict.total,
+            verdict
+                .dollars_per_resolved
+                .map(|d| format!(" (${d:.2} per resolved)"))
+                .unwrap_or_default(),
+            if verdict.passed { "PASS" } else { "FAIL" }
+        );
+        if !verdict.passed {
+            eval_failed = true;
+        }
+        outcome.trace.spans.push(eval_span(&verdict));
+        std::fs::write(&tp, outcome.trace.to_json())?;
+    }
+    Ok(if eval_failed {
+        // A run that fails its eval is reported as failed, not completed.
+        2
+    } else {
+        match outcome.stop {
+            open_agent_harness::agent::AgentStop::Completed => 0,
+            _ => 2,
+        }
     })
 }
 
@@ -580,6 +745,7 @@ fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
         session: None,
         resume: None,
         trace_out: args.trace_out.clone(),
+        eval: false,
         stream: false,
         approve_all: false,
         ask: false,
@@ -592,9 +758,10 @@ fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
 /// A registry that enforces a phase's tool policy: every tool the
 /// phase does not allow is added to the human-only list, so the gate
 /// (deny in non-interactive runs) refuses the call and the refusal
-/// comes back as a tool error. This is enforcement at execution time;
-/// restricting the tool *definitions* offered to the model needs an
-/// `Agent` change — see INTEGRATION.md.
+/// comes back as a tool error. This is the second layer: the tool
+/// *definitions* offered to the model are also filtered by
+/// `AgentConfig::tool_allowlist` (see `phase_agent`), so the model
+/// never sees a disallowed tool in the first place.
 fn phase_registry(setup: &Setup, phase: Phase) -> Arc<ToolRegistry> {
     let mut reg = ToolRegistry::new(setup.registry.gate.clone());
     reg.human_only = setup.registry.human_only.clone();
@@ -609,11 +776,14 @@ fn phase_registry(setup: &Setup, phase: Phase) -> Arc<ToolRegistry> {
 
 /// One phase's agent: the shared provider/model, the phase's registry,
 /// and a role system prompt. Read-only phases get no subagents, so the
-/// `task` tool is not offered to them at all.
+/// `task` tool is not offered to them at all. The phase's tool policy
+/// is also applied as a definition allowlist, so the model is only
+/// offered the tools the phase allows.
 fn phase_agent(
     setup: &Setup,
     args: &RunArgs,
     registry: Arc<ToolRegistry>,
+    phase: Phase,
     system_prompt: String,
     single_model: bool,
     allow_subagents: bool,
@@ -622,6 +792,12 @@ fn phase_agent(
     cfg.system_prompt = Some(system_prompt);
     cfg.single_model = single_model;
     cfg.enable_subagents = allow_subagents;
+    cfg.tool_allowlist = Some(
+        ToolPolicy::allowed_tools(phase)
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    );
     let mut agent = Agent::new(
         setup.provider.clone(),
         setup.model.clone(),
@@ -706,6 +882,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         &setup,
         &run_args,
         phase_registry(&setup, Phase::Plan),
+        Phase::Plan,
         "You are the Planner. Read the task and the build contract, inspect the workspace with read-only tools (read, grep, glob, ls), and produce the plan. Do not write or edit files and do not run commands.".to_string(),
         single_model,
         false,
@@ -721,7 +898,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
             &mut events,
         )
         .await?;
-    print_outcome(&plan_outcome, events.streamed);
+    print_outcome(&plan_outcome, events.streamed, setup.agent_config.cost_budget_usd);
     if plan_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
         eprintln!("[oah orchestrate] plan phase did not complete (stop: {}); stopping before build", plan_outcome.stop.as_str());
         return Ok(2);
@@ -733,6 +910,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         &setup,
         &run_args,
         setup.registry.clone(),
+        Phase::Build,
         "You are the Executor. Carry out the build contract: implement the change, using write/edit/bash as needed. Own the files listed in the contract.".to_string(),
         single_model,
         true,
@@ -749,7 +927,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
             &mut events,
         )
         .await?;
-    print_outcome(&exec_outcome, events.streamed);
+    print_outcome(&exec_outcome, events.streamed, setup.agent_config.cost_budget_usd);
     let tp = trace_path(&run_args)?;
     std::fs::write(&tp, exec_outcome.trace.to_json())?;
     eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
@@ -758,9 +936,10 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         return Ok(2);
     }
 
-    // 5. Test phase — honest checks when configured; otherwise the
-    // executor's own completed run is the Test evidence for this slice
-    // (wiring `oah verify` into the gate is an INTEGRATION.md item).
+    // 5. Test phase — honest checks when configured. With no checks
+    // configured there is no Test evidence: the gate blocks Ship
+    // (add [[checks]] to oah.toml to pass it) — except in the
+    // scripted-demo mode, where there is nothing real to verify.
     println!("[oah orchestrate] phase: test");
     let cfg = open_agent_harness::config::load()?;
     let cwd = run_args
@@ -768,8 +947,13 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let verify_passed = if cfg.checks.is_empty() {
-        println!("[oah orchestrate] no [[checks]] configured — Test evidence is the executor's completed run");
-        true
+        if setup.provider_id == "fake" {
+            println!("[oah orchestrate] no [[checks]] configured — demo mode, nothing real to verify");
+            true
+        } else {
+            println!("[oah orchestrate] no [[checks]] configured — Test evidence missing; the Ship gate will block. Add [[checks]] to oah.toml.");
+            false
+        }
     } else {
         let report = open_agent_harness::verify::verify(&cfg.checks, &cwd)?;
         for r in &report.results {
@@ -784,6 +968,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         &setup,
         &run_args,
         phase_registry(&setup, Phase::Review),
+        Phase::Review,
         "You are the Verifier, a fresh reviewer who did not write this code. Read the change and the executor's result, check it against the build contract's proof, and end with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK' with the reason. Read-only tools only.".to_string(),
         single_model,
         false,
@@ -800,7 +985,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
             &mut events,
         )
         .await?;
-    print_outcome(&ver_outcome, events.streamed);
+    print_outcome(&ver_outcome, events.streamed, setup.agent_config.cost_budget_usd);
     let verdict = ver_outcome.final_text.to_uppercase();
     let critic_passed = if ver_outcome.stop == open_agent_harness::agent::AgentStop::Completed
         && verdict.contains("VERDICT: PASS")
@@ -1185,7 +1370,251 @@ fn cmd_models(provider: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_verify(revert_test: bool, cwd: Option<PathBuf>) -> Result<i32> {
+/// Record a finished run in the knowledge graph and append a memory
+/// record for the next run to recall (design doc §9, paper §4).
+/// Best-effort: graph/memory failures are warnings, never run failures.
+fn record_run_in_graph_and_memory(trace: &Trace, session_path: &std::path::Path) {
+    let (nodes, edges) = extract_from_trace(trace);
+    let mut graph = match Graph::open() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("[oah] warning: could not open knowledge graph: {e}");
+            return;
+        }
+    };
+    for node in nodes {
+        let _ = graph.add_node(node);
+    }
+    for edge in edges {
+        let _ = graph.add_edge(edge);
+    }
+    // Files touched + failure signature, from the trace spans.
+    let mut files: Vec<String> = Vec::new();
+    let mut failure_signature: Option<String> = None;
+    fn walk(
+        spans: &[open_agent_harness::trace::Span],
+        files: &mut Vec<String>,
+        sig: &mut Option<String>,
+    ) {
+        for s in spans {
+            if s.kind == "tool" && matches!(s.name.as_str(), "read" | "write" | "edit") {
+                if let Some(p) = s.inputs.get("path").and_then(|v| v.as_str()) {
+                    if !files.contains(&p.to_string()) {
+                        files.push(p.to_string());
+                    }
+                }
+            }
+            if sig.is_none() {
+                if let Some(err) = &s.error {
+                    *sig = Some(err.lines().next().unwrap_or("").to_string());
+                }
+            }
+            walk(&s.children, files, sig);
+        }
+    }
+    walk(&trace.spans, &mut files, &mut failure_signature);
+    // Memory write-back (paper invariant 2: every Memory derived
+    // from a Run). Summary is the final text truncated to 500 chars.
+    let final_text = trace.final_output.as_str().unwrap_or("").to_string();
+    let summary: String = final_text.chars().take(500).collect();
+    let mut record = MemoryRecord::new(
+        session_path.to_string_lossy(),
+        trace.trace_id.clone(),
+        summary.clone(),
+    );
+    record.verdict = Some(trace.status.clone());
+    record.files = files.clone();
+    record.failure_signature = failure_signature;
+    match MemoryStore::open() {
+        Ok(mut store) => {
+            if let Err(e) = store.append(record.clone()) {
+                eprintln!("[oah] warning: could not append memory: {e}");
+            }
+        }
+        Err(e) => eprintln!("[oah] warning: could not open memory store: {e}"),
+    }
+    let memory_id = format!("memory:{}", record.id);
+    let _ = graph.add_node(
+        Node::new(&memory_id, NodeType::Memory, &record.summary).with_attrs(json!({
+            "summary": record.summary,
+            "files": record.files,
+            "failure_signature": record.failure_signature,
+        })),
+    );
+    let _ = graph.add_edge(Edge::new(
+        &memory_id,
+        format!("run:{}", trace.trace_id),
+        EdgeType::DerivedFrom,
+    ));
+    let violations = graph.verify_invariants();
+    if !violations.is_empty() {
+        eprintln!("[oah] graph invariants:");
+        for v in &violations {
+            eprintln!("  VIOLATION: {v}");
+        }
+    }
+}
+
+/// Record a verify run's checks in the graph as Check nodes, so the
+/// run's Verdict is justified by recorded checks (paper invariant 1).
+fn record_verify_in_graph(results: &[open_agent_harness::verify::CheckResult], label: &str) {
+    let mut builder = TraceBuilder::new(label, "oah-verify");
+    for r in results {
+        let mut span = Span::new("other", "verify");
+        span.inputs = json!({"check": r.name, "checked": r.checked});
+        span.outputs = json!(r.reason);
+        span.error = if r.passed { None } else { Some(r.reason.clone()) };
+        builder.push(span);
+    }
+    let all_passed = results.iter().all(|r| r.passed);
+    let trace = builder.finish(
+        if all_passed { "completed" } else { "failed" },
+        json!(label),
+        false,
+    );
+    record_run_in_graph_and_memory(&trace, std::path::Path::new("oah-verify"));
+}
+
+fn cmd_memory(action: MemoryAction) -> Result<i32> {
+    match action {
+        MemoryAction::Search { query, limit } => {
+            let store = MemoryStore::open()?;
+            let hits = store.search(&query, limit);
+            if hits.is_empty() {
+                println!("no memories match '{query}'");
+                return Ok(0);
+            }
+            for h in hits {
+                println!(
+                    "[{:.2}] {} (run {}, verdict {:?})",
+                    h.score, h.record.summary, h.record.source_run, h.record.verdict
+                );
+                if !h.record.files.is_empty() {
+                    println!("  files: {}", h.record.files.join(", "));
+                }
+                if let Some(sig) = &h.record.failure_signature {
+                    println!("  failure: {sig}");
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn cmd_graph(action: GraphAction) -> Result<i32> {
+    let graph = Graph::open()?;
+    match action {
+        GraphAction::File { path } => {
+            for run in graph.runs_for_file(&path) {
+                println!(
+                    "run {} — {} ({})",
+                    run.id,
+                    run.label,
+                    run.attrs
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                );
+            }
+            Ok(0)
+        }
+        GraphAction::Failures { signature } => {
+            for f in graph.failures_like(&signature) {
+                println!(
+                    "{} — {}",
+                    f.id,
+                    f.attrs
+                        .get("signature")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                );
+            }
+            Ok(0)
+        }
+        GraphAction::Memories { task } => {
+            for m in graph.memories_for(&task) {
+                println!("{} — {}", m.id, m.label);
+            }
+            Ok(0)
+        }
+        GraphAction::Check => {
+            let violations = graph.verify_invariants();
+            if violations.is_empty() {
+                println!("graph invariants: OK");
+                Ok(0)
+            } else {
+                for v in &violations {
+                    println!("VIOLATION: {v}");
+                }
+                Ok(1)
+            }
+        }
+    }
+}
+
+/// Release-check report (skills/release-check/SKILL.md step 6):
+/// passed / failed / untested in separate sections, with the
+/// "(none)" line printed so "nothing untested" is distinguishable
+/// from "untested not reported".
+///
+/// "Untested" is precise: a check that was not executed (spawn
+/// failed, exit code -1 — e.g. its command's binary is missing) or
+/// that exited 0 having checked 0 items (a vacuous pass: no
+/// evidence). A non-zero exit is FAILED even with 0 items checked,
+/// because a non-zero exit is evidence of failure. Per-check
+/// deliberate-fault canaries (names ending in
+/// "(deliberate-fault canary)") are machinery checks, not
+/// configured checks, and are excluded from the three sections.
+fn print_release_check_report(report: &open_agent_harness::verify::VerifyReport) {
+    let mut passed: Vec<&open_agent_harness::verify::CheckResult> = Vec::new();
+    let mut failed: Vec<&open_agent_harness::verify::CheckResult> = Vec::new();
+    let mut untested: Vec<(&open_agent_harness::verify::CheckResult, &str)> = Vec::new();
+    for r in &report.results {
+        if r.name.ends_with("(deliberate-fault canary)") {
+            continue;
+        }
+        if r.exit_code == -1 {
+            untested.push((r, "not executed: check command could not be started"));
+        } else if r.exit_code == 0 && r.checked == 0 {
+            untested.push((r, "0 items checked (vacuous pass — no evidence)"));
+        } else if r.passed {
+            passed.push(r);
+        } else {
+            failed.push(r);
+        }
+    }
+    println!(
+        "release-check: {}",
+        if failed.is_empty() && untested.is_empty() {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
+    println!("passed:");
+    if passed.is_empty() {
+        println!("  (none)");
+    }
+    for r in passed {
+        println!("  - {} — {} item(s) checked", r.name, r.checked);
+    }
+    println!("failed:");
+    if failed.is_empty() {
+        println!("  (none)");
+    }
+    for r in failed {
+        println!("  - {} — {}", r.name, r.reason);
+    }
+    println!("untested:");
+    if untested.is_empty() {
+        println!("  (none)");
+    }
+    for (r, why) in untested {
+        println!("  - {} — {why}", r.name);
+    }
+}
+
+fn cmd_verify(revert_test: bool, cwd: Option<PathBuf>, release_check: bool) -> Result<i32> {
     let cfg = open_agent_harness::config::load()?;
     let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     if cfg.checks.is_empty() {
@@ -1209,6 +1638,10 @@ fn cmd_verify(revert_test: bool, cwd: Option<PathBuf>) -> Result<i32> {
             println!("note: {n}");
         }
         println!("revert test: {}", if report.passed { "PASS" } else { "FAIL" });
+        // Record both runs in the graph so the revert kill is visible
+        // as checks justifying the verdict.
+        record_verify_in_graph(&report.baseline, "revert-test/baseline");
+        record_verify_in_graph(&report.reverted, "revert-test/reverted");
         return Ok(if report.passed { 0 } else { 1 });
     }
     let report = open_agent_harness::verify::verify(&cfg.checks, &cwd)?;
@@ -1222,6 +1655,10 @@ fn cmd_verify(revert_test: bool, cwd: Option<PathBuf>) -> Result<i32> {
         );
     }
     println!("verify: {}", if report.passed { "PASS" } else { "FAIL" });
+    record_verify_in_graph(&report.results, "verify");
+    if release_check {
+        print_release_check_report(&report);
+    }
     Ok(if report.passed { 0 } else { 1 })
 }
 
@@ -1233,7 +1670,13 @@ async fn main() {
         Command::Chat(args) => cmd_run(args, true).await,
         Command::Auth { action } => cmd_auth(action).await.map(|_| 0),
         Command::Doctor => cmd_doctor().map(|_| 0),
-        Command::Verify { revert_test, cwd } => cmd_verify(revert_test, cwd),
+        Command::Verify {
+            revert_test,
+            cwd,
+            release_check,
+        } => cmd_verify(revert_test, cwd, release_check),
+        Command::Memory { action } => cmd_memory(action).map(|_| 0),
+        Command::Graph { action } => cmd_graph(action).map(|_| 0),
         Command::Models { provider } => cmd_models(provider).map(|_| 0),
         Command::Orchestrate(args) => cmd_orchestrate(args).await,
         Command::Init => cmd_init().map(|_| 0),
