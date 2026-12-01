@@ -1,0 +1,47 @@
+[package]
+name = "open-agent-harness"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "OpenAgentHarness (oah) — a Rust agent harness for every major LLM, with the harness-engineering safety practices the field is missing: honest checks, a revert test, attempt limits, a human-only boundary, and OpenAgentEval-compatible traces."
+repository = "https://github.com/Sangeeth-Talluri/open-agent-harness"
+homepage = "https://github.com/Sangeeth-Talluri/open-agent-harness"
+keywords = ["agent", "llm", "harness", "ai", "cli"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "oah"
+path = "src/main.rs"
+
+[lib]
+name = "open_agent_harness"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+thiserror = "2"
+async-trait = "0.1"
+futures-util = "0.3"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+url = "2"
+urlencoding = "2"
+toml = "0.8"
+dirs = "6"
+uuid = { version = "1", features = ["v4"] }
+jsonwebtoken = "9"
+regex = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+
+[profile.release]
+lto = true

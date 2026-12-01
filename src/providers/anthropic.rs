@@ -1,0 +1,302 @@
+//! Anthropic Messages API adapter (native). Also the wire format
+//! used for OAuth (Claude subscription) tokens: those go in as a
+//! Bearer token plus the OAuth beta header.
+
+use anyhow::Result;
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::auth::ResolvedCredentials;
+use crate::pricing;
+use crate::provider::Provider;
+use crate::types::*;
+
+pub struct AnthropicProvider {
+    pub id: String,
+    pub client: reqwest::Client,
+    pub base_url: String,
+    pub credentials: ResolvedCredentials,
+}
+
+pub fn to_wire_messages(messages: &[Message]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for m in messages {
+        if m.role == Role::System {
+            continue; // system goes in the top-level field
+        }
+        let role = match m.role {
+            Role::Assistant => "assistant",
+            _ => "user",
+        };
+        let mut blocks = Vec::new();
+        for c in &m.content {
+            match c {
+                Content::Text { text } => blocks.push(json!({"type": "text", "text": text})),
+                Content::ToolUse { id, name, input } => {
+                    blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+                }
+                Content::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => blocks.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": content,
+                    "is_error": is_error,
+                })),
+            }
+        }
+        out.push(json!({"role": role, "content": blocks}));
+    }
+    out
+}
+
+pub fn from_wire_message(v: &Value) -> (Message, Usage, StopReason) {
+    let mut content = Vec::new();
+    let mut usage = Usage::default();
+    if let Some(blocks) = v.get("content").and_then(|c| c.as_array()) {
+        for b in blocks {
+            match b.get("type").and_then(|t| t.as_str()) {
+                Some("text") => {
+                    if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                        content.push(Content::text(t));
+                    }
+                }
+                Some("tool_use") => {
+                    content.push(Content::ToolUse {
+                        id: b.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
+                        name: b.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+                        input: b.get("input").cloned().unwrap_or(Value::Null),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(u) = v.get("usage") {
+        usage.input_tokens = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        usage.output_tokens = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        usage.cache_read_tokens = u
+            .get("cache_read_input_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        usage.cache_write_tokens = u
+            .get("cache_creation_input_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+    }
+    let stop = match v.get("stop_reason").and_then(|s| s.as_str()) {
+        Some("tool_use") => StopReason::ToolUse,
+        Some("max_tokens") => StopReason::MaxTokens,
+        Some("end_turn") | Some("stop_sequence") => StopReason::EndTurn,
+        Some(other) => StopReason::Other(other.to_string()),
+        None => StopReason::EndTurn,
+    };
+    (
+        Message {
+            role: Role::Assistant,
+            content,
+        },
+        usage,
+        stop,
+    )
+}
+
+impl AnthropicProvider {
+    fn request_body(&self, req: &ChatRequest, stream: bool) -> Value {
+        let mut body = json!({
+            "model": req.model,
+            "max_tokens": req.max_tokens,
+            "messages": to_wire_messages(&req.messages),
+            "stream": stream,
+        });
+        let system = req
+            .system
+            .clone()
+            .or_else(|| {
+                req.messages
+                    .iter()
+                    .find(|m| m.role == Role::System)
+                    .map(|m| m.text())
+            })
+            .filter(|s| !s.is_empty());
+        if let Some(sys) = system {
+            body["system"] = json!(sys);
+        }
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = Value::Array(
+                req.tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "input_schema": t.input_schema,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        body
+    }
+
+    fn build_request(&self, req: &ChatRequest, stream: bool) -> reqwest::RequestBuilder {
+        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        let mut b = self
+            .client
+            .post(&url)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json");
+        match &self.credentials {
+            ResolvedCredentials::ApiKey(key) => {
+                b = b.header("x-api-key", key);
+            }
+            ResolvedCredentials::BearerToken(token) => {
+                b = b
+                    .bearer_auth(token)
+                    .header("anthropic-beta", "oauth-2025-04-20");
+            }
+            _ => {}
+        }
+        b.json(&self.request_body(req, stream))
+    }
+
+    fn finish(&self, v: &Value, model: &str) -> ChatResponse {
+        let (message, usage, stop_reason) = from_wire_message(v);
+        let cost = pricing::cost_for(&self.id, model, &usage);
+        ChatResponse {
+            message,
+            usage,
+            stop_reason,
+            cost_usd: cost,
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for AnthropicProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        let resp = self.build_request(req, false).send().await?;
+        let resp = super::ensure_success(resp, "Anthropic API").await?;
+        let v: Value = resp.json().await?;
+        Ok(self.finish(&v, &req.model))
+    }
+
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &ChatRequest,
+        sink: &mut dyn StreamSink,
+    ) -> Result<ChatResponse> {
+        let resp = self.build_request(req, true).send().await?;
+        let resp = super::ensure_success(resp, "Anthropic API (stream)").await?;
+        // Accumulate the streamed message: text deltas and tool-use
+        // blocks whose JSON input arrives in pieces.
+        let mut text = String::new();
+        let mut blocks: Vec<(String, String, String)> = Vec::new(); // id, name, partial json
+        let mut usage = Usage::default();
+        let mut stop = StopReason::EndTurn;
+        let mut events: Vec<Value> = Vec::new();
+        super::read_sse(resp, |v| events.push(v.clone())).await?;
+        for v in &events {
+            match v.get("type").and_then(|t| t.as_str()) {
+                Some("message_start") => {
+                    if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
+                        usage.input_tokens =
+                            u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        usage.cache_read_tokens = u
+                            .get("cache_read_input_tokens")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                        usage.cache_write_tokens = u
+                            .get("cache_creation_input_tokens")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                    }
+                }
+                Some("content_block_start") => {
+                    if let Some(cb) = v.get("content_block") {
+                        if cb.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                            let id = cb.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+                            let name =
+                                cb.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                            sink.on_event(StreamEvent::ToolUseStart {
+                                id: id.clone(),
+                                name: name.clone(),
+                            })
+                            .await;
+                            blocks.push((id, name, String::new()));
+                        }
+                    }
+                }
+                Some("content_block_delta") => {
+                    if let Some(d) = v.get("delta") {
+                        match d.get("type").and_then(|t| t.as_str()) {
+                            Some("text_delta") => {
+                                if let Some(t) = d.get("text").and_then(|t| t.as_str()) {
+                                    text.push_str(t);
+                                    sink.on_event(StreamEvent::TextDelta(t.to_string())).await;
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                if let Some(p) = d.get("partial_json").and_then(|p| p.as_str()) {
+                                    if let Some(last) = blocks.last_mut() {
+                                        last.2.push_str(p);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some("message_delta") => {
+                    if let Some(u) = v.get("usage") {
+                        usage.output_tokens =
+                            u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    }
+                    if let Some(s) = v.get("delta").and_then(|d| d.get("stop_reason")).and_then(|s| s.as_str()) {
+                        stop = match s {
+                            "tool_use" => StopReason::ToolUse,
+                            "max_tokens" => StopReason::MaxTokens,
+                            _ => StopReason::EndTurn,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(Content::text(text));
+        }
+        for (id, name, partial) in blocks {
+            let input: Value = if partial.is_empty() {
+                Value::Object(Default::default())
+            } else {
+                serde_json::from_str(&partial).unwrap_or(Value::Null)
+            };
+            content.push(Content::ToolUse { id, name, input });
+        }
+        let cost = pricing::cost_for(&self.id, &req.model, &usage);
+        Ok(ChatResponse {
+            message: Message {
+                role: Role::Assistant,
+                content,
+            },
+            usage,
+            stop_reason: stop,
+            cost_usd: cost,
+        })
+    }
+}
