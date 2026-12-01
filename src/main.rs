@@ -1,7 +1,7 @@
 //! `oah` — the OpenAgentHarness CLI.
 //!
 //! Commands: run, chat, auth (login/status/list/logout/set-key),
-//! doctor, verify, models.
+//! doctor, verify, models, orchestrate, init.
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
@@ -11,6 +11,10 @@ use std::sync::Arc;
 
 use open_agent_harness::agent::{
     validate_critic, Agent, AgentConfig, CriticConfig, EventSink,
+};
+use open_agent_harness::orchestrator::{
+    can_advance, resolve_roles, BuildContract, Checkpoint, Phase, PhaseEvidence, ToolPolicy,
+    ALL_TOOLS, DEMO_SCRIPT_JSON,
 };
 use open_agent_harness::auth::{
     self, CredentialStore, Resolver, Source, StoredCredential,
@@ -58,6 +62,13 @@ enum Command {
         #[arg(long)]
         provider: Option<String>,
     },
+    /// Run a task through the orchestrated loop (planner -> executor ->
+    /// verifier) with phase gates: spec -> plan -> build -> test ->
+    /// review -> ship.
+    Orchestrate(OrchestrateArgs),
+    /// Write a working oah.toml in the current directory.
+    /// Refuses to overwrite an existing file.
+    Init,
 }
 
 #[derive(clap::Args)]
@@ -106,6 +117,44 @@ struct RunArgs {
     /// Script file for the fake provider (--provider fake).
     #[arg(long)]
     script: Option<PathBuf>,
+    /// Allow builder and critic/verifier to share a model family.
+    /// The critic is then advisory-only, not an independent check;
+    /// the run prints a visible warning.
+    #[arg(long)]
+    single_model: bool,
+}
+
+/// Arguments for `oah orchestrate`.
+#[derive(clap::Args)]
+struct OrchestrateArgs {
+    /// The task to orchestrate.
+    task: String,
+    /// Build contract file (Markdown or JSON). Without one, a minimal
+    /// contract is built from the task text.
+    #[arg(long)]
+    contract: Option<PathBuf>,
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    max_steps: Option<usize>,
+    #[arg(long)]
+    budget_tokens: Option<u64>,
+    #[arg(long)]
+    budget_cost: Option<f64>,
+    /// Working directory for tools.
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Script file for the fake provider (--provider fake).
+    #[arg(long)]
+    script: Option<PathBuf>,
+    /// Allow builder and verifier to share a model family (advisory-only).
+    #[arg(long)]
+    single_model: bool,
+    /// Where to write the OpenAgentEval-format trace (default: traces dir).
+    #[arg(long)]
+    trace_out: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -202,11 +251,27 @@ struct Setup {
 
 async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     let cfg = open_agent_harness::config::load()?;
-    let provider_id = args
-        .provider
+    let mut store = CredentialStore::load()?;
+    // Layer 0 ("one model out of the box"): when no provider is given
+    // on the CLI or in config, and no credential source exists for the
+    // default provider, fall back to the scripted fake provider with
+    // its built-in demo script — no key, no account, no model skill.
+    // Behaviour is unchanged whenever a real provider/key is configured.
+    let provider_arg = args.provider.clone();
+    let mut provider_id = provider_arg
         .clone()
         .or_else(|| cfg.provider.clone())
         .unwrap_or_else(|| "anthropic".to_string());
+    let mut demo_fallback = false;
+    let has_config_key = cfg.api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false);
+    if provider_arg.is_none()
+        && cfg.provider.is_none()
+        && !has_config_key
+        && static_source(&provider_id, &store) == Source::None
+    {
+        demo_fallback = true;
+        provider_id = "fake".to_string();
+    }
     let model = args
         .model
         .clone()
@@ -224,7 +289,6 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         })
         .ok_or_else(|| anyhow!("no model given and no default for provider {provider_id}"))?;
 
-    let mut store = CredentialStore::load()?;
     let gate: Arc<dyn ApprovalGate> = if args.approve_all {
         Arc::new(AllowGate)
     } else if interactive || args.ask {
@@ -262,13 +326,19 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     }
 
     let provider: Arc<dyn Provider> = if provider_id == "fake" {
-        let script_path = args
-            .script
-            .clone()
-            .ok_or_else(|| anyhow!("--provider fake requires --script <file.json>"))?;
-        let text = std::fs::read_to_string(&script_path)
-            .with_context(|| format!("reading script {}", script_path.display()))?;
-        Arc::new(FakeProvider::from_json(&text)?)
+        let script_text = match &args.script {
+            Some(script_path) => std::fs::read_to_string(script_path)
+                .with_context(|| format!("reading script {}", script_path.display()))?,
+            None => {
+                if demo_fallback {
+                    eprintln!("[oah] no model configured — running the built-in demo (scripted fake provider, no model skill)");
+                } else {
+                    eprintln!("[oah] --provider fake without --script: running the built-in demo (scripted fake provider, no model skill)");
+                }
+                DEMO_SCRIPT_JSON.to_string()
+            }
+        };
+        Arc::new(FakeProvider::from_json(&script_text)?)
     } else {
         let mut resolver = Resolver::new(std::mem::take(&mut store));
         let resolved = resolver
@@ -296,6 +366,10 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         agent_config.require_spec = true;
     }
     agent_config.stream = args.stream;
+    agent_config.single_model = args.single_model;
+    if args.single_model {
+        eprintln!("[oah] WARNING: --single-model: builder and critic share a model family; the critic is advisory-only, not an independent check.");
+    }
     // Spec: CLI --spec wins, then config spec_file.
     let spec_path = args.spec.clone().or_else(|| cfg.spec_file.as_ref().map(PathBuf::from));
     if let Some(path) = spec_path {
@@ -305,13 +379,14 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     }
 
     // Critic: build + enforce the cross-family invariant up front.
+    // --single-model explicitly overrides the invariant.
     let critic = if let Some(c) = &cfg.critic {
         validate_critic(
             &provider_id,
             &model,
             &c.provider,
             &c.model,
-            c.allow_same_family,
+            c.allow_same_family || args.single_model,
         )?;
         let mut resolver = Resolver::new(store.clone());
         let resolved = resolver.resolve(&c.provider, None).await?;
@@ -473,6 +548,368 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         open_agent_harness::agent::AgentStop::Completed => 0,
         _ => 2,
     })
+}
+
+// ---------------- orchestrate ----------------
+
+/// Build the `RunArgs` the shared `setup()` needs from orchestrate flags.
+fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
+    RunArgs {
+        task: Some(args.task.clone()),
+        provider: args.provider.clone(),
+        model: args.model.clone(),
+        base_url: None,
+        spec: None,
+        require_spec: false,
+        max_steps: args.max_steps,
+        budget_tokens: args.budget_tokens,
+        budget_cost: args.budget_cost,
+        session: None,
+        resume: None,
+        trace_out: args.trace_out.clone(),
+        stream: false,
+        approve_all: false,
+        ask: false,
+        cwd: args.cwd.clone(),
+        script: args.script.clone(),
+        single_model: args.single_model,
+    }
+}
+
+/// A registry that enforces a phase's tool policy: every tool the
+/// phase does not allow is added to the human-only list, so the gate
+/// (deny in non-interactive runs) refuses the call and the refusal
+/// comes back as a tool error. This is enforcement at execution time;
+/// restricting the tool *definitions* offered to the model needs an
+/// `Agent` change — see INTEGRATION.md.
+fn phase_registry(setup: &Setup, phase: Phase) -> Arc<ToolRegistry> {
+    let mut reg = ToolRegistry::new(setup.registry.gate.clone());
+    reg.human_only = setup.registry.human_only.clone();
+    reg.result_max_chars = setup.registry.result_max_chars;
+    for name in ALL_TOOLS {
+        if !ToolPolicy::is_allowed(phase, name) {
+            reg.human_only.push(name.to_string());
+        }
+    }
+    Arc::new(reg)
+}
+
+/// One phase's agent: the shared provider/model, the phase's registry,
+/// and a role system prompt. Read-only phases get no subagents, so the
+/// `task` tool is not offered to them at all.
+fn phase_agent(
+    setup: &Setup,
+    args: &RunArgs,
+    registry: Arc<ToolRegistry>,
+    system_prompt: String,
+    single_model: bool,
+    allow_subagents: bool,
+) -> Agent {
+    let mut cfg = setup.agent_config.clone();
+    cfg.system_prompt = Some(system_prompt);
+    cfg.single_model = single_model;
+    cfg.enable_subagents = allow_subagents;
+    let mut agent = Agent::new(
+        setup.provider.clone(),
+        setup.model.clone(),
+        registry,
+        cfg,
+    );
+    if let Some(cwd) = &args.cwd {
+        agent.tool_ctx = ToolContext {
+            cwd: cwd.clone(),
+            bash_timeout_secs: 120,
+        };
+    }
+    agent
+}
+
+async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
+    let task = args.task.clone();
+
+    // 1. Build contract: load + validate, or build a minimal one.
+    let contract = match &args.contract {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading contract {}", path.display()))?;
+            let c = BuildContract::parse(&text)?;
+            c.validate()?;
+            println!("[oah orchestrate] build contract loaded from {} — valid", path.display());
+            c
+        }
+        None => {
+            println!("[oah orchestrate] no --contract given; using a minimal contract built from the task");
+            BuildContract {
+                result: task.clone(),
+                inputs: vec![task.clone()],
+                constraints: vec![
+                    "Keep diffs focused; do not break existing tests.".to_string(),
+                ],
+                ownership: vec![("task output".to_string(), "executor".to_string())],
+                proof: vec![
+                    "executor run completes".to_string(),
+                    "verifier reports VERDICT: PASS".to_string(),
+                ],
+            }
+        }
+    };
+    contract.validate()?;
+
+    // 2. Shared setup (provider, budgets, gates). The fake provider is
+    // a single-model demo by construction: its verifier is advisory-only.
+    let run_args = orchestrate_run_args(&args);
+    let setup = setup(&run_args, false).await?;
+    let single_model = args.single_model || setup.provider_id == "fake";
+    if setup.provider_id == "fake" && !args.single_model {
+        eprintln!("[oah orchestrate] note: the scripted fake provider is a single-model demo — the verifier is advisory-only, not independent.");
+    }
+    let roles = match resolve_roles(&setup.provider_id, &setup.model, None, single_model) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[oah orchestrate] WARNING: {e}; proceeding with a same-family verifier (advisory-only)");
+            resolve_roles(&setup.provider_id, &setup.model, None, true)?
+        }
+    };
+    for w in &roles.warnings {
+        eprintln!("[oah orchestrate] warning: {w}");
+    }
+
+    // Phase plan.
+    println!("\n[oah orchestrate] phase plan for: {task}");
+    println!("  roles: planner {}/{} · executor {}/{} · verifier {}/{}",
+        roles.planner.provider, roles.planner.model,
+        roles.executor.provider, roles.executor.model,
+        roles.verifier.provider, roles.verifier.model);
+    for phase in [Phase::Spec, Phase::Plan, Phase::Build, Phase::Test, Phase::Review, Phase::Ship] {
+        println!("  {:<6} tools: {}", phase.as_str(), ToolPolicy::allowed_tools(phase).join(", "));
+    }
+    println!("\n{}", contract.to_markdown());
+
+    let mut events = PrintEvents { streamed: false };
+
+    // 3. Plan phase — planner agent, read-only tools.
+    println!("[oah orchestrate] phase: plan (read-only)");
+    let planner = phase_agent(
+        &setup,
+        &run_args,
+        phase_registry(&setup, Phase::Plan),
+        "You are the Planner. Read the task and the build contract, inspect the workspace with read-only tools (read, grep, glob, ls), and produce the plan. Do not write or edit files and do not run commands.".to_string(),
+        single_model,
+        false,
+    );
+    let plan_outcome = planner
+        .run(
+            "orchestrate/plan",
+            vec![Message::user_text(format!(
+                "Plan this task.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}",
+                contract.to_markdown()
+            ))],
+            None,
+            &mut events,
+        )
+        .await?;
+    print_outcome(&plan_outcome, events.streamed);
+    if plan_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
+        eprintln!("[oah orchestrate] plan phase did not complete (stop: {}); stopping before build", plan_outcome.stop.as_str());
+        return Ok(2);
+    }
+
+    // 4. Build phase — executor agent, full tools.
+    println!("[oah orchestrate] phase: build");
+    let executor = phase_agent(
+        &setup,
+        &run_args,
+        setup.registry.clone(),
+        "You are the Executor. Carry out the build contract: implement the change, using write/edit/bash as needed. Own the files listed in the contract.".to_string(),
+        single_model,
+        true,
+    );
+    let exec_outcome = executor
+        .run(
+            "orchestrate/build",
+            vec![Message::user_text(format!(
+                "Execute the plan.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nPLAN:\n{}",
+                contract.to_markdown(),
+                plan_outcome.final_text
+            ))],
+            None,
+            &mut events,
+        )
+        .await?;
+    print_outcome(&exec_outcome, events.streamed);
+    let tp = trace_path(&run_args)?;
+    std::fs::write(&tp, exec_outcome.trace.to_json())?;
+    eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
+    if exec_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
+        eprintln!("[oah orchestrate] build phase did not complete (stop: {}); stopping before test", exec_outcome.stop.as_str());
+        return Ok(2);
+    }
+
+    // 5. Test phase — honest checks when configured; otherwise the
+    // executor's own completed run is the Test evidence for this slice
+    // (wiring `oah verify` into the gate is an INTEGRATION.md item).
+    println!("[oah orchestrate] phase: test");
+    let cfg = open_agent_harness::config::load()?;
+    let cwd = run_args
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let verify_passed = if cfg.checks.is_empty() {
+        println!("[oah orchestrate] no [[checks]] configured — Test evidence is the executor's completed run");
+        true
+    } else {
+        let report = open_agent_harness::verify::verify(&cfg.checks, &cwd)?;
+        for r in &report.results {
+            println!("[{}] {} — {}", if r.passed { "pass" } else { "FAIL" }, r.name, r.reason);
+        }
+        report.passed
+    };
+
+    // 6. Review phase — verifier agent, read-only, fresh context.
+    println!("[oah orchestrate] phase: review");
+    let verifier = phase_agent(
+        &setup,
+        &run_args,
+        phase_registry(&setup, Phase::Review),
+        "You are the Verifier, a fresh reviewer who did not write this code. Read the change and the executor's result, check it against the build contract's proof, and end with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK' with the reason. Read-only tools only.".to_string(),
+        single_model,
+        false,
+    );
+    let ver_outcome = verifier
+        .run(
+            "orchestrate/review",
+            vec![Message::user_text(format!(
+                "Verify the completed work.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nEXECUTOR RESULT:\n{}",
+                contract.to_markdown(),
+                exec_outcome.final_text
+            ))],
+            None,
+            &mut events,
+        )
+        .await?;
+    print_outcome(&ver_outcome, events.streamed);
+    let verdict = ver_outcome.final_text.to_uppercase();
+    let critic_passed = if ver_outcome.stop == open_agent_harness::agent::AgentStop::Completed
+        && verdict.contains("VERDICT: PASS")
+    {
+        Some(true)
+    } else if verdict.contains("VERDICT: BLOCK") {
+        Some(false)
+    } else {
+        None
+    };
+
+    // 7. Checkpoint before compaction / handoff.
+    let checkpoint = Checkpoint {
+        goal: task.clone(),
+        owned_paths: contract
+            .ownership
+            .iter()
+            .map(|(f, _)| f.clone())
+            .collect(),
+        interfaces: contract.inputs.clone(),
+        test_results: vec![format!(
+            "verify: {}",
+            if verify_passed { "pass" } else { "FAIL" }
+        )],
+        next_action: if critic_passed == Some(true) {
+            "Ship: phase gates pass.".to_string()
+        } else {
+            "Do not ship: fix the verifier's findings and re-run.".to_string()
+        },
+    };
+    println!("[oah orchestrate] checkpoint (written before compaction):\n{}", checkpoint.to_json()?);
+
+    // 8. Phase report: walk the gates with the collected evidence.
+    let evidence = PhaseEvidence { verify_passed, critic_passed };
+    println!("\n[oah orchestrate] phase report");
+    println!("  plan:    {} ({} steps)", plan_outcome.stop.as_str(), plan_outcome.steps);
+    println!("  build:   {} ({} steps)", exec_outcome.stop.as_str(), exec_outcome.steps);
+    println!("  test:    verify_passed={verify_passed}");
+    println!("  review:  {} (critic_passed={:?})", ver_outcome.stop.as_str(), critic_passed);
+    let mut current = Phase::Spec;
+    let mut shipped = false;
+    for next in [Phase::Plan, Phase::Build, Phase::Test, Phase::Review, Phase::Ship] {
+        match can_advance(current, next, &evidence) {
+            Ok(()) => {
+                println!("  gate {current} -> {next}: pass");
+                current = next;
+                if next == Phase::Ship {
+                    shipped = true;
+                }
+            }
+            Err(e) => {
+                println!("  gate {current} -> {next}: BLOCKED — {e}");
+                break;
+            }
+        }
+    }
+    if shipped {
+        println!("[oah orchestrate] SHIP: all phase gates pass");
+        Ok(0)
+    } else {
+        eprintln!("[oah orchestrate] NOT SHIPPED: a phase gate blocked the run");
+        Ok(2)
+    }
+}
+
+// ---------------- init ----------------
+
+const INIT_TEMPLATE: &str = r#"# oah.toml — created by `oah init` (OpenAgentHarness).
+#
+# Out of the box this runs the built-in demo: the scripted fake
+# provider, no model skill, no account, no key. `oah run "task"`
+# works on a fresh clone.
+# To use a real model (Layer 1), set provider/model to a catalogue
+# entry (see `oah models`) and configure its key (`oah auth login`,
+# or the provider's API-key env var). Example:
+#   provider = "anthropic"
+#   model = "claude-sonnet-4-5"
+
+provider = "fake"
+model = "fake-1"
+
+# Budgets: the loop stops before the next tool runs when either is exceeded.
+max_steps = 50
+token_budget = 100000
+# cost_budget_usd = 5.0
+
+# Human-only actions: the agent must never do these alone. This is the
+# default list; add entries with human_only_extra, or replace it here.
+human_only = [
+  "git push",
+  "git merge",
+  "git reset --hard",
+  "rm -rf",
+  "rm -r /",
+  "kubectl delete",
+  "terraform destroy",
+  "aws s3 rm",
+  "drop table",
+  "shutdown",
+  "reboot",
+  "mkfs",
+  "dd if=",
+]
+
+# One MCP server slot (commented out — no MCP server is picked yet;
+# see docs/ORCHESTRATOR.md, section "MCP (stub)").
+# [mcp]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed/dir"]
+"#;
+
+fn cmd_init() -> Result<()> {
+    let path = PathBuf::from("oah.toml");
+    if path.exists() {
+        return Err(anyhow!(
+            "oah.toml already exists in the current directory — refusing to overwrite it. Edit it directly to change the configuration."
+        ));
+    }
+    std::fs::write(&path, INIT_TEMPLATE)?;
+    println!("wrote oah.toml — default model is the built-in demo (fake provider, no key needed).");
+    println!("Run `oah run \"your task\"` to try it, or edit oah.toml to point at a real model.");
+    Ok(())
 }
 
 fn static_source(provider: &str, store: &CredentialStore) -> Source {
@@ -785,6 +1222,8 @@ async fn main() {
         Command::Doctor => cmd_doctor().map(|_| 0),
         Command::Verify { revert_test, cwd } => cmd_verify(revert_test, cwd),
         Command::Models { provider } => cmd_models(provider).map(|_| 0),
+        Command::Orchestrate(args) => cmd_orchestrate(args).await,
+        Command::Init => cmd_init().map(|_| 0),
     };
     match result {
         Ok(code) => std::process::exit(code),

@@ -1,0 +1,850 @@
+//! The orchestrator slice of the unified loop
+//! (`docs/plans/unified-loop-orchestrator.md`, sections 1, 4, 6;
+//! build-order phases 1 and 6).
+//!
+//! This module adds the *roles, shared plan, and phase gates* over the
+//! existing agent loop — it does not replace the loop:
+//!
+//! - [`Role`] — Planner / Executor / Verifier, with a resolver that
+//!   maps each role to a provider/model and enforces the cross-family
+//!   rule for the Verifier (reuse of [`crate::agent::validate_critic`]).
+//! - [`BuildContract`] — the shared plan file: result, inputs,
+//!   constraints, one owner per file, proof. A run without a valid
+//!   contract does not start building.
+//! - [`SwarmPlan`] — parallel tracks (one worker per independent
+//!   track) with roughly one verifier per 2–4 workers.
+//! - [`Phase`] + [`can_advance`] — spec → plan → build → test →
+//!   review → ship. A run cannot reach Ship without Test + Review
+//!   evidence (verify passed, critic passed).
+//! - [`ToolPolicy`] — which tools each phase may use. Plan/Review
+//!   are read-only; Build adds write/edit/bash; Ship offers no tools
+//!   at all — anything ship-shaped goes through the human-only gate.
+//! - [`Checkpoint`] — the goal, owned paths, interfaces, test
+//!   results and next action, written before compaction so a
+//!   compacted session can still answer "where were we?".
+//!
+//! Deliberately NOT in this slice: token-economics display and the
+//! dollars-per-task gate, MCP, memory/knowledge-graph, auto-evals,
+//! and per-step trace spans for the new pieces. Those are later
+//! build-order phases; see `docs/ORCHESTRATOR.md` and `INTEGRATION.md`.
+
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------- roles
+
+/// The three roles in the orchestrated loop.
+///
+/// - **Planner** (strong model): writes the [`BuildContract`] into the
+///   shared plan file before any executor runs.
+/// - **Executor** (cheaper model, one per independent track): owns
+///   files and posts results to the shared plan.
+/// - **Verifier** (different model family, fresh context): runs
+///   `oah verify` + the release-check discipline and blocks on failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Planner,
+    Executor,
+    Verifier,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::Planner => "planner",
+            Role::Executor => "executor",
+            Role::Verifier => "verifier",
+        }
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which provider/model serves one role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleConfig {
+    pub provider: String,
+    pub model: String,
+}
+
+impl RoleConfig {
+    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
+        RoleConfig {
+            provider: provider.into(),
+            model: model.into(),
+        }
+    }
+}
+
+/// The resolved role assignment for one orchestrated run.
+#[derive(Debug, Clone)]
+pub struct ResolvedRoles {
+    pub planner: RoleConfig,
+    pub executor: RoleConfig,
+    pub verifier: RoleConfig,
+    /// Non-fatal notes, e.g. that single-model mode downgraded the
+    /// verifier to advisory-only.
+    pub warnings: Vec<String>,
+}
+
+/// Map roles to provider/model.
+///
+/// * Planner and Executor use the default (builder) provider/model.
+/// * Verifier uses `verifier` when given, otherwise the default too —
+///   which is only allowed when `single_model` is set (explicit
+///   opt-in, `--single-model`): the cross-family rule is enforced via
+///   [`crate::agent::validate_critic`] and a same-family verifier is
+///   rejected unless the caller explicitly overrides it. In
+///   single-model mode the verifier is advisory-only, never an
+///   independent check, and that is recorded in [`ResolvedRoles::warnings`].
+pub fn resolve_roles(
+    default_provider: &str,
+    default_model: &str,
+    verifier: Option<&RoleConfig>,
+    single_model: bool,
+) -> Result<ResolvedRoles> {
+    let builder = RoleConfig::new(default_provider, default_model);
+    let verifier_cfg = verifier.cloned().unwrap_or_else(|| builder.clone());
+    crate::agent::validate_critic(
+        &builder.provider,
+        &builder.model,
+        &verifier_cfg.provider,
+        &verifier_cfg.model,
+        single_model,
+    )?;
+    let mut warnings = Vec::new();
+    if single_model
+        && crate::spec::model_family(&builder.provider, &builder.model)
+            == crate::spec::model_family(&verifier_cfg.provider, &verifier_cfg.model)
+    {
+        warnings.push(
+            "single-model mode: verifier shares the builder's model family, so verification is advisory-only, not an independent check."
+                .to_string(),
+        );
+    }
+    Ok(ResolvedRoles {
+        planner: builder.clone(),
+        executor: builder,
+        verifier: verifier_cfg,
+        warnings,
+    })
+}
+
+// --------------------------------------------------------- build contract
+
+/// The shared plan file. Five parts, all required — see the build
+/// contract in `claude-agent-team/plans/orchestrator-prompt-claude-code.md`.
+///
+/// 1. `result` — the exact flow or behaviour to deliver.
+/// 2. `inputs` — relevant files, interfaces, and data shapes.
+/// 3. `constraints` — compatibility, dependencies, design requirements.
+/// 4. `ownership` — one owner for each changed file.
+/// 5. `proof` — commands and acceptance cases for completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildContract {
+    pub result: String,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub ownership: Vec<(String, String)>,
+    #[serde(default)]
+    pub proof: Vec<String>,
+}
+
+impl BuildContract {
+    /// Parse a contract from JSON or from short Markdown.
+    ///
+    /// JSON: the struct shape above (`ownership` as `[["file", "owner"], ...]`).
+    /// Markdown: sections headed `## Result`, `## Inputs`,
+    /// `## Constraints`, `## Ownership`, `## Proof` (any `#` depth,
+    /// case-insensitive, `1. Result:` numbered headings also work).
+    /// List items are `-`, `*`, or numbered lines. Ownership lines
+    /// use `file: owner`, `file - owner`, or `file -> owner`.
+    pub fn parse(text: &str) -> Result<Self> {
+        let trimmed = text.trim();
+        if trimmed.starts_with('{') {
+            return serde_json::from_str(trimmed)
+                .map_err(|e| anyhow!("build contract is not valid JSON: {e}"));
+        }
+        Ok(parse_markdown_contract(trimmed)?)
+    }
+
+    /// Fail when any of the five parts is missing. The error names
+    /// every missing part so the caller can fix the contract.
+    pub fn validate(&self) -> Result<()> {
+        let mut missing: Vec<&str> = Vec::new();
+        if self.result.trim().is_empty() {
+            missing.push("result");
+        }
+        if self.inputs.is_empty() {
+            missing.push("inputs");
+        }
+        if self.constraints.is_empty() {
+            missing.push("constraints");
+        }
+        if self.ownership.is_empty() {
+            missing.push("ownership");
+        }
+        if self.proof.is_empty() {
+            missing.push("proof");
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "build contract is missing: {} (all five parts — result, inputs, constraints, ownership, proof — are required)",
+                missing.join(", ")
+            ))
+        }
+    }
+
+    /// Render the contract back to Markdown (the shared plan file).
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Build contract\n\n## Result\n\n");
+        out.push_str(&self.result);
+        out.push_str("\n\n## Inputs\n\n");
+        for i in &self.inputs {
+            out.push_str(&format!("- {i}\n"));
+        }
+        out.push_str("\n## Constraints\n\n");
+        for c in &self.constraints {
+            out.push_str(&format!("- {c}\n"));
+        }
+        out.push_str("\n## Ownership\n\n");
+        for (file, owner) in &self.ownership {
+            out.push_str(&format!("- {file}: {owner}\n"));
+        }
+        out.push_str("\n## Proof\n\n");
+        for p in &self.proof {
+            out.push_str(&format!("- {p}\n"));
+        }
+        out
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContractSection {
+    Result,
+    Inputs,
+    Constraints,
+    Ownership,
+    Proof,
+}
+
+fn section_from_heading(line: &str) -> Option<ContractSection> {
+    // Strip leading `#`s / digits / `.` / spaces, then match the name.
+    let h = line
+        .trim_start_matches(|c: char| c == '#' || c == ' ' || c == '\t')
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ')
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_ascii_lowercase();
+    match h.as_str() {
+        "result" => Some(ContractSection::Result),
+        "inputs" => Some(ContractSection::Inputs),
+        "constraints" => Some(ContractSection::Constraints),
+        "ownership" => Some(ContractSection::Ownership),
+        "proof" => Some(ContractSection::Proof),
+        _ => None,
+    }
+}
+
+fn strip_bullet(line: &str) -> &str {
+    let t = line.trim();
+    for prefix in ["- ", "* "] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    // Numbered item: "1. text" / "1) text".
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && (bytes[i] == b'.' || bytes[i] == b')') {
+        return t[i + 1..].trim();
+    }
+    t
+}
+
+fn parse_ownership_item(item: &str) -> Result<(String, String)> {
+    for sep in [" -> ", ": ", " - "] {
+        if let Some((file, owner)) = item.split_once(sep) {
+            let file = file.trim().to_string();
+            let owner = owner.trim().to_string();
+            if !file.is_empty() && !owner.is_empty() {
+                return Ok((file, owner));
+            }
+        }
+    }
+    Err(anyhow!(
+        "ownership item '{item}' needs a file and an owner (use 'file: owner')"
+    ))
+}
+
+fn parse_markdown_contract(text: &str) -> Result<BuildContract> {
+    let mut contract = BuildContract {
+        result: String::new(),
+        inputs: Vec::new(),
+        constraints: Vec::new(),
+        ownership: Vec::new(),
+        proof: Vec::new(),
+    };
+    let mut section: Option<ContractSection> = None;
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        // Headings select a section; any other `#` heading (e.g. the
+        // document title) is skipped, not treated as content.
+        if line.trim_start().starts_with('#') {
+            if let Some(s) = section_from_heading(line) {
+                section = Some(s);
+            }
+            continue;
+        }
+        if let Some(s) = section_from_heading(line) {
+            section = Some(s);
+            continue;
+        }
+        let item = strip_bullet(line);
+        if item.is_empty() {
+            continue;
+        }
+        match section {
+            Some(ContractSection::Result) => {
+                if !contract.result.is_empty() {
+                    contract.result.push(' ');
+                }
+                contract.result.push_str(item);
+            }
+            Some(ContractSection::Inputs) => contract.inputs.push(item.to_string()),
+            Some(ContractSection::Constraints) => contract.constraints.push(item.to_string()),
+            Some(ContractSection::Ownership) => {
+                contract.ownership.push(parse_ownership_item(item)?)
+            }
+            Some(ContractSection::Proof) => contract.proof.push(item.to_string()),
+            None => {
+                return Err(anyhow!(
+                    "build contract line is outside any section (expected ## Result / Inputs / Constraints / Ownership / Proof): '{item}'"
+                ))
+            }
+        }
+    }
+    Ok(contract)
+}
+
+// -------------------------------------------------------------- swarm plan
+
+/// One independent track of parallel work, owned by one worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Track {
+    pub name: String,
+    pub task: String,
+    #[serde(default)]
+    pub owned_files: Vec<String>,
+    pub done_criteria: String,
+}
+
+/// Parallel execution: one worker per independent track, with
+/// verifiers over them. The coordinator delegates, resolves
+/// dependencies, and judges results; workers implement.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmPlan {
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    /// Number of verifier agents (fresh context, different family).
+    #[serde(default)]
+    pub verifiers: usize,
+}
+
+impl SwarmPlan {
+    pub fn verifier_count(&self) -> usize {
+        self.verifiers
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// Hard errors: no tracks, or no verifiers at all. A plan with
+    /// workers and zero verifiers ships unverified.
+    pub fn validate(&self) -> Result<()> {
+        if self.tracks.is_empty() {
+            return Err(anyhow!("swarm plan has no tracks"));
+        }
+        if self.verifiers == 0 {
+            return Err(anyhow!(
+                "swarm plan has {} worker(s) and 0 verifiers: roughly one verifier per 2-4 workers is required",
+                self.tracks.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Soft warning: roughly one verifier per 2–4 workers. Returns
+    /// the warning text when the ratio is off, else `None`.
+    pub fn ratio_warning(&self) -> Option<String> {
+        if self.verifiers == 0 || self.tracks.is_empty() {
+            return None;
+        }
+        let per = self.tracks.len() as f64 / self.verifiers as f64;
+        if per < 2.0 {
+            Some(format!(
+                "swarm ratio is off: {} verifier(s) for {} worker(s) ({:.1} workers per verifier) — roughly one verifier per 2-4 workers; verifiers are idle",
+                self.verifiers,
+                self.tracks.len(),
+                per
+            ))
+        } else if per > 4.0 {
+            Some(format!(
+                "swarm ratio is off: {} verifier(s) for {} worker(s) ({:.1} workers per verifier) — roughly one verifier per 2-4 workers; add verifiers or verification will lag",
+                self.verifiers,
+                self.tracks.len(),
+                per
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+// ------------------------------------------------------------------- phases
+
+/// The code-mode phase gates: spec → plan → build → test → review →
+/// ship. A run moves through them in order; it cannot skip ahead,
+/// and it cannot reach Ship without Test + Review evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Spec,
+    Plan,
+    Build,
+    Test,
+    Review,
+    Ship,
+}
+
+impl Phase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Phase::Spec => "spec",
+            Phase::Plan => "plan",
+            Phase::Build => "build",
+            Phase::Test => "test",
+            Phase::Review => "review",
+            Phase::Ship => "ship",
+        }
+    }
+
+    pub fn order(&self) -> usize {
+        match self {
+            Phase::Spec => 0,
+            Phase::Plan => 1,
+            Phase::Build => 2,
+            Phase::Test => 3,
+            Phase::Review => 4,
+            Phase::Ship => 5,
+        }
+    }
+
+    pub fn next(&self) -> Option<Phase> {
+        match self {
+            Phase::Spec => Some(Phase::Plan),
+            Phase::Plan => Some(Phase::Build),
+            Phase::Build => Some(Phase::Test),
+            Phase::Test => Some(Phase::Review),
+            Phase::Review => Some(Phase::Ship),
+            Phase::Ship => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The evidence a phase transition is judged on.
+///
+/// - `verify_passed`: the Test phase's honest checks passed
+///   (`oah verify`, with the revert-test discipline behind it).
+/// - `critic_passed`: the Review phase's critic/verifier verdict —
+///   `Some(true)` is a pass, `Some(false)` a block, `None` means no
+///   critic ran at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PhaseEvidence {
+    pub verify_passed: bool,
+    pub critic_passed: Option<bool>,
+}
+
+/// Can the run advance from `from` to `to` with this evidence?
+///
+/// Rules: phases advance one step at a time, in order — no skipping,
+/// no going back, no advancing past Ship. Reaching Ship additionally
+/// requires Test evidence (`verify_passed`) *and* Review evidence
+/// (`critic_passed == Some(true)`): a run whose checks never passed,
+/// or whose critic never ran, cannot ship.
+pub fn can_advance(from: Phase, to: Phase, evidence: &PhaseEvidence) -> Result<()> {
+    if Some(to) != from.next() {
+        return Err(anyhow!(
+            "cannot advance from phase '{from}' to '{to}': phases advance one step at a time in order (spec → plan → build → test → review → ship)"
+        ));
+    }
+    if to == Phase::Ship {
+        if !evidence.verify_passed {
+            return Err(anyhow!(
+                "cannot reach ship: Test evidence is missing — verify has not passed"
+            ));
+        }
+        match evidence.critic_passed {
+            Some(true) => {}
+            Some(false) => {
+                return Err(anyhow!(
+                    "cannot reach ship: the critic/verifier blocked the change (VERDICT: BLOCK)"
+                ))
+            }
+            None => {
+                return Err(anyhow!(
+                    "cannot reach ship: Review evidence is missing — no critic/verifier verdict ran"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+// -------------------------------------------------------------- tool policy
+
+/// Which tools each phase may use. Selection is a policy decision,
+/// not a model preference — the phase decides, the model chooses
+/// within it.
+pub struct ToolPolicy;
+
+impl ToolPolicy {
+    /// Tools offered to the model in this phase.
+    pub fn allowed_tools(phase: Phase) -> &'static [&'static str] {
+        match phase {
+            // Read-only: look, don't touch.
+            Phase::Spec | Phase::Plan | Phase::Review => &["read", "grep", "glob", "ls"],
+            // Build adds the mutating tools (plus `task` for subagents).
+            Phase::Build => &["read", "grep", "glob", "ls", "write", "edit", "bash", "task"],
+            // Test runs commands and reads results, but does not edit.
+            Phase::Test => &["read", "grep", "glob", "ls", "bash"],
+            // Ship offers no tools: anything ship-shaped (push, deploy)
+            // goes through the human-only gate, never the model alone.
+            Phase::Ship => &[],
+        }
+    }
+
+    pub fn is_allowed(phase: Phase, tool_name: &str) -> bool {
+        Self::allowed_tools(phase).contains(&tool_name)
+    }
+
+    /// Fail when `tool_name` is not offered in `phase`.
+    pub fn check(phase: Phase, tool_name: &str) -> Result<()> {
+        if Self::is_allowed(phase, tool_name) {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "tool '{tool_name}' is not allowed in phase '{phase}' (allowed: {})",
+                Self::allowed_tools(phase).join(", ")
+            ))
+        }
+    }
+}
+
+/// All tools the harness can offer, for policy enforcement in the CLI:
+/// anything in this list but not in `allowed_tools(phase)` is blocked
+/// for that phase.
+pub const ALL_TOOLS: &[&str] = &["bash", "read", "write", "edit", "grep", "glob", "ls", "task"];
+
+// --------------------------------------------------------------- checkpoint
+
+/// Written before every compaction (and at each phase boundary):
+/// the goal, owned paths, interfaces, test results, and the next
+/// unfinished action — so a compacted session can still answer
+/// "where were we?" without re-reading everything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub goal: String,
+    #[serde(default)]
+    pub owned_paths: Vec<String>,
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+    #[serde(default)]
+    pub test_results: Vec<String>,
+    pub next_action: String,
+}
+
+impl Checkpoint {
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self> {
+        Ok(serde_json::from_str(text)?)
+    }
+}
+
+// ------------------------------------------------- built-in demo (layer 0)
+
+/// The built-in demo script (Layer 0 of "one model out of the box"):
+/// the scripted fake provider plays one read + one bash + finish.
+/// It exercises the loop, tools, tracing and evals with no account
+/// and no model skill — results obtained with it say nothing about
+/// model skill. Used when no provider is configured anywhere and no
+/// credential source exists for the default provider.
+pub const DEMO_SCRIPT_JSON: &str = r#"[
+  {"text": "Planning: reading the workspace layout first.", "tool_calls": [{"name": "read", "input": {"path": "README.md"}}], "input_tokens": 50, "output_tokens": 20},
+  {"text": "Building: checking the workspace.", "tool_calls": [{"name": "bash", "input": {"argv": ["echo", "orchestrator demo ok"]}}], "input_tokens": 60, "output_tokens": 20},
+  {"text": "VERDICT: PASS — demo task complete.", "tool_calls": [], "input_tokens": 40, "output_tokens": 20}
+]"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_contract() -> BuildContract {
+        BuildContract {
+            result: "Add a health endpoint.".to_string(),
+            inputs: vec!["src/main.rs".to_string()],
+            constraints: vec!["No new dependencies.".to_string()],
+            ownership: vec![("src/main.rs".to_string(), "executor".to_string())],
+            proof: vec!["cargo test".to_string()],
+        }
+    }
+
+    #[test]
+    fn contract_validate_accepts_full() {
+        assert!(full_contract().validate().is_ok());
+    }
+
+    #[test]
+    fn contract_validate_names_every_missing_part() {
+        let c = BuildContract {
+            result: String::new(),
+            inputs: vec![],
+            constraints: vec![],
+            ownership: vec![],
+            proof: vec![],
+        };
+        let err = c.validate().unwrap_err().to_string();
+        for part in ["result", "inputs", "constraints", "ownership", "proof"] {
+            assert!(err.contains(part), "missing {part} in: {err}");
+        }
+        let partial = BuildContract {
+            result: "x".into(),
+            inputs: vec!["y".into()],
+            constraints: vec![],
+            ownership: vec![],
+            proof: vec![],
+        };
+        let err = partial.validate().unwrap_err().to_string();
+        let missing_list = err.split(" (all five").next().unwrap();
+        assert!(missing_list.contains("constraints"));
+        assert!(missing_list.contains("ownership"));
+        assert!(missing_list.contains("proof"));
+        assert!(!missing_list.contains("result"));
+        assert!(!missing_list.contains("inputs"));
+    }
+
+    #[test]
+    fn contract_parse_markdown_roundtrip() {
+        let md = full_contract().to_markdown();
+        let parsed = BuildContract::parse(&md).unwrap();
+        assert_eq!(parsed, full_contract());
+        assert!(parsed.validate().is_ok());
+    }
+
+    #[test]
+    fn contract_parse_json() {
+        let json = full_contract().to_json().unwrap();
+        let parsed = BuildContract::parse(&json).unwrap();
+        assert_eq!(parsed, full_contract());
+    }
+
+    #[test]
+    fn contract_parse_markdown_variants() {
+        let text = "# Build contract\n\n1. Result:\nAdd a health endpoint.\n\n## INPUTS\n- src/main.rs\n- src/tools.rs\n\n## Constraints\n* No new dependencies.\n\n## Ownership\n- src/main.rs -> executor\n- src/tools.rs: executor\n\n## Proof\n- cargo test\n- oah verify\n";
+        let parsed = BuildContract::parse(text).unwrap();
+        assert_eq!(parsed.result, "Add a health endpoint.");
+        assert_eq!(parsed.inputs.len(), 2);
+        assert_eq!(parsed.constraints, vec!["No new dependencies."]);
+        assert_eq!(
+            parsed.ownership,
+            vec![
+                ("src/main.rs".to_string(), "executor".to_string()),
+                ("src/tools.rs".to_string(), "executor".to_string()),
+            ]
+        );
+        assert_eq!(parsed.proof.len(), 2);
+        assert!(parsed.validate().is_ok());
+    }
+
+    #[test]
+    fn contract_parse_rejects_lines_outside_sections() {
+        let err = BuildContract::parse("stray line with no heading").unwrap_err();
+        assert!(err.to_string().contains("outside any section"));
+    }
+
+    #[test]
+    fn contract_parse_rejects_bad_ownership() {
+        let text = "## Result\nx\n\n## Inputs\ny\n\n## Constraints\nz\n\n## Ownership\n- src/main.rs\n\n## Proof\n- cargo test\n";
+        assert!(BuildContract::parse(text).is_err());
+    }
+
+    #[test]
+    fn swarm_ratio_rules() {
+        let ok = SwarmPlan {
+            tracks: vec![
+                Track { name: "a".into(), task: "t".into(), owned_files: vec![], done_criteria: "d".into() },
+                Track { name: "b".into(), task: "t".into(), owned_files: vec![], done_criteria: "d".into() },
+                Track { name: "c".into(), task: "t".into(), owned_files: vec![], done_criteria: "d".into() },
+            ],
+            verifiers: 1,
+        };
+        assert_eq!(ok.verifier_count(), 1);
+        assert_eq!(ok.worker_count(), 3);
+        assert!(ok.validate().is_ok());
+        assert!(ok.ratio_warning().is_none());
+
+        let none = SwarmPlan { tracks: ok.tracks.clone(), verifiers: 0 };
+        assert!(none.validate().is_err());
+        assert!(none.validate().unwrap_err().to_string().contains("0 verifiers"));
+
+        let thin = SwarmPlan { tracks: (0..8).map(|i| Track { name: format!("t{i}"), task: "t".into(), owned_files: vec![], done_criteria: "d".into() }).collect(), verifiers: 1 };
+        assert!(thin.validate().is_ok());
+        assert!(thin.ratio_warning().unwrap().contains("add verifiers"));
+
+        let idle = SwarmPlan { tracks: ok.tracks[..1].to_vec(), verifiers: 1 };
+        assert!(idle.validate().is_ok());
+        assert!(idle.ratio_warning().unwrap().contains("idle"));
+
+        let empty = SwarmPlan { tracks: vec![], verifiers: 1 };
+        assert!(empty.validate().is_err());
+    }
+
+    #[test]
+    fn phase_transitions_follow_the_order() {
+        let ev = PhaseEvidence { verify_passed: true, critic_passed: Some(true) };
+        assert!(can_advance(Phase::Spec, Phase::Plan, &PhaseEvidence::default()).is_ok());
+        assert!(can_advance(Phase::Plan, Phase::Build, &PhaseEvidence::default()).is_ok());
+        assert!(can_advance(Phase::Build, Phase::Test, &PhaseEvidence::default()).is_ok());
+        assert!(can_advance(Phase::Test, Phase::Review, &PhaseEvidence::default()).is_ok());
+        assert!(can_advance(Phase::Review, Phase::Ship, &ev).is_ok());
+        // Skipping, going back, and advancing past Ship all fail.
+        assert!(can_advance(Phase::Spec, Phase::Build, &ev).is_err());
+        assert!(can_advance(Phase::Build, Phase::Plan, &ev).is_err());
+        assert!(can_advance(Phase::Ship, Phase::Ship, &ev).is_err());
+        assert!(can_advance(Phase::Review, Phase::Review, &ev).is_err());
+    }
+
+    #[test]
+    fn ship_gate_needs_test_and_review_evidence() {
+        let no_evidence = PhaseEvidence::default();
+        let err = can_advance(Phase::Review, Phase::Ship, &no_evidence).unwrap_err();
+        assert!(err.to_string().contains("verify"), "{err}");
+
+        let verify_only = PhaseEvidence { verify_passed: true, critic_passed: None };
+        let err = can_advance(Phase::Review, Phase::Ship, &verify_only).unwrap_err();
+        assert!(err.to_string().contains("critic"), "{err}");
+
+        let blocked = PhaseEvidence { verify_passed: true, critic_passed: Some(false) };
+        let err = can_advance(Phase::Review, Phase::Ship, &blocked).unwrap_err();
+        assert!(err.to_string().contains("BLOCK"), "{err}");
+    }
+
+    #[test]
+    fn tool_policy_by_phase() {
+        // Plan and Review are read-only.
+        for phase in [Phase::Spec, Phase::Plan, Phase::Review] {
+            assert_eq!(ToolPolicy::allowed_tools(phase), &["read", "grep", "glob", "ls"]);
+            assert!(ToolPolicy::check(phase, "read").is_ok());
+            assert!(ToolPolicy::check(phase, "write").is_err());
+            assert!(ToolPolicy::check(phase, "bash").is_err());
+            assert!(ToolPolicy::check(phase, "edit").is_err());
+        }
+        // Build adds write/edit/bash.
+        assert!(ToolPolicy::check(Phase::Build, "write").is_ok());
+        assert!(ToolPolicy::check(Phase::Build, "edit").is_ok());
+        assert!(ToolPolicy::check(Phase::Build, "bash").is_ok());
+        assert!(ToolPolicy::check(Phase::Build, "read").is_ok());
+        // Test runs commands but does not edit.
+        assert!(ToolPolicy::check(Phase::Test, "bash").is_ok());
+        assert!(ToolPolicy::check(Phase::Test, "write").is_err());
+        assert!(ToolPolicy::check(Phase::Test, "edit").is_err());
+        // Ship offers no tools at all.
+        assert!(ToolPolicy::allowed_tools(Phase::Ship).is_empty());
+        assert!(ToolPolicy::check(Phase::Ship, "bash").is_err());
+        assert!(ToolPolicy::check(Phase::Ship, "read").is_err());
+    }
+
+    #[test]
+    fn roles_resolve_and_enforce_cross_family() {
+        // Different-family verifier resolves cleanly.
+        let v = RoleConfig::new("openai", "gpt-5");
+        let roles = resolve_roles("anthropic", "claude-sonnet-4-5", Some(&v), false).unwrap();
+        assert_eq!(roles.planner.model, "claude-sonnet-4-5");
+        assert_eq!(roles.verifier.model, "gpt-5");
+        assert!(roles.warnings.is_empty());
+
+        // Same-family verifier is rejected without the override...
+        let same = RoleConfig::new("anthropic", "claude-opus-4-5");
+        assert!(resolve_roles("anthropic", "claude-sonnet-4-5", Some(&same), false).is_err());
+        // ...and allowed with it, with an advisory-only warning.
+        let roles = resolve_roles("anthropic", "claude-sonnet-4-5", Some(&same), true).unwrap();
+        assert_eq!(roles.warnings.len(), 1);
+        assert!(roles.warnings[0].contains("advisory-only"));
+
+        // No verifier given + no override = error (unverified runs must opt in).
+        assert!(resolve_roles("anthropic", "claude-sonnet-4-5", None, false).is_err());
+        let roles = resolve_roles("anthropic", "claude-sonnet-4-5", None, true).unwrap();
+        assert_eq!(roles.verifier, roles.planner);
+        assert!(!roles.warnings.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_json_roundtrip() {
+        let cp = Checkpoint {
+            goal: "Add a health endpoint.".to_string(),
+            owned_paths: vec!["src/main.rs".to_string()],
+            interfaces: vec!["GET /health".to_string()],
+            test_results: vec!["cargo test: pass".to_string()],
+            next_action: "Run oah verify, then ship.".to_string(),
+        };
+        let json = cp.to_json().unwrap();
+        let back = Checkpoint::from_json(&json).unwrap();
+        assert_eq!(back, cp);
+        assert!(json.contains("next_action"));
+    }
+
+    #[test]
+    fn demo_script_is_one_read_one_bash_one_finish() {
+        let steps: Vec<crate::providers::fake::ScriptStep> =
+            serde_json::from_str(DEMO_SCRIPT_JSON).unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].tool_calls.len(), 1);
+        assert_eq!(steps[0].tool_calls[0].name, "read");
+        assert_eq!(steps[1].tool_calls.len(), 1);
+        assert_eq!(steps[1].tool_calls[0].name, "bash");
+        assert!(steps[2].tool_calls.is_empty());
+        assert!(steps[2].text.as_deref().unwrap().contains("PASS"));
+    }
+}

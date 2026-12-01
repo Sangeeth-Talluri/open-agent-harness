@@ -58,6 +58,10 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
     pub spec: Option<String>,
     pub require_spec: bool,
+    /// `--single-model`: builder and critic/verifier share a model
+    /// family. The critic is then advisory-only, not an independent
+    /// check; runs must print a visible warning (see main.rs).
+    pub single_model: bool,
 }
 
 impl Default for AgentConfig {
@@ -80,6 +84,7 @@ impl Default for AgentConfig {
             system_prompt: None,
             spec: None,
             require_spec: false,
+            single_model: false,
         }
     }
 }

@@ -24,6 +24,7 @@ pub mod agent;
 pub mod auth;
 pub mod cloud;
 pub mod config;
+pub mod orchestrator;
 pub mod pricing;
 pub mod provider;
 pub mod providers;
