@@ -18,6 +18,7 @@
 //! - [`trace`] — OpenAgentEval-compatible trace export.
 //! - [`verify`] — honest checks, canary self-test, revert test.
 //! - [`config`] — `oah.toml`.
+//! - [`eval`] — auto-evals: grade a run's trace with OpenAgentEval.
 //! - [`pricing`] — the model price table (unknown stays unknown).
 //! - [`memory`] — JSONL memory store: episodic records of finished
 //!   runs, token-overlap recall before planning.
@@ -28,6 +29,10 @@ pub mod agent;
 pub mod auth;
 pub mod cloud;
 pub mod config;
+pub mod economics;
+pub mod eval;
+pub mod graph;
+pub mod memory;
 pub mod orchestrator;
 pub mod pricing;
 pub mod provider;
@@ -38,6 +43,3 @@ pub mod tools;
 pub mod trace;
 pub mod types;
 pub mod verify;
-pub mod economics;
-pub mod memory;
-pub mod graph;
