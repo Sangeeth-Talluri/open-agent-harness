@@ -24,6 +24,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::economics::{
+    limit_reached, DelegationEntry, DelegationLog, ProjectedStep, QueryBudget, SpendEntry,
+    SpendLedger, StepKind,
+};
+use crate::memory::{recall_for_task, MemoryStore};
+use crate::orchestrator::Checkpoint;
 use crate::provider::Provider;
 use crate::session::{SessionEvent, SessionWriter};
 use crate::tools::{ToolContext, ToolRegistry};
@@ -56,6 +62,9 @@ pub struct AgentConfig {
     pub stream: bool,
     pub max_tokens: u32,
     pub system_prompt: Option<String>,
+    /// When set, only these tool names are offered to the model
+    /// (phase tool policy, orchestrator slice). None = all tools.
+    pub tool_allowlist: Option<Vec<String>>,
     pub spec: Option<String>,
     pub require_spec: bool,
     /// `--single-model`: builder and critic/verifier share a model
@@ -82,6 +91,7 @@ impl Default for AgentConfig {
             stream: false,
             max_tokens: 4096,
             system_prompt: None,
+            tool_allowlist: None,
             spec: None,
             require_spec: false,
             single_model: false,
@@ -129,6 +139,9 @@ pub struct RunOutcome {
     pub usage: Usage,
     /// Total cost, or None when any call's price was unknown.
     pub cost_usd: Option<f64>,
+    /// Per-step spend ledger (token economics): the source of truth
+    /// for spend; it must agree with `usage` / `cost_usd`.
+    pub spend_ledger: SpendLedger,
     pub trace: Trace,
     pub critic_review: Option<String>,
     pub warnings: Vec<String>,
@@ -231,6 +244,14 @@ impl Agent {
         if self.config.enable_subagents && self.depth < self.config.max_subagent_depth {
             defs.push(task_tool_def());
         }
+        // Phase tool policy (orchestrator slice): when an allowlist
+        // is set, the model is only offered the allowed tools — a
+        // planner never sees `write`, so it cannot waste a step on
+        // a denial for it. The per-phase registry's human-only
+        // denial stays as a second layer.
+        if let Some(allowed) = &self.config.tool_allowlist {
+            defs.retain(|d| allowed.iter().any(|a| a == &d.name));
+        }
         defs
     }
 
@@ -275,8 +296,24 @@ impl Agent {
         let mut builder = TraceBuilder::new(task_id, &self.model);
         builder.trace.meta["provider"] = json!(self.provider.id());
         builder.trace.meta["depth"] = json!(self.depth);
+        // Single-model runs are recorded in the trace: a graded trace
+        // must show the critic was same-family, not independent.
+        builder.trace.meta["single_model"] = json!(self.config.single_model);
         let mut total_usage = Usage::default();
         let mut total_cost: Option<f64> = Some(0.0);
+        // Token economics: per-step ledger + the mechanical gate.
+        // The ledger is the source of truth for spend; total_usage /
+        // total_cost stay as the running accumulators and must agree
+        // with ledger.totals() at the end of the run.
+        let mut ledger = SpendLedger::new();
+        let mut query_budget = QueryBudget::from_agent_config(&self.config);
+        // The loop's own max_steps check owns the step cap; the gate
+        // must not convert a finished final step into a budget stop.
+        query_budget.max_steps = None;
+        let mut subagents_spawned = 0usize;
+        // Lazily opened on first delegation; None keeps runs without
+        // subagents from creating the file.
+        let mut delegation_log: Option<DelegationLog> = None;
         let mut warnings = Vec::new();
         if self.config.cost_budget_usd.is_some() {
             warnings.push(
@@ -290,6 +327,43 @@ impl Agent {
         let mut compactions = 0usize;
         let mut stop = AgentStop::Completed;
         let mut final_text = String::new();
+
+        // Memory recall (design doc §9, paper §4): before planning,
+        // query the memory store for this task and put the shortlist
+        // in context. Failures rank first — they teach more. A missing
+        // or unreadable store must never fail a run: recall is advisory.
+        // Placed before the session write so the brief is persisted.
+        let task_text = messages
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.text())
+            .unwrap_or_default();
+        if !task_text.trim().is_empty() {
+            if let Ok(store) = MemoryStore::open() {
+                let recalled = recall_for_task(&store, &task_text, 5);
+                if !recalled.is_empty() {
+                    let ids: Vec<&str> =
+                        recalled.iter().map(|h| h.record.id.as_str()).collect();
+                    builder.trace.meta["memory_ids"] = json!(ids);
+                    let brief = recalled
+                        .iter()
+                        .map(|h| {
+                            format!(
+                                "- [score {:.2}] {} (run {}, verdict {:?})",
+                                h.score, h.record.summary, h.record.source_run, h.record.verdict
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    messages.insert(
+                        1.min(messages.len()),
+                        Message::user_text(format!(
+                            "[memory brief — relevant lessons from earlier runs; a rejected run is shown because its failure is instructive]\n{brief}"
+                        )),
+                    );
+                }
+            }
+        }
 
         if let Some(w) = session.as_deref_mut() {
             let _ = w.write_event(&SessionEvent::SessionStart {
@@ -341,6 +415,18 @@ impl Agent {
                 (Some(acc), Some(c)) => total_cost = Some(acc + c),
                 _ => total_cost = None,
             }
+            // Record this step in the economics ledger. Kind is
+            // Executor for the main loop; the critic call below
+            // records StepKind::Critic, subagent runs record
+            // StepKind::Subagent in the task-tool arm below.
+            ledger.record(SpendEntry::new(
+                self.provider.id(),
+                &self.model,
+                StepKind::Executor,
+                &resp.usage,
+                resp.cost_usd,
+                latency,
+            ));
             let mut llm_span = Span::new("llm", "chat");
             llm_span.tokens_in = resp.usage.input_tokens;
             llm_span.tokens_out = resp.usage.output_tokens;
@@ -377,6 +463,47 @@ impl Agent {
                 break;
             }
 
+            // Prospective gate (token economics §3): refuse the NEXT
+            // step before any tool executes when its projected cost
+            // would exceed the remaining budget. It runs only when
+            // there are tool calls to make — a run that finished
+            // needs no gate, and a completed final step must never
+            // be converted into a budget stop.
+            if query_budget.max_cost_usd.is_some() || query_budget.max_tokens.is_some() {
+                let spawns_subagent =
+                    tool_uses.iter().any(|(_, name, _)| name == TASK_TOOL_NAME)
+                        && self.config.enable_subagents
+                        && self.depth < self.config.max_subagent_depth;
+                let mut projected = ProjectedStep::new(
+                    self.provider.id(),
+                    &self.model,
+                    StepKind::Executor,
+                );
+                projected.estimated_input_tokens = crate::types::estimate_tokens(&messages);
+                projected.estimated_output_tokens = self.config.max_tokens as u64;
+                let (spent_usage, spent_cost) = ledger.totals();
+                projected.tokens_spent_so_far = spent_usage.total();
+                projected.cost_spent_so_far = spent_cost;
+                projected.steps_so_far = steps;
+                projected.subagents_so_far = subagents_spawned;
+                projected.spawns_subagent = spawns_subagent;
+                if let Err(e) = query_budget.check_before_step(&projected) {
+                    // A gate refusal is a budget stop, not a crash:
+                    // record it observably (see the spend-limit block
+                    // before the critic) and break.
+                    stop = if query_budget.max_cost_usd.is_some()
+                        && (e.to_string().contains("cost budget")
+                            || e.to_string().contains("unknown price"))
+                    {
+                        AgentStop::CostBudget
+                    } else {
+                        AgentStop::TokenBudget
+                    };
+                    warnings.push(format!("budget gate stopped the run: {e}"));
+                    break;
+                }
+            }
+
             // Execute the step's tool calls.
             let mut results = Vec::new();
             let mut step_had_error = false;
@@ -394,8 +521,61 @@ impl Agent {
                         .unwrap_or("")
                         .to_string();
                     match self.run_subagent(task_id, &sub_task, events).await {
-                        Ok((text, trace)) => (text, false, Some(trace)),
-                        Err(e) => (format!("subagent failed: {e}"), true, None),
+                        Ok((text, trace, child_usage, child_cost)) => {
+                            subagents_spawned += 1;
+                            // Attribute the delegated spend to this
+                            // parent task in the JSONL log.
+                            if delegation_log.is_none() {
+                                delegation_log = DelegationLog::open_default().ok();
+                            }
+                            if let Some(log) = &delegation_log {
+                                let _ = log.log(&DelegationEntry {
+                                    task: sub_task.clone(),
+                                    parent_task_id: task_id.to_string(),
+                                    depth: self.depth + 1,
+                                    tokens_spent: child_usage.total(),
+                                    cost_usd: child_cost,
+                                    reason: "task tool delegation".into(),
+                                    outcome: "completed".into(),
+                                });
+                            }
+                            // Delegated spend belongs to this run's
+                            // totals: the parent's ledger and usage
+                            // both include it, so they stay in
+                            // agreement (see the debug_assert below).
+                            total_usage.add(&child_usage);
+                            match (total_cost, child_cost) {
+                                (Some(acc), Some(c)) => total_cost = Some(acc + c),
+                                _ => total_cost = None,
+                            }
+                            ledger.record(SpendEntry::new(
+                                self.provider.id(),
+                                &self.model,
+                                StepKind::Subagent,
+                                &child_usage,
+                                child_cost,
+                                0.0, // child latency is inside its own spans
+                            ));
+                            (text, false, Some(trace))
+                        }
+                        Err(e) => {
+                            subagents_spawned += 1;
+                            if delegation_log.is_none() {
+                                delegation_log = DelegationLog::open_default().ok();
+                            }
+                            if let Some(log) = &delegation_log {
+                                let _ = log.log(&DelegationEntry {
+                                    task: sub_task.clone(),
+                                    parent_task_id: task_id.to_string(),
+                                    depth: self.depth + 1,
+                                    tokens_spent: 0,
+                                    cost_usd: None, // unknown: the child never reported spend
+                                    reason: "task tool delegation".into(),
+                                    outcome: format!("failed: {e}"),
+                                });
+                            }
+                            (format!("subagent failed: {e}"), true, None)
+                        }
                     }
                 } else {
                     let out = self.tools.execute(&self.tool_ctx, name, input).await;
@@ -474,6 +654,14 @@ impl Agent {
             if (context_tokens as f64) > (cap as f64) * self.config.compact_threshold
                 && messages.len() > self.config.keep_recent_messages + 2
             {
+                // Checkpoint before compaction (orchestrator slice):
+                // persist where the run stands before older messages
+                // are summarized away.
+                if let Some(w) = session.as_deref_mut() {
+                    let _ = w.write_event(&SessionEvent::Checkpoint {
+                        checkpoint: checkpoint_from_messages(&messages),
+                    });
+                }
                 let (compacted, summary, dropped) = compact_messages(
                     &messages,
                     self.config.keep_recent_messages,
@@ -498,6 +686,20 @@ impl Agent {
             }
         }
 
+        // Spend-limit observable (§3): if the run stopped on a
+        // budget, put the event in trace meta so a capped run is
+        // distinguishable from one that simply ended.
+        if matches!(stop, AgentStop::CostBudget | AgentStop::TokenBudget) {
+            if let Some(budget) = self.config.cost_budget_usd {
+                if let Some(event) = limit_reached(task_id, &ledger, budget) {
+                    builder.trace.meta["spend_limit"] =
+                        serde_json::from_str(&event.to_json()).unwrap_or_default();
+                }
+            }
+            builder.trace.meta["spent_vs_budget"] =
+                json!(ledger.spent_vs_budget(self.config.cost_budget_usd));
+        }
+
         // Cross-family critic (advisory unless configured blocking).
         let mut critic_review = None;
         if let Some(critic) = &self.critic {
@@ -509,6 +711,14 @@ impl Agent {
                             (Some(acc), Some(c)) => total_cost = Some(acc + c),
                             _ => total_cost = None,
                         }
+                        ledger.record(SpendEntry::new(
+                            critic.provider.id(),
+                            &critic.model,
+                            StepKind::Critic,
+                            &usage,
+                            cost,
+                            0.0, // run_critic does not time the call
+                        ));
                         let mut span = Span::new("llm", "critic");
                         span.tokens_in = usage.input_tokens;
                         span.tokens_out = usage.output_tokens;
@@ -533,6 +743,8 @@ impl Agent {
                 reason: stop.as_str().to_string(),
             });
         }
+        debug_assert_eq!(ledger.totals().0, total_usage);
+        debug_assert_eq!(ledger.spent_usd(), total_cost);
         let cost_unknown = total_cost.is_none();
         let trace = builder.finish(
             stop.trace_status(),
@@ -545,6 +757,7 @@ impl Agent {
             steps,
             usage: total_usage,
             cost_usd: total_cost,
+            spend_ledger: ledger,
             trace,
             critic_review,
             warnings,
@@ -558,7 +771,7 @@ impl Agent {
         task_id: &str,
         task: &str,
         events: &mut dyn EventSink,
-    ) -> Result<(String, Trace)> {
+    ) -> Result<(String, Trace, Usage, Option<f64>)> {
         let mut child_config = self.config.clone();
         child_config.max_steps = self.config.subagent_max_steps;
         child_config.context_cap_tokens = self.config.subagent_context_cap_tokens;
@@ -581,7 +794,38 @@ impl Agent {
             events,
         ))
         .await?;
-        Ok((outcome.final_text.clone(), outcome.trace))
+        Ok((
+            outcome.final_text.clone(),
+            outcome.trace,
+            outcome.usage,
+            outcome.cost_usd,
+        ))
+    }
+}
+
+/// Build a checkpoint from the run's messages so far: the goal is
+/// the first user message, owned paths are the files read, written,
+/// or edited so far. Written to the session file before compaction.
+fn checkpoint_from_messages(messages: &[Message]) -> Checkpoint {
+    let goal = messages.first().map(|m| m.text()).unwrap_or_default();
+    let mut owned_paths: Vec<String> = Vec::new();
+    for m in messages {
+        for (_, name, input) in m.tool_uses() {
+            if matches!(name.as_str(), "read" | "write" | "edit") {
+                if let Some(p) = input.get("path").and_then(|v| v.as_str()) {
+                    if !owned_paths.contains(&p.to_string()) {
+                        owned_paths.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Checkpoint {
+        goal,
+        owned_paths,
+        interfaces: vec![],
+        test_results: vec![],
+        next_action: "resume the loop from the checkpoint".to_string(),
     }
 }
 

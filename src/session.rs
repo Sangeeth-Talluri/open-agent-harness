@@ -25,6 +25,11 @@ pub enum SessionEvent {
         dropped_messages: usize,
         summary: String,
     },
+    /// Checkpoint written before a compaction, so a compacted
+    /// session can still answer "where were we?".
+    Checkpoint {
+        checkpoint: crate::orchestrator::Checkpoint,
+    },
     Stop {
         reason: String,
     },
