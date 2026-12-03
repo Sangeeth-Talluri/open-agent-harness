@@ -1,11 +1,10 @@
-# Fowler smell baseline — the Standards axis's shipped reference
+# the smell baseline — the Standards axis's shipped reference
 
 The baseline the Standards review axis judges against when a
 repo has no standards file of its own (and the floor under a
-repo file that says less). The smell *catalogue* is Martin
-Fowler's, from *Refactoring* (2nd ed., 2018) — the names and
-the idea are his; the one-line glosses below are this project's
-own wording. Repo standards override this baseline wherever
+repo file that says less). The smell *catalogue* below uses the standard
+names from the classic refactoring literature; the one-line
+glosses are this project's own wording. Repo standards override this baseline wherever
 they speak; where they are silent, the baseline applies.
 
 Smells are judgement calls, not crimes: a smell is a reason to

@@ -47,7 +47,7 @@ from the reply and recorded in the graph as Task nodes
 winning hypothesis becomes a lesson candidate (a second
 diagnosis of the same symptom promotes it).
 
-### B2. Two-axis critic (`src/review.rs`, `docs/fowler-smells.md`)
+### B2. Two-axis critic (`src/review.rs`, `docs/code-smells.md`)
 
 Orchestrate's single-build review phase and `oah verify
 --review` run two fresh-context agents in parallel on the

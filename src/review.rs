@@ -9,7 +9,7 @@
 //!   standards files discovered in-tree (`CODING_STANDARDS.md`,
 //!   `CONTRIBUTING.md`, `AGENTS.md`, `.oah/standards.md`, plus
 //!   the lessons-disposition standards file) OVER the shipped
-//!   Fowler smell baseline (`docs/fowler-smells.md`, embedded).
+//!   the smell baseline (`docs/code-smells.md`, embedded).
 //!   Smells are judgement calls: the axis must state the
 //!   concrete cost in this change, not just name the smell.
 //! - **Spec axis** — does the code do what the spec asked?
@@ -34,8 +34,8 @@ use anyhow::Result;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-/// The shipped Fowler smell baseline (docs/fowler-smells.md).
-pub const FOWLER_BASELINE: &str = include_str!("../docs/fowler-smells.md");
+/// The shipped the smell baseline (docs/code-smells.md).
+pub const SMELL_BASELINE: &str = include_str!("../docs/code-smells.md");
 
 /// One axis's verdict. `NotRun` carries the honest reason
 /// (no spec source, no verdict line, provider error).
@@ -193,7 +193,7 @@ pub fn standards_prompt(diff: &str, sources: &[(String, String)], build_text: &s
          Judge ONLY whether the change meets the standards below — not whether it does \
          what was asked (that is the Spec axis's job, not yours).\n\n\
          REPO STANDARDS (these override the baseline where they speak):\n{standards}\n\
-         SHIPPED BASELINE (Martin Fowler's smell catalogue; glosses are this project's):\n{FOWLER_BASELINE}\n\n\
+         SHIPPED BASELINE (the standard smell catalogue; glosses are this project's):\n{SMELL_BASELINE}\n\n\
          Rules: smells are judgement calls — cite the smell by name, point at the lines, \
          and state the concrete cost in THIS change, or do not raise it. Style nits the \
          standards do not mention are not findings.\n\n\
@@ -334,8 +334,8 @@ mod tests {
         let found = discover_standards(&dir, None);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].0, "AGENTS.md");
-        assert!(FOWLER_BASELINE.contains("Speculative Generality"));
-        assert!(FOWLER_BASELINE.contains("Fowler"));
+        assert!(SMELL_BASELINE.contains("Speculative Generality"));
+        assert!(SMELL_BASELINE.contains("Duplicated Code"));
         let prompt = standards_prompt("diff", &found, "built");
         assert!(prompt.contains("no unwrap in prod"));
         assert!(prompt.contains("AXIS VERDICT"));

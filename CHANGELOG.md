@@ -13,8 +13,8 @@
     cycle 1); hypotheses recorded as graph nodes off a Failure.
   - Two-axis critic (Standards × Spec, reported side by side,
     never merged) in orchestrate's review phase and
-    `oah verify --review`, with a shipped Fowler smell baseline
-    (`docs/fowler-smells.md`); the ship gate requires both axes.
+    `oah verify --review`, with a shipped the smell baseline
+    (`docs/code-smells.md`); the ship gate requires both axes.
   - Lessons dispositions (check / standard / pointer / prune)
     proposed at promotion and applied via `oah learn --apply`
     under per-kind verification; `NodeType::Lesson` graph nodes.

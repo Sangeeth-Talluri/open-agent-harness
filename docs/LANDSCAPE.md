@@ -113,7 +113,7 @@ Four bodies of writing now define the discipline (full synthesis in
   world"** — the repository as the system of record; progressive
   disclosure (`AGENTS.md` as a map, not a monolith); invariants enforced
   mechanically; entropy/garbage-collection agents fighting drift.
-- **Birgitta Böckeler (martinfowler.com), "Harness engineering for
+- **Birgitta Böckeler, "Harness engineering for
   coding agent users"** — guides (feedforward) + sensors (feedback) as
   one system; computational controls first; the steering loop: every
   repeated failure becomes a harness improvement.
