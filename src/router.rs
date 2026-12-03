@@ -645,6 +645,30 @@ pub fn manual_decision(provider: &str, model: &str, task_class: TaskClass) -> Mo
     }
 }
 
+/// A caller-chosen model for a team member (agent teams): the
+/// spawning call picked the model — an explicit pin, or the
+/// session default — not the router. Recorded on the member's
+/// config so its run never re-decides its own start (the member
+/// keeps the pool for resolving teammates and its own
+/// delegations) and its trace shows why it ran on that model.
+pub fn spawn_decision(provider: &str, model: &str, task_class: TaskClass) -> ModelDecision {
+    let cand = Candidate {
+        provider: provider.to_string(),
+        model: model.to_string(),
+    };
+    let score = score_candidate(task_class, &cand, 0);
+    ModelDecision {
+        task_class,
+        chosen_provider: provider.to_string(),
+        chosen_model: model.to_string(),
+        reason: "chosen by the team spawn (pin or session default); the router did not pick this agent's model"
+            .to_string(),
+        source: DecisionSource::Manual,
+        over_budget: false,
+        candidates: vec![score],
+    }
+}
+
 /// The router's candidate pool with live providers attached — what
 /// `setup` builds and the agent routes over.
 #[derive(Clone)]

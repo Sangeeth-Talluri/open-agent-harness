@@ -880,6 +880,32 @@ impl Team {
         self.waiters.lock().unwrap().remove(correlation_id);
     }
 
+    /// Absorb messages that arrived while a run was finishing
+    /// (after its last step boundary, so the loop never drained
+    /// them): asks become pending asks — answered from the run's
+    /// final text by `finish_run` — and everything else queues
+    /// for the next run. No message is lost at the boundary.
+    pub fn absorb_leftover(&self, name: &str, msgs: Vec<TeamMessage>) {
+        let mut agents = self.agents.lock().unwrap();
+        let Some(r) = agents.get_mut(name) else {
+            return;
+        };
+        for m in msgs {
+            match m.kind {
+                MessageKind::Ask => {
+                    if let Some(corr) = &m.correlation_id {
+                        r.pending_asks.push(PendingAsk {
+                            correlation_id: corr.clone(),
+                            from: m.from.clone(),
+                        });
+                    }
+                }
+                MessageKind::Stop => {}
+                _ => r.queued.push(m),
+            }
+        }
+    }
+
     /// Called by the step-boundary drain when an `ask` lands in a
     /// member's conversation.
     pub fn add_pending_ask(&self, agent: &str, correlation_id: &str, from: &str) {

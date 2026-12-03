@@ -34,7 +34,8 @@ use crate::orchestrator::Checkpoint;
 use crate::provider::Provider;
 use crate::session::{SessionEvent, SessionWriter};
 use crate::skills::SKILL_TOOL_NAME;
-use crate::tools::{ToolContext, ToolRegistry};
+use crate::team::{Delivery, MessageKind, Team, TeamMessage};
+use crate::tools::{Approval, ToolContext, ToolOutput, ToolRegistry};
 use crate::trace::{Span, Trace, TraceBuilder};
 use crate::types::*;
 
@@ -285,6 +286,54 @@ impl EventSink for NullEvents {}
 
 const TASK_TOOL_NAME: &str = "task";
 
+pub const TEAM_TOOL_NAME: &str = "team";
+pub const CONTEXT_TOOL_NAME: &str = "context";
+
+fn team_tool_def() -> ToolDef {
+    ToolDef {
+        name: TEAM_TOOL_NAME.to_string(),
+        description: "Work with your agent team. Verbs: spawn (lead only: start a named agent on a task), message (note/follow_up/stop to an agent; a follow_up wakes an idle agent), ask (ask an agent a question and BLOCK for its reply), board (the shared task board: list/add/claim/complete/block), context (the shared blackboard: read/write/list), status (roster + board + blackboard summary), stop (stop an agent). Team agents are persistent: they keep their conversation and can be resumed with follow-ups and questions.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "verb": {"type": "string", "enum": ["spawn", "message", "ask", "board", "context", "status", "stop"], "description": "What to do."},
+                "name": {"type": "string", "description": "Agent name (spawn: optional, auto-named agent-N; stop: required)."},
+                "role": {"type": "string", "description": "spawn: the new agent's role/purpose."},
+                "task": {"type": "string", "description": "spawn: the new agent's task."},
+                "model": {"type": "string", "description": "spawn: optional '<provider>:<model>' pin for the new agent."},
+                "to": {"type": "string", "description": "message/ask: recipient agent name."},
+                "text": {"type": "string", "description": "message/ask: the message or question text."},
+                "kind": {"type": "string", "enum": ["note", "follow_up", "stop"], "description": "message: kind (default note)."},
+                "timeout_secs": {"type": "integer", "description": "ask: seconds to wait for the reply (default 120)."},
+                "action": {"type": "string", "description": "board: list/add/claim/complete/block. context: read/write/list."},
+                "id": {"type": "integer", "description": "board: task id (claim/complete/block)."},
+                "title": {"type": "string", "description": "board add: task title."},
+                "note": {"type": "string", "description": "board complete: result note. board block: reason."},
+                "blocked_by": {"type": "string", "description": "board add: optional name of what this waits on."},
+                "key": {"type": "string", "description": "context: blackboard key (read/write)."},
+                "value": {"type": "string", "description": "context write: the note text."}
+            },
+            "required": ["verb"]
+        }),
+    }
+}
+
+fn context_tool_def() -> ToolDef {
+    ToolDef {
+        name: CONTEXT_TOOL_NAME.to_string(),
+        description: "The team blackboard: shared notes every team member can read and write. Actions: write (key + value; last writer wins), read (key), list (digest of keys + first lines). When you finish your run, your final text is posted automatically as result:<your-name>.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["read", "write", "list"], "description": "What to do."},
+                "key": {"type": "string", "description": "Blackboard key (read/write)."},
+                "value": {"type": "string", "description": "write: the note text."}
+            },
+            "required": ["action"]
+        }),
+    }
+}
+
 fn task_tool_def() -> ToolDef {
     ToolDef {
         name: TASK_TOOL_NAME.to_string(),
@@ -345,6 +394,24 @@ pub struct Agent {
     /// hooks for them. An empty runner (the default) still records
     /// the event spans; it just runs no commands.
     pub hooks: Arc<HookRunner>,
+    /// Agent teams (see `team.rs`): the session's team, when
+    /// `[team] enabled = true`. The lead and every member carry
+    /// it (it powers the `team` / `context` tools); `None`
+    /// (the default) = teams off, behaviour unchanged.
+    pub team: Option<Arc<Team>>,
+    /// Set only on team *member* agents: this agent's name and
+    /// live inbox. The lead has `team` but no link — that is also
+    /// how the loop knows who may spawn.
+    pub team_link: Option<TeamLink>,
+}
+
+/// A team member's identity + live inbox, carried by its `Agent`.
+/// Messages are delivered at step boundaries: the loop drains the
+/// inbox before each model call.
+pub struct TeamLink {
+    pub name: String,
+    pub team: Arc<Team>,
+    pub inbox: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<TeamMessage>>>,
 }
 
 struct SinkAdapter<'a> {
@@ -378,6 +445,8 @@ impl Agent {
             fallback: None,
             router: None,
             hooks: Arc::new(HookRunner::default()),
+            team: None,
+            team_link: None,
         }
     }
 
@@ -385,6 +454,13 @@ impl Agent {
         let mut defs = self.tools.defs();
         if self.config.enable_subagents && self.depth < self.config.max_subagent_depth {
             defs.push(task_tool_def());
+        }
+        // Agent teams: the lead and members get the team and
+        // blackboard tools. Absent when teams are off — the defs
+        // (and the tools' existence) are exactly as before.
+        if self.team.is_some() {
+            defs.push(team_tool_def());
+            defs.push(context_tool_def());
         }
         // Phase tool policy (orchestrator slice): when an allowlist
         // is set, the model is only offered the allowed tools — a
@@ -554,6 +630,16 @@ impl Agent {
             }
         }
 
+        // Agent teams: the lead drains its team inbox before the
+        // run starts, so notes/follow-ups/replies addressed to the
+        // lead land in this run's context. Members have a link and
+        // drain at step boundaries instead (below).
+        if let (Some(team), None) = (&self.team, &self.team_link) {
+            for m in team.lead_inbox_drain() {
+                messages.push(Message::user_text(m.render()));
+            }
+        }
+
         if let Some(w) = session.as_deref_mut() {
             let _ = w.write_event(&SessionEvent::SessionStart {
                 session_id: task_id.to_string(),
@@ -593,6 +679,32 @@ impl Agent {
                 break;
             }
             steps += 1;
+            // Agent teams: a member's inbox is drained at the step
+            // boundary — notes, follow-ups, questions, and replies
+            // land in the conversation before the next model call,
+            // and a stop message ends the run here.
+            if let Some(link) = &self.team_link {
+                link.team.set_progress(&link.name, steps, "working");
+                let (incoming, stop_req) = drain_team_inbox(link).await;
+                for m in &incoming {
+                    if m.kind == MessageKind::Ask {
+                        if let Some(corr) = &m.correlation_id {
+                            link.team.add_pending_ask(&link.name, corr, &m.from);
+                        }
+                    }
+                    let rendered = Message::user_text(m.render());
+                    messages.push(rendered.clone());
+                    if let Some(w) = session.as_deref_mut() {
+                        let _ = w.write_event(&SessionEvent::Message {
+                            message: rendered,
+                        });
+                    }
+                }
+                if stop_req {
+                    stop = AgentStop::Stopped;
+                    break;
+                }
+            }
             let req = ChatRequest {
                 model: active_model.clone(),
                 system: self.system_prompt(),
@@ -795,6 +907,10 @@ impl Agent {
             let mut step_had_success = false;
             for (id, name, input) in &tool_uses {
                 events.tool_call(name, input);
+                if let Some(link) = &self.team_link {
+                    link.team
+                        .set_progress(&link.name, steps, &format!("tool: {name}"));
+                }
                 let t0 = std::time::Instant::now();
                 // Lifecycle event: pre_tool. A pre_tool hook exiting
                 // with code 2 denies this call — the same semantics
@@ -876,6 +992,24 @@ impl Agent {
                             (format!("subagent failed: {e}"), true, None)
                         }
                     }
+                } else if name == TEAM_TOOL_NAME && self.team.is_some() {
+                    // Agent teams: executed by the loop (like the
+                    // `task` tool) because verbs spawn agents and
+                    // block on replies — but gated and budgeted
+                    // exactly like a registry tool.
+                    let out = self.exec_team_tool(input).await;
+                    (
+                        crate::tools::cap_result(&out.content, self.tools.result_max_chars),
+                        out.is_error,
+                        None,
+                    )
+                } else if name == CONTEXT_TOOL_NAME && self.team.is_some() {
+                    let out = self.exec_context_tool(input);
+                    (
+                        crate::tools::cap_result(&out.content, self.tools.result_max_chars),
+                        out.is_error,
+                        None,
+                    )
                 } else {
                     let out = self.tools.execute(&self.tool_ctx, name, input).await;
                     (out.content, out.is_error, None)
@@ -1361,6 +1495,11 @@ impl Agent {
             // The child routes its own delegations the same way.
             router: self.router.clone(),
             hooks: self.hooks.clone(),
+            // One-shot `task` children are not team members: no
+            // team tools, no inbox. (Team members are built by
+            // `build_member_agent`, a separate path.)
+            team: None,
+            team_link: None,
         };
         events.notice("subagent spawned");
         // Boxed: the subagent call makes `run` recursive.
@@ -1379,6 +1518,636 @@ impl Agent {
             outcome.stop,
             outcome.steps,
         ))
+    }
+}
+
+/// Drain a member's live inbox without blocking: everything
+/// queued so far, plus whether a stop was among it. Called at
+/// step boundaries only.
+async fn drain_team_inbox(link: &TeamLink) -> (Vec<TeamMessage>, bool) {
+    let mut rx = link.inbox.lock().await;
+    let mut msgs = Vec::new();
+    let mut stop = false;
+    while let Ok(m) = rx.try_recv() {
+        if m.kind == MessageKind::Stop {
+            stop = true;
+        } else {
+            msgs.push(m);
+        }
+    }
+    (msgs, stop)
+}
+
+/// The system prompt for a team member: its role, the team rules,
+/// and the current blackboard digest (bounded — keys + first
+/// lines, never the whole store).
+fn member_system_prompt(name: &str, role: &str, digest: &str) -> String {
+    let role = if role.trim().is_empty() {
+        "team agent"
+    } else {
+        role
+    };
+    format!(
+        "You are '{name}', a member of an agent team led by the lead agent. Your role: {role}.\n\
+         You share a blackboard with the team: use the `context` tool to read what teammates found and to publish what you learn. \
+         Use the `team` tool to message teammates (verbs: message, ask, board, context, status) and to claim board tasks. \
+         You cannot spawn new team agents — only the lead can.\n\
+         When you finish, your final reply is posted to the blackboard as result:{name} automatically.\n\n\
+         Team blackboard so far:\n{digest}"
+    )
+}
+
+/// The runner for one team member: executes the member's run with
+/// its own session file, then hands the outcome to the team for
+/// bookkeeping (state, cumulative spend, blackboard result post,
+/// ask replies, trace/ledger rollup). Spawned as a tokio task —
+/// cooperative async on one process, like the swarm workers.
+async fn run_team_member(team: Arc<Team>, name: String, agent: Agent, messages: Vec<Message>) {
+    let session_path = team.session_file_for(&name);
+    let mut writer = match SessionWriter::create(&session_path) {
+        Ok(w) => Some(w),
+        Err(_) => None,
+    };
+    let mut events = NullEvents;
+    let task_id = format!("{}/team/{}", team.session_id, name);
+    match agent
+        .run(&task_id, messages, writer.as_mut(), &mut events)
+        .await
+    {
+        Ok(mut outcome) => {
+            // Messages that arrived after the run's last step
+            // boundary are not lost: asks are answered from this
+            // run's final text, the rest queue for the next run.
+            if let Some(link) = &agent.team_link {
+                let (leftover, _) = drain_team_inbox(link).await;
+                if !leftover.is_empty() {
+                    team.absorb_leftover(&name, leftover);
+                }
+            }
+            outcome.spend_ledger.stamp_agent(&name);
+            let entries = outcome.spend_ledger.entries().to_vec();
+            let messages = std::mem::take(&mut outcome.messages);
+            let trace = outcome.trace;
+            team.finish_run(
+                &name,
+                &outcome.stop,
+                outcome.steps,
+                &outcome.usage,
+                outcome.cost_usd,
+                &outcome.final_text,
+                messages,
+                entries,
+                trace,
+            );
+        }
+        Err(e) => team.fail_run(&name, &e.to_string()),
+    }
+}
+
+impl Agent {
+    /// The caller's team identity: a member's name, or `"lead"`
+    /// for the lead agent.
+    fn team_from(&self) -> String {
+        self.team_link
+            .as_ref()
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| "lead".to_string())
+    }
+
+    /// The human-only gate, applied to loop-executed tools (team /
+    /// context) with the same semantics as the registry path:
+    /// match the configured patterns against the subject (or the
+    /// tool name), consult the gate on a match.
+    fn gate_denial(&self, name: &str, subject: &str) -> Option<String> {
+        for pat in &self.tools.human_only {
+            if crate::tools::matches_pattern(pat, subject)
+                || crate::tools::matches_pattern(pat, name)
+            {
+                return match self.tools.gate.approve(subject) {
+                    Approval::Allow => None,
+                    Approval::Deny => Some(format!(
+                        "human-only action blocked: '{subject}' matches human-only pattern '{pat}'. This action needs a human; it was not executed."
+                    )),
+                };
+            }
+        }
+        None
+    }
+
+    /// Resolve a member's provider from ids this session can
+    /// already build: the session model itself, the router pool,
+    /// or the routing fallback. Anything else is not available —
+    /// team agents never trigger a fresh credential resolution.
+    fn resolve_member_provider(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> Option<Arc<dyn Provider>> {
+        if provider_id == self.provider.id() && model == self.model {
+            return Some(self.provider.clone());
+        }
+        if let Some(pool) = &self.router {
+            if let Some(p) = pool.provider_for(provider_id, model) {
+                return Some(p);
+            }
+        }
+        if let Some((fp, fm)) = &self.fallback {
+            if fp.id() == provider_id && fm == model {
+                return Some(fp.clone());
+            }
+        }
+        None
+    }
+
+    /// Model resolution for a spawn, in the documented precedence:
+    /// explicit pin > router pick > session model. Returns the
+    /// provider, the model, and the router decision when the router
+    /// made the pick (seeded into the member's config so its trace
+    /// records why it ran on that model).
+    fn resolve_spawn_model(
+        &self,
+        task: &str,
+        model_spec: Option<&str>,
+    ) -> Result<(Arc<dyn Provider>, String, Option<crate::router::ModelDecision>)> {
+        if let Some(spec) = model_spec {
+            let (pid, model) = crate::config::parse_model_spec(spec)?;
+            return match self.resolve_member_provider(&pid, &model) {
+                Some(p) => Ok((p, model, None)),
+                None => Err(anyhow!(
+                    "model '{spec}' is not available to this run: it is not the session model, not in the router pool, and not the routing fallback. Team agents run on models this session can already build."
+                )),
+            };
+        }
+        if let Some(pool) = &self.router {
+            if !pool.candidates.is_empty() {
+                let prompt_tokens = crate::types::estimate_text_tokens(task);
+                if let Some(decision) = crate::router::decide(
+                    task,
+                    prompt_tokens,
+                    &pool.specs(),
+                    pool.budget_per_task,
+                ) {
+                    if let Some(p) =
+                        pool.provider_for(&decision.chosen_provider, &decision.chosen_model)
+                    {
+                        let model = decision.chosen_model.clone();
+                        return Ok((p, model, Some(decision)));
+                    }
+                }
+            }
+        }
+        Ok((self.provider.clone(), self.model.clone(), None))
+    }
+
+    /// Build the `Agent` for a team member from this (lead or
+    /// member) agent as the template: subagent caps, the member's
+    /// own budget, no spec gate, no critic, team tools on.
+    fn build_member_agent(
+        &self,
+        team: &Arc<Team>,
+        name: &str,
+        role: &str,
+        provider: Arc<dyn Provider>,
+        model: String,
+        decision: Option<crate::router::ModelDecision>,
+    ) -> Agent {
+        let mut cfg = self.config.clone();
+        cfg.max_steps = self.config.subagent_max_steps;
+        cfg.context_cap_tokens = self.config.subagent_context_cap_tokens;
+        cfg.token_budget = team
+            .settings
+            .default_agent_budget_tokens
+            .or(self.config.token_budget);
+        cfg.enable_subagents = team.lead_depth + 1 < cfg.max_subagent_depth;
+        // The member's start model was decided by the spawn (pin,
+        // router pick, or session default) — seed the decision in
+        // every case so the member's run records it instead of
+        // re-deciding, even though the member keeps the pool (it
+        // needs it to resolve teammates for agent-to-agent asks
+        // and to route its own delegations).
+        cfg.model_decision = Some(match decision {
+            Some(d) => d,
+            None => crate::router::spawn_decision(
+                provider.id(),
+                &model,
+                crate::router::classify(role, 0).class,
+            ),
+        });
+        cfg.tool_allowlist = None;
+        cfg.spec = None;
+        cfg.require_spec = false;
+        cfg.system_prompt = Some(member_system_prompt(name, role, &team.bb_digest(20)));
+        Agent {
+            provider,
+            model,
+            tools: self.tools.clone(),
+            tool_ctx: self.tool_ctx.clone(),
+            config: cfg,
+            critic: None,
+            depth: team.lead_depth + 1,
+            fallback: self.fallback.clone(),
+            // The pool stays attached (sibling resolution + the
+            // member's own delegations route per subtask); the
+            // member's own start is fixed by the seeded decision
+            // above, never re-decided.
+            router: self.router.clone(),
+            hooks: self.hooks.clone(),
+            team: Some(team.clone()),
+            team_link: None,
+        }
+    }
+
+    /// Launch a run for a registered agent on the given provider:
+    /// claim the run slot, build the member, compose its initial
+    /// messages (history + spawn task + queued messages), and
+    /// spawn the runner task.
+    fn launch_member_agent(
+        &self,
+        team: &Arc<Team>,
+        name: &str,
+        provider: Arc<dyn Provider>,
+        model: String,
+        decision: Option<crate::router::ModelDecision>,
+    ) -> Result<()> {
+        let snap = team
+            .snapshot(name)
+            .ok_or_else(|| anyhow!("no team agent named '{name}'"))?;
+        let mut agent =
+            self.build_member_agent(team, name, &snap.role, provider, model, decision);
+        let Some(setup) = team.begin_run(name) else {
+            return Err(anyhow!("agent '{name}' is already running"));
+        };
+        agent.team_link = Some(TeamLink {
+            name: name.to_string(),
+            team: team.clone(),
+            inbox: Arc::new(tokio::sync::Mutex::new(setup.receiver)),
+        });
+        let mut messages = setup.history;
+        if let Some(t) = &setup.first_task {
+            messages.push(Message::user_text(t.clone()));
+        }
+        for q in &setup.queued {
+            if q.kind == MessageKind::Ask {
+                if let Some(corr) = &q.correlation_id {
+                    team.add_pending_ask(name, corr, &q.from);
+                }
+            }
+            messages.push(Message::user_text(q.render()));
+        }
+        let team = team.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            run_team_member(team, name, agent, messages).await;
+        });
+        Ok(())
+    }
+
+    /// Resume an idle agent (it has queued messages, or just to
+    /// continue its conversation). Returns `Ok(false)` when it was
+    /// already running. Fails honestly when the agent is stopped
+    /// or its model can no longer be built by this session.
+    pub fn launch_member(&self, team: &Arc<Team>, name: &str) -> Result<bool> {
+        let snap = team
+            .snapshot(name)
+            .ok_or_else(|| anyhow!("no team agent named '{name}'"))?;
+        if snap.state == crate::team::AgentState::Stopped {
+            return Err(anyhow!(
+                "agent '{name}' was stopped and cannot be resumed"
+            ));
+        }
+        if team.is_running(name) {
+            return Ok(false);
+        }
+        let provider = self
+            .resolve_member_provider(&snap.provider, &snap.model)
+            .ok_or_else(|| {
+                anyhow!(
+                    "agent '{name}' runs on {}/{} which this session can no longer build; cannot resume it",
+                    snap.provider, snap.model
+                )
+            })?;
+        self.launch_member_agent(team, name, provider, snap.model.clone(), None)?;
+        Ok(true)
+    }
+
+    /// Spawn a new team agent (lead only — the caller checks) and
+    /// start its first run. Returns a summary for the tool result.
+    pub fn team_spawn(
+        &self,
+        team: &Arc<Team>,
+        name: Option<String>,
+        role: &str,
+        task: &str,
+        model_spec: Option<&str>,
+    ) -> Result<String> {
+        let name = match name {
+            Some(n) => n,
+            None => {
+                let existing = team.agent_names();
+                let mut i = 1;
+                loop {
+                    let candidate = format!("agent-{i}");
+                    if !existing.contains(&candidate) {
+                        break candidate;
+                    }
+                    i += 1;
+                }
+            }
+        };
+        team.check_spawn_budget(self.config.token_budget)?;
+        let (provider, model, decision) = self.resolve_spawn_model(task, model_spec)?;
+        let provider_id = provider.id().to_string();
+        team.register(
+            &name,
+            role,
+            &provider_id,
+            &model,
+            team.settings
+                .default_agent_budget_tokens
+                .or(self.config.token_budget),
+            task,
+        )?;
+        self.launch_member_agent(team, &name, provider, model.clone(), decision)?;
+        Ok(format!(
+            "spawned team agent '{name}' on {provider_id}/{model} (role: {}). It is running its task now. Message it with team verb=message, ask it a question with verb=ask (blocks for the reply), or check verb=status.",
+            if role.is_empty() { "team agent" } else { role }
+        ))
+    }
+
+    /// Ask a team agent a question and block for its reply.
+    /// Delivers the question (resuming an idle agent for the
+    /// answer), then waits on the correlation waiter with a
+    /// bounded timeout — a timeout is an honest error, never a
+    /// hang. Used by the `team` tool's ask verb and by chat's
+    /// `/ask` (with `from = "user"`).
+    pub async fn team_ask(
+        &self,
+        team: &Arc<Team>,
+        from: &str,
+        to: &str,
+        text: &str,
+        timeout_secs: u64,
+    ) -> Result<String> {
+        if to == from {
+            return Err(anyhow!("an agent cannot ask itself"));
+        }
+        if to == "lead" || to == "user" {
+            return Err(anyhow!(
+                "asks to '{to}' are not supported: '{to}' has no answering run. Send a note instead — it lands in their inbox."
+            ));
+        }
+        let snap = team
+            .snapshot(to)
+            .ok_or_else(|| anyhow!("no team agent named '{to}'"))?;
+        if snap.state == crate::team::AgentState::Stopped {
+            return Err(anyhow!("agent '{to}' was stopped and cannot answer"));
+        }
+        if team.remaining_budget(to) == Some(0) {
+            return Err(anyhow!(
+                "agent '{to}' has exhausted its token budget ({} tokens spent); the ask was not delivered",
+                snap.input_tokens + snap.output_tokens
+            ));
+        }
+        let corr = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+        let rx = team.register_waiter(&corr);
+        team.record_event(
+            "team_ask",
+            json!({"from": from, "to": to, "correlation_id": corr, "text": crate::team::preview(text, 500)}),
+            Value::Null,
+        );
+        let mut msg = TeamMessage::new(from, to, MessageKind::Ask, text);
+        msg.correlation_id = Some(corr.clone());
+        team.deliver(msg)?;
+        if !team.is_running(to) {
+            if let Err(e) = self.launch_member(team, to) {
+                team.cancel_waiter(&corr);
+                return Err(anyhow!(
+                    "ask to '{to}' could not resume the agent: {e}"
+                ));
+            }
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => {
+                team.cancel_waiter(&corr);
+                Err(anyhow!("ask to '{to}' failed: the reply channel closed"))
+            }
+            Err(_) => {
+                team.cancel_waiter(&corr);
+                Err(anyhow!(
+                    "ask to '{to}' timed out after {timeout_secs}s with no reply; the question was delivered, and a late reply will land in {from}'s inbox"
+                ))
+            }
+        }
+    }
+
+    /// Execute the `team` tool. All verbs pass the human-only gate
+    /// first, with the registry's semantics.
+    pub async fn exec_team_tool(&self, input: &Value) -> ToolOutput {
+        let Some(team) = &self.team else {
+            return ToolOutput::err(
+                "team tool unavailable: teams are not enabled for this session ([team] enabled = true in oah.toml)",
+            );
+        };
+        let from = self.team_from();
+        let verb = input.get("verb").and_then(|v| v.as_str()).unwrap_or("");
+        let subject = format!("team: {verb}");
+        if let Some(denial) = self.gate_denial(TEAM_TOOL_NAME, &subject) {
+            return ToolOutput::err(denial);
+        }
+        let req_str = |key: &str| input.get(key).and_then(|v| v.as_str());
+        match verb {
+            "spawn" => {
+                if self.team_link.is_some() {
+                    return ToolOutput::err(
+                        "team spawn: only the lead agent can spawn team agents — team agents are depth-1 and cannot spawn their own team. Ask the lead instead.",
+                    );
+                }
+                let Some(task) = req_str("task") else {
+                    return ToolOutput::err("team spawn: missing `task`");
+                };
+                match self.team_spawn(
+                    team,
+                    req_str("name").map(|s| s.to_string()),
+                    req_str("role").unwrap_or(""),
+                    task,
+                    req_str("model"),
+                ) {
+                    Ok(s) => ToolOutput::ok(s),
+                    Err(e) => ToolOutput::err(format!("team spawn: {e}")),
+                }
+            }
+            "message" => {
+                let (Some(to), Some(text)) = (req_str("to"), req_str("text")) else {
+                    return ToolOutput::err("team message: `to` and `text` are required");
+                };
+                let kind = match req_str("kind") {
+                    None => MessageKind::Note,
+                    Some(k) => match MessageKind::parse(k) {
+                        Ok(MessageKind::Ask) => {
+                            return ToolOutput::err(
+                                "team message: use verb=ask for questions — it waits for the reply",
+                            )
+                        }
+                        Ok(MessageKind::Reply) => {
+                            return ToolOutput::err("team message: kind 'reply' is reserved")
+                        }
+                        Ok(k) => k,
+                        Err(e) => return ToolOutput::err(format!("team message: {e}")),
+                    },
+                };
+                if kind == MessageKind::Stop {
+                    return match team.request_stop(&from, to) {
+                        Ok(s) => ToolOutput::ok(s),
+                        Err(e) => ToolOutput::err(format!("team message: {e}")),
+                    };
+                }
+                let msg = TeamMessage::new(&from, to, kind, text);
+                match team.deliver(msg) {
+                    Ok(Delivery::Live) => ToolOutput::ok(format!(
+                        "delivered to '{to}' — it lands at their next step boundary"
+                    )),
+                    Ok(Delivery::Queued) => {
+                        if kind == MessageKind::FollowUp {
+                            // A follow-up is new work: wake an idle agent.
+                            match self.launch_member(team, to) {
+                                Ok(true) => ToolOutput::ok(format!(
+                                    "'{to}' was idle; its run resumed with the follow-up"
+                                )),
+                                Ok(false) => {
+                                    ToolOutput::ok(format!("queued for '{to}'"))
+                                }
+                                Err(e) => ToolOutput::ok(format!(
+                                    "message queued for '{to}', but resuming it failed: {e}"
+                                )),
+                            }
+                        } else {
+                            ToolOutput::ok(format!(
+                                "queued for '{to}' — they will see it when their next run starts"
+                            ))
+                        }
+                    }
+                    Err(e) => ToolOutput::err(format!("team message: {e}")),
+                }
+            }
+            "ask" => {
+                let (Some(to), Some(text)) = (req_str("to"), req_str("text")) else {
+                    return ToolOutput::err("team ask: `to` and `text` are required");
+                };
+                let timeout = input
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(120)
+                    .max(1);
+                match self.team_ask(team, &from, to, text, timeout).await {
+                    Ok(reply) => ToolOutput::ok(format!("{to} replied: {reply}")),
+                    Err(e) => ToolOutput::err(format!("team ask: {e}")),
+                }
+            }
+            "board" => self.exec_board_action(team, &from, input),
+            "context" => self.exec_context_action(team, &from, input),
+            "status" => ToolOutput::ok(team.roster_text()),
+            "stop" => {
+                let Some(name) = req_str("name") else {
+                    return ToolOutput::err("team stop: missing `name`");
+                };
+                match team.request_stop(&from, name) {
+                    Ok(s) => ToolOutput::ok(s),
+                    Err(e) => ToolOutput::err(format!("team stop: {e}")),
+                }
+            }
+            other => ToolOutput::err(format!(
+                "team: unknown verb '{other}' (use spawn, message, ask, board, context, status, stop)"
+            )),
+        }
+    }
+
+    /// The board verbs of the `team` tool.
+    fn exec_board_action(&self, team: &Arc<Team>, from: &str, input: &Value) -> ToolOutput {
+        let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+        let id = input.get("id").and_then(|v| v.as_u64());
+        match action {
+            "list" => ToolOutput::ok(team.board_text()),
+            "add" => {
+                let Some(title) = input.get("title").and_then(|v| v.as_str()) else {
+                    return ToolOutput::err("team board add: missing `title`");
+                };
+                let blocked_by = input.get("blocked_by").and_then(|v| v.as_str());
+                match team.board_add(from, title, blocked_by) {
+                    Ok(id) => ToolOutput::ok(format!("added board task #{id}: {title}")),
+                    Err(e) => ToolOutput::err(format!("team board: {e}")),
+                }
+            }
+            "claim" | "complete" | "block" => {
+                let Some(id) = id else {
+                    return ToolOutput::err(format!("team board {action}: missing `id`"));
+                };
+                let note = input.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                let r = match action {
+                    "claim" => team.board_claim(id, from),
+                    "complete" => team.board_complete(id, from, note),
+                    _ => team.board_block(id, from, note),
+                };
+                match r {
+                    Ok(()) => ToolOutput::ok(format!("board task #{id}: {action} by {from}")),
+                    Err(e) => ToolOutput::err(format!("team board: {e}")),
+                }
+            }
+            other => ToolOutput::err(format!(
+                "team board: unknown action '{other}' (use list, add, claim, complete, block)"
+            )),
+        }
+    }
+
+    /// The blackboard actions, shared by the `context` tool and
+    /// the `team` tool's context verb.
+    fn exec_context_action(&self, team: &Arc<Team>, from: &str, input: &Value) -> ToolOutput {
+        let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+        match action {
+            "write" => {
+                let (Some(key), Some(value)) = (
+                    input.get("key").and_then(|v| v.as_str()),
+                    input.get("value").and_then(|v| v.as_str()),
+                ) else {
+                    return ToolOutput::err("context write: `key` and `value` are required");
+                };
+                match team.bb_write(from, key, value) {
+                    Ok(()) => ToolOutput::ok(format!(
+                        "wrote context key '{key}' (visible to the whole team)"
+                    )),
+                    Err(e) => ToolOutput::err(format!("context: {e}")),
+                }
+            }
+            "read" => {
+                let Some(key) = input.get("key").and_then(|v| v.as_str()) else {
+                    return ToolOutput::err("context read: missing `key`");
+                };
+                match team.bb_read(key) {
+                    Some(e) => ToolOutput::ok(format!("{}\n(written by {})", e.value, e.writer)),
+                    None => ToolOutput::err(format!("context: no key '{key}' on the blackboard")),
+                }
+            }
+            "list" | "digest" => ToolOutput::ok(team.bb_digest(50)),
+            other => ToolOutput::err(format!(
+                "context: unknown action '{other}' (use read, write, list)"
+            )),
+        }
+    }
+
+    /// Execute the `context` tool (gated like every tool).
+    pub fn exec_context_tool(&self, input: &Value) -> ToolOutput {
+        let Some(team) = &self.team else {
+            return ToolOutput::err(
+                "context tool unavailable: teams are not enabled for this session",
+            );
+        };
+        let from = self.team_from();
+        let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let subject = format!("context: {action}");
+        if let Some(denial) = self.gate_denial(CONTEXT_TOOL_NAME, &subject) {
+            return ToolOutput::err(denial);
+        }
+        self.exec_context_action(team, &from, input)
     }
 }
 
@@ -2561,5 +3330,468 @@ mod tests {
             .find(|e| e.kind == StepKind::Subagent)
             .expect("a subagent ledger entry");
         assert_eq!(sub_entry.model, "claude-haiku-4-5");
+    }
+
+    // ---------------- agent teams ----------------
+
+    use crate::team::TeamSettings;
+
+    fn team_in_temp(
+        tag: &str,
+        settings: TeamSettings,
+    ) -> (Arc<Team>, std::path::PathBuf) {
+        let dir = std::env::temp_dir()
+            .join(format!("oah-agent-team-{tag}-{}", uuid::Uuid::new_v4()));
+        let team = Team::create("test-session", dir.clone(), settings, 0, None).unwrap();
+        (team, dir)
+    }
+
+    fn team_settings() -> TeamSettings {
+        TeamSettings {
+            enabled: true,
+            max_agents: 8,
+            default_agent_budget_tokens: None,
+        }
+    }
+
+    /// Render a request's messages including tool results
+    /// (`Message::text` covers text blocks only).
+    fn request_text(req: &ChatRequest) -> String {
+        let mut out = String::new();
+        for m in &req.messages {
+            for c in &m.content {
+                match c {
+                    Content::Text { text } => out.push_str(text),
+                    Content::ToolResult { content, .. } => out.push_str(content),
+                    Content::ToolUse { name, input, .. } => {
+                        out.push_str(&format!("[tool {name} {input}]"))
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn tool_step(name: &str, input: Value) -> ScriptStep {
+        ScriptStep {
+            text: None,
+            tool_calls: vec![ScriptToolCall {
+                name: name.into(),
+                input,
+            }],
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd: Some(0.001),
+        }
+    }
+
+    #[tokio::test]
+    async fn team_two_agents_note_and_ask_reply_round_trip() {
+        // Bob: spawn run answers with one text step; a resumed run
+        // (answering alice's ask) uses the second.
+        let bob: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![
+            text_step("standing by"),
+            text_step("bob answer: all good"),
+        ]));
+        // Alice: note to bob, ask bob, finish; a resumed run
+        // (answering the lead's ask) uses the last step.
+        let alice: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![
+            tool_step(
+                "team",
+                json!({"verb": "message", "to": "bob", "kind": "note", "text": "hi bob"}),
+            ),
+            tool_step(
+                "team",
+                json!({"verb": "ask", "to": "bob", "text": "how are you?", "timeout_secs": 30}),
+            ),
+            text_step("alice findings complete"),
+            text_step("alice report: bob said all good"),
+        ]));
+        let lead_provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![
+            tool_step(
+                "team",
+                json!({"verb": "spawn", "name": "bob", "task": "stand by for questions", "model": "fake:bob-m"}),
+            ),
+            tool_step(
+                "team",
+                json!({"verb": "spawn", "name": "alice", "task": "research the thing", "model": "fake:alice-m"}),
+            ),
+            tool_step(
+                "team",
+                json!({"verb": "ask", "to": "alice", "text": "what did bob say?", "timeout_secs": 30}),
+            ),
+            text_step("lead done"),
+        ]));
+        let (team, dir) = team_in_temp("roundtrip", team_settings());
+        let mut lead = Agent::new(
+            lead_provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        lead.router = Some(pool_of(vec![
+            ("fake", "alice-m", alice),
+            ("fake", "bob-m", bob),
+        ]));
+        lead.team = Some(team.clone());
+        // Seed the lead's own decision so its run stays on the lead
+        // provider (the pool exists for the members' pins).
+        lead.config.model_decision = Some(crate::router::manual_decision(
+            "fake",
+            "fake-1",
+            crate::router::classify("coordinate the team", 0).class,
+        ));
+        let out = lead
+            .run(
+                "team-lead",
+                vec![Message::user_text("coordinate the team")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed, "{:?}", out.warnings);
+        team.wait_all_idle().await;
+        // Both agents finished their work and are resumable.
+        assert_eq!(
+            team.snapshot("alice").unwrap().state,
+            crate::team::AgentState::WaitingInput
+        );
+        assert_eq!(
+            team.snapshot("bob").unwrap().state,
+            crate::team::AgentState::WaitingInput
+        );
+        // The note reached bob's durable mailbox, and the ask too.
+        let bob_mail = std::fs::read_to_string(team.mailbox_path("bob")).unwrap();
+        assert!(bob_mail.contains("hi bob"), "{bob_mail}");
+        assert!(bob_mail.contains("how are you?"), "{bob_mail}");
+        // Alice's ask got a reply (a team_reply event was recorded).
+        let span = team.collect_span().expect("team events recorded");
+        let names: Vec<&str> = span.children.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"team_spawn"), "{names:?}");
+        assert!(names.contains(&"team_reply"), "{names:?}");
+        // The lead's ask tool call returned a reply, not an error.
+        let ask_span = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "team" && s.inputs.to_string().contains("what did bob say"))
+            .expect("the lead's ask span");
+        assert!(ask_span.error.is_none(), "{:?}", ask_span.outputs);
+        assert!(
+            ask_span.outputs.to_string().contains("replied:"),
+            "{}",
+            ask_span.outputs
+        );
+        // Results were auto-posted to the blackboard.
+        assert!(team.bb_read("result:alice").is_some());
+        assert!(team.bb_read("result:bob").is_some());
+        // By-agent rollup: member spend is attributable per agent.
+        let mut ledger = SpendLedger::new();
+        for e in team.collect_entries() {
+            ledger.record(e);
+        }
+        let groups = ledger.spend_by_agent();
+        let names: Vec<&str> = groups.iter().map(|g| g.agent.as_str()).collect();
+        assert!(names.contains(&"alice") && names.contains(&"bob"), "{names:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A provider whose first call blocks until the test releases
+    /// it — so the test can deliver a follow-up *while the agent is
+    /// mid-run* and prove it lands at the next step boundary.
+    struct GatedProvider {
+        calls: std::sync::Mutex<Vec<ChatRequest>>,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        step: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for GatedProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+            self.calls.lock().unwrap().push(req.clone());
+            let n = {
+                let mut s = self.step.lock().unwrap();
+                *s += 1;
+                *s
+            };
+            if n == 1 {
+                self.started.notify_one();
+                self.release.notified().await;
+                return Ok(ChatResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![Content::ToolUse {
+                            id: "gated-1".into(),
+                            name: "bash".into(),
+                            input: json!({"argv": ["true"]}),
+                        }],
+                    },
+                    usage: Usage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    stop_reason: StopReason::ToolUse,
+                    cost_usd: Some(0.001),
+                });
+            }
+            Ok(ChatResponse {
+                message: Message::assistant_text("member done"),
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                stop_reason: StopReason::EndTurn,
+                cost_usd: Some(0.001),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn team_follow_up_lands_at_the_next_step_boundary() {
+        let gated = Arc::new(GatedProvider {
+            calls: std::sync::Mutex::new(Vec::new()),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            step: std::sync::Mutex::new(0),
+        });
+        let (team, dir) = team_in_temp("boundary", team_settings());
+        let mut lead = Agent::new(
+            gated.clone() as Arc<dyn Provider>,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        lead.team = Some(team.clone());
+        lead.team_spawn(&team, Some("solo".into()), "worker", "do the work", None)
+            .unwrap();
+        // The member is mid-run, blocked inside its first call.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            gated.started.notified(),
+        )
+        .await
+        .expect("member reached its first provider call");
+        let delivery = team
+            .deliver(TeamMessage::new(
+                "lead",
+                "solo",
+                MessageKind::FollowUp,
+                "FOLLOWUP-MARKER: change of plan",
+            ))
+            .unwrap();
+        assert_eq!(delivery, Delivery::Live);
+        gated.release.notify_one();
+        team.wait_idle("solo").await.unwrap();
+        let calls = gated.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "member made exactly two calls");
+        let second = request_text(&calls[1]);
+        assert!(
+            second.contains("FOLLOWUP-MARKER"),
+            "the follow-up must be in the second request: {second}"
+        );
+        drop(calls);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn team_blackboard_is_shared_between_agents() {
+        // Alice writes a finding, then finishes; the lead's ask
+        // (which blocks) guarantees bob spawns after the write.
+        let alice: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![
+            tool_step(
+                "context",
+                json!({"action": "write", "key": "finding", "value": "alice-secret-42"}),
+            ),
+            text_step("wrote the finding"),
+            text_step("yes, written"),
+        ]));
+        let bob_fake = Arc::new(FakeProvider::new(vec![
+            tool_step("context", json!({"action": "read", "key": "finding"})),
+            text_step("bob done"),
+            text_step("bob report"),
+        ]));
+        let bob: Arc<dyn Provider> = bob_fake.clone();
+        let lead_provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![
+            tool_step(
+                "team",
+                json!({"verb": "spawn", "name": "alice", "task": "find the secret", "model": "fake:alice-m"}),
+            ),
+            tool_step(
+                "team",
+                json!({"verb": "ask", "to": "alice", "text": "done?", "timeout_secs": 30}),
+            ),
+            tool_step(
+                "team",
+                json!({"verb": "spawn", "name": "bob", "task": "read the finding", "model": "fake:bob-m"}),
+            ),
+            tool_step(
+                "team",
+                json!({"verb": "ask", "to": "bob", "text": "report", "timeout_secs": 30}),
+            ),
+            text_step("lead done"),
+        ]));
+        let (team, dir) = team_in_temp("blackboard", team_settings());
+        let mut lead = Agent::new(
+            lead_provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        lead.router = Some(pool_of(vec![
+            ("fake", "alice-m", alice),
+            ("fake", "bob-m", bob),
+        ]));
+        lead.team = Some(team.clone());
+        lead.config.model_decision = Some(crate::router::manual_decision(
+            "fake",
+            "fake-1",
+            crate::router::classify("coordinate", 0).class,
+        ));
+        let out = lead
+            .run(
+                "team-lead-bb",
+                vec![Message::user_text("coordinate")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed, "{:?}", out.warnings);
+        team.wait_all_idle().await;
+        // The write persisted on the shared blackboard, by alice.
+        let e = team.bb_read("finding").expect("finding on blackboard");
+        assert_eq!(e.value, "alice-secret-42");
+        assert_eq!(e.writer, "alice");
+        // Bob's read tool result carried alice's value into bob's
+        // own conversation (his second request shows it).
+        let calls = bob_fake.calls.lock().unwrap();
+        assert!(calls.len() >= 2, "bob made {} calls", calls.len());
+        let second = request_text(&calls[1]);
+        assert!(
+            second.contains("alice-secret-42"),
+            "bob must see alice's note: {second}"
+        );
+        drop(calls);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn team_ask_to_budget_exhausted_agent_fails_honestly() {
+        let (team, dir) = team_in_temp(
+            "exhausted",
+            TeamSettings {
+                enabled: true,
+                max_agents: 8,
+                default_agent_budget_tokens: Some(10),
+            },
+        );
+        // The member's single step blows its 10-token budget.
+        let provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![ScriptStep {
+            text: Some("partial work".into()),
+            tool_calls: vec![],
+            input_tokens: 500,
+            output_tokens: 5,
+            cost_usd: Some(0.001),
+        }]));
+        let mut lead = Agent::new(
+            provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        lead.team = Some(team.clone());
+        lead.team_spawn(&team, Some("worker".into()), "", "big task", None)
+            .unwrap();
+        let snap = team.wait_idle("worker").await.unwrap();
+        assert_eq!(snap.state, crate::team::AgentState::Done);
+        assert_eq!(team.remaining_budget("worker"), Some(0));
+        let err = lead
+            .team_ask(&team, "lead", "worker", "any more?", 5)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exhausted its token budget"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn team_cap_member_spawn_and_gate_refusals() {
+        let (team, dir) = team_in_temp(
+            "cap",
+            TeamSettings {
+                enabled: true,
+                max_agents: 1,
+                default_agent_budget_tokens: None,
+            },
+        );
+        let provider: Arc<dyn Provider> =
+            Arc::new(FakeProvider::new(vec![text_step("only agent")]));
+        let mut lead = Agent::new(
+            provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        // Teams off = no team tools offered; on = both offered.
+        assert!(!lead.tool_defs().iter().any(|d| d.name == "team"));
+        lead.team = Some(team.clone());
+        assert!(lead.tool_defs().iter().any(|d| d.name == "team"));
+        assert!(lead.tool_defs().iter().any(|d| d.name == "context"));
+        lead.team_spawn(&team, Some("one".into()), "", "task", None)
+            .unwrap();
+        let err = lead
+            .team_spawn(&team, Some("two".into()), "", "task", None)
+            .unwrap_err();
+        assert!(err.to_string().contains("team is full"), "{err}");
+        team.wait_all_idle().await;
+
+        // A member cannot spawn: its exec path refuses.
+        let (_tx, rx) = tokio::sync::mpsc::channel::<TeamMessage>(1);
+        let mut member = Agent::new(
+            Arc::new(FakeProvider::new(vec![])) as Arc<dyn Provider>,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        member.team = Some(team.clone());
+        member.team_link = Some(TeamLink {
+            name: "one".into(),
+            team: team.clone(),
+            inbox: Arc::new(tokio::sync::Mutex::new(rx)),
+        });
+        assert!(member.tool_defs().iter().any(|d| d.name == "team"));
+        let out = member
+            .exec_team_tool(&json!({"verb": "spawn", "name": "x", "task": "t"}))
+            .await;
+        assert!(out.is_error && out.content.contains("only the lead agent can spawn"), "{}", out.content);
+
+        // The human-only gate applies to team verbs like any tool.
+        let mut reg = ToolRegistry::new(Arc::new(DenyGate));
+        reg.human_only = vec!["team: spawn".to_string()];
+        let mut gated_lead = Agent::new(
+            Arc::new(FakeProvider::new(vec![])) as Arc<dyn Provider>,
+            "fake-1",
+            Arc::new(reg),
+            AgentConfig::default(),
+        );
+        gated_lead.team = Some(team.clone());
+        let out = gated_lead
+            .exec_team_tool(&json!({"verb": "spawn", "name": "y", "task": "t"}))
+            .await;
+        assert!(out.is_error && out.content.contains("human-only action blocked"), "{}", out.content);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
