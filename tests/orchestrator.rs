@@ -238,12 +238,14 @@ fn orchestrate_per_role_pins_run_and_record_roles() {
     std::fs::write(dir.join("README.md"), "# demo workspace\n").unwrap();
     std::fs::write(dir.join("contract.md"), CONTRACT_MD).unwrap();
     // Every pinned role gets a fresh fake provider over this
-    // one-step script, so each phase completes on its first step
-    // and the verifier's text carries the PASS verdict.
+    // script, so each phase completes on its first step and the
+    // verifier's text carries the PASS verdict. The verifier's
+    // script needs two steps: the two-axis review runs the
+    // Standards and Spec axes as two runs on the verifier role.
     let script = dir.join("script.json");
     std::fs::write(
         &script,
-        r#"[{"text": "VERDICT: PASS — checked.", "tool_calls": [], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001}]"#,
+        r#"[{"text": "VERDICT: PASS — checked.", "tool_calls": [], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001}, {"text": "VERDICT: PASS — checked.", "tool_calls": [], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001}]"#,
     )
     .unwrap();
     std::fs::write(

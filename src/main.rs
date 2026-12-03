@@ -110,6 +110,13 @@ enum Command {
         /// surgical scope report (in addition to --contract).
         #[arg(long)]
         owned: Option<String>,
+        /// Also run the two-axis review (Standards × Spec) over
+        /// the working tree's diff. Needs a configured provider;
+        /// --contract supplies the Spec axis's spec (without one
+        /// the Spec axis is recorded as not run). Exits 1 when an
+        /// axis blocks.
+        #[arg(long)]
+        review: bool,
     },
     /// Search recalled memories from finished runs (token-overlap, no embeddings).
     Memory {
@@ -3126,8 +3133,9 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         report.passed
     };
 
-    // 6. Review phase. Single build: one verifier agent, fresh
-    // context. Swarm build: the swarm's verifier agents already
+    // 6. Review phase. Single build: the two-axis review
+    // (Standards × Spec, fresh agents in parallel). Swarm build:
+    // the swarm's verifier agents already
     // reviewed their assigned workers inside the build; their
     // verdicts aggregate here with the same rules (any BLOCK
     // blocks; all PASS passes; anything else is no verdict), and
@@ -3188,34 +3196,22 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         }
         (combined, "swarm".to_string())
     } else {
-        let verifier = phase_agent(
+        // Two-axis review: Standards and Spec axes, two fresh
+        // agents in parallel on the verifier role's provider.
+        // critic_passed is Some(true) only when BOTH axes ran
+        // and passed — the axes are never merged into one score.
+        let report = run_two_axis_review(
             &setup,
             &run_args,
-            phase_registry(&setup, Phase::Review),
-            Phase::Review,
-            "You are the Verifier, a fresh reviewer who did not write this code. Read the change and the executor's result, check it against the build contract's proof, and end with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK' with the reason. Read-only tools only.".to_string(),
-            single_model,
-            false,
-            verifier_provider,
+            verifier_provider.clone(),
             roles.verifier.model.clone(),
-        );
-        let ver_outcome = verifier
-            .run(
-                "orchestrate/review",
-                vec![Message::user_text(format!(
-                    "Verify the completed work.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nEXECUTOR RESULT:\n{}",
-                    contract.to_markdown(),
-                    build_text
-                ))],
-                None,
-                &mut events,
-            )
-            .await?;
-        print_outcome(&ver_outcome, events.streamed, setup.agent_config.cost_budget_usd);
-        (
-            verdict_of(&ver_outcome),
-            ver_outcome.stop.as_str().to_string(),
+            single_model,
+            &cwd,
+            Some(&contract),
+            &build_text,
         )
+        .await;
+        (report.critic_passed(), "two-axis".to_string())
     };
 
     // 7. Checkpoint before compaction / handoff.
@@ -4519,6 +4515,114 @@ fn print_release_check_report(report: &open_agent_harness::verify::VerifyReport)
     }
 }
 
+/// Run the two-axis review (Standards × Spec) with two fresh
+/// agents in parallel on the given provider/model (the verifier
+/// role's, in orchestrate — cross-family by role resolution,
+/// the same guarantee the old single review had). The axes are
+/// reported side by side and recorded as separate graph
+/// verdicts; they are never merged. A missing contract records
+/// the Spec axis as NOT RUN — the ship gate then fails honestly
+/// (see `ReviewReport::critic_passed`).
+async fn run_two_axis_review(
+    setup: &Setup,
+    run_args: &RunArgs,
+    provider: Arc<dyn Provider>,
+    model: String,
+    single_model: bool,
+    cwd: &std::path::Path,
+    contract: Option<&BuildContract>,
+    build_text: &str,
+) -> open_agent_harness::review::ReviewReport {
+    use open_agent_harness::review as rev;
+    let diff = rev::diff_text(cwd);
+    let sources = rev::discover_standards(cwd, rev::lessons_dir().as_deref());
+    let mk_agent = |system: &str| {
+        phase_agent(
+            setup,
+            run_args,
+            phase_registry(setup, Phase::Review),
+            Phase::Review,
+            system.to_string(),
+            single_model,
+            false,
+            provider.clone(),
+            model.clone(),
+        )
+    };
+    let mut standards_agent = mk_agent(
+        "You are the Standards axis of a two-axis review, a fresh reviewer who did not write this code. Read-only tools only.",
+    );
+    let standards_prompt = rev::standards_prompt(&diff, &sources, build_text);
+    let mut standards_events = PrintEvents { streamed: false };
+    let standards_fut = standards_agent.run(
+        "review/standards",
+        vec![Message::user_text(standards_prompt)],
+        None,
+        &mut standards_events,
+    );
+    let contract_md = contract.map(|c| c.to_markdown());
+    let spec_fut = async {
+        match &contract_md {
+            Some(md) => {
+                let mut spec_agent = mk_agent(
+                    "You are the Spec axis of a two-axis review, a fresh reviewer who did not write this code. Read-only tools only.",
+                );
+                let prompt = rev::spec_prompt(&diff, md, build_text);
+                let mut spec_events = PrintEvents { streamed: false };
+                Some(
+                    spec_agent
+                        .run(
+                            "review/spec",
+                            vec![Message::user_text(prompt)],
+                            None,
+                            &mut spec_events,
+                        )
+                        .await,
+                )
+            }
+            None => None,
+        }
+    };
+    let (standards_out, spec_out) = tokio::join!(standards_fut, spec_fut);
+    let to_report = |axis: &str,
+                     out: Result<open_agent_harness::agent::RunOutcome>| {
+        match out {
+            Ok(out) => {
+                print_outcome(&out, false, setup.agent_config.cost_budget_usd);
+                rev::AxisReport {
+                    axis: axis.to_string(),
+                    verdict: rev::parse_axis_verdict(&out.final_text),
+                    findings: out.final_text.clone(),
+                }
+            }
+            Err(e) => rev::AxisReport {
+                axis: axis.to_string(),
+                verdict: rev::AxisVerdict::NotRun(format!("axis run failed: {e}")),
+                findings: String::new(),
+            },
+        }
+    };
+    let spec = match spec_out {
+        Some(out) => to_report("Spec", out),
+        None => rev::AxisReport {
+            axis: "Spec".to_string(),
+            verdict: rev::AxisVerdict::NotRun(
+                "no spec available (no build contract)".to_string(),
+            ),
+            findings: String::new(),
+        },
+    };
+    let report = rev::ReviewReport {
+        standards: to_report("Standards", standards_out),
+        spec,
+    };
+    print!("{}", report.render());
+    if let Ok(mut g) = open_agent_harness::graph::Graph::open() {
+        let _ = rev::record_in_graph(&mut g, &report, "two-axis review");
+    }
+    report
+}
+
 async fn cmd_diagnose(
     symptom: String,
     check: String,
@@ -4696,12 +4800,13 @@ fn print_scope_report(report: &open_agent_harness::surgical::ScopeReport) {
     }
 }
 
-fn cmd_verify(
+async fn cmd_verify(
     revert_test: bool,
     cwd: Option<PathBuf>,
     release_check: bool,
     contract_path: Option<PathBuf>,
     owned: Option<String>,
+    review: bool,
 ) -> Result<i32> {
     let cfg = open_agent_harness::config::load()?;
     let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -4781,7 +4886,55 @@ fn cmd_verify(
     if surgical_failed {
         println!("verify: FAIL (surgical gate: out-of-scope changes present)");
     }
-    Ok(if report.passed && !surgical_failed { 0 } else { 1 })
+    // Two-axis review, when asked: Standards × Spec over the
+    // diff. Exit 1 only on a BLOCK verdict; an axis that did
+    // not run is reported honestly and does not by itself fail
+    // verify (the ship gate in orchestrate is stricter).
+    let mut review_blocked = false;
+    if review {
+        let run_args = RunArgs {
+            task: Some("verify --review".to_string()),
+            provider: None,
+            model: None,
+            base_url: None,
+            spec: None,
+            require_spec: false,
+            max_steps: None,
+            budget_tokens: None,
+            budget_cost: None,
+            session: None,
+            resume: None,
+            trace_out: None,
+            eval: false,
+            stream: false,
+            approve_all: false,
+            ask: false,
+            cwd: Some(cwd.clone()),
+            script: None,
+            single_model: false,
+        };
+        let setup = setup(&run_args, false).await?;
+        let report = run_two_axis_review(
+            &setup,
+            &run_args,
+            setup.provider.clone(),
+            setup.model.clone(),
+            false,
+            &cwd,
+            contract.as_ref(),
+            "",
+        )
+        .await;
+        review_blocked = report.any_block();
+        if review_blocked {
+            println!("verify: FAIL (two-axis review: an axis blocked)");
+        }
+    }
+    Ok(if report.passed && !surgical_failed && !review_blocked {
+        0
+    } else {
+        1
+    })
 }
 
 #[tokio::main]
@@ -4808,7 +4961,8 @@ async fn main() {
             release_check,
             contract,
             owned,
-        } => cmd_verify(revert_test, cwd, release_check, contract, owned),
+            review,
+        } => cmd_verify(revert_test, cwd, release_check, contract, owned, review).await,
         Command::Memory { action } => cmd_memory(action),
         Command::Graph { action } => cmd_graph(action),
         Command::Models { provider } => cmd_models(provider).map(|_| 0),
