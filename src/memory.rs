@@ -51,6 +51,20 @@ pub struct MemoryRecord {
     /// (e.g. `check:acceptance:exit code 4` — the paper's
     /// failure-signature example). Also searched by `search`.
     pub failure_signature: Option<String>,
+    /// Ids of earlier records this record corrects or replaces
+    /// (the chief-of-staff wiki discipline, via the skill review:
+    /// **write history, not the present** — a changed claim gets a
+    /// new dated entry that supersedes the old one; the old entry
+    /// is never edited). Superseded records stay in the store but
+    /// are excluded from `search` recall, and `oah graph check`
+    /// flags graph Memory nodes that still cite them.
+    #[serde(default)]
+    pub supersedes: Vec<String>,
+    /// The commit this record's claim about code was true at,
+    /// when the claim is about code (same discipline: claims
+    /// about code cite the commit they were true at).
+    #[serde(default)]
+    pub commit_ref: Option<String>,
     /// Seconds since the Unix epoch, as in `session.rs` / `trace.rs`.
     pub created_at: f64,
 }
@@ -69,6 +83,8 @@ impl MemoryRecord {
             verdict: None,
             files: Vec::new(),
             failure_signature: None,
+            supersedes: Vec::new(),
+            commit_ref: None,
             created_at: now_secs(),
         }
     }
@@ -231,9 +247,14 @@ impl MemoryStore {
             .iter()
             .map(|r| r.created_at)
             .fold(0.0f64, f64::max);
+        // Superseded records are history, not the present: a
+        // correction replaced them, so recall must not serve the
+        // stale claim. They remain in the store (and in `all()`).
+        let superseded = self.superseded_ids();
         let mut scored: Vec<ScoredMemory> = self
             .records
             .iter()
+            .filter(|rec| !superseded.contains(&rec.id))
             .filter_map(|rec| {
                 let mut haystack = String::new();
                 haystack.push_str(&rec.summary);
@@ -279,6 +300,35 @@ impl MemoryStore {
     /// the run can avoid repeating a documented failure.
     pub fn recall_for_task(&self, task: &str, limit: usize) -> Vec<ScoredMemory> {
         self.search(task, limit)
+    }
+
+    /// Every record id that some record in the store supersedes.
+    pub fn superseded_ids(&self) -> std::collections::HashSet<String> {
+        self.records
+            .iter()
+            .flat_map(|r| r.supersedes.iter().cloned())
+            .collect()
+    }
+
+    /// Store hygiene findings (the write-history discipline):
+    /// a `supersedes` link pointing at a record that does not
+    /// exist is a dangling correction — the stale claim it meant
+    /// to replace is still being served as current.
+    pub fn audit(&self) -> Vec<String> {
+        let ids: std::collections::HashSet<&str> =
+            self.records.iter().map(|r| r.id.as_str()).collect();
+        let mut out = Vec::new();
+        for r in &self.records {
+            for target in &r.supersedes {
+                if !ids.contains(target.as_str()) {
+                    out.push(format!(
+                        "memory '{}' supersedes unknown record '{target}': the correction dangles — the record it meant to replace may still be served as current",
+                        r.id
+                    ));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -339,10 +389,17 @@ impl RememberTool {
     /// graph Memory node + provenance edge. The memory append is
     /// the durable write; a graph failure is reported in the tool
     /// result but does not lose the fact.
-    fn store_fact(&self, fact: &str) -> std::result::Result<MemoryRecord, String> {
+    fn store_fact(
+        &self,
+        fact: &str,
+        supersedes: &[String],
+        commit_ref: Option<&str>,
+    ) -> std::result::Result<MemoryRecord, String> {
         let mut store = MemoryStore::open_at(&self.memory_path)
             .map_err(|e| format!("remember: could not open memory store: {e}"))?;
         let mut record = MemoryRecord::new("remember-tool", "remember-tool", fact);
+        record.supersedes = supersedes.to_vec();
+        record.commit_ref = commit_ref.map(|s| s.to_string());
         store
             .append(record.clone())
             .map_err(|e| format!("remember: could not append memory: {e}"))?;
@@ -367,6 +424,8 @@ impl RememberTool {
                         "files": [],
                         "failure_signature": null,
                         "source": "remember-tool",
+                        "supersedes": record.supersedes,
+                        "commit_ref": record.commit_ref,
                     })),
             );
             let _ = graph.add_edge(crate::graph::Edge::new(
@@ -388,7 +447,9 @@ impl crate::tools::Tool for RememberTool {
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "fact": {"type": "string", "description": "The fact to remember, as one self-contained statement."}
+                    "fact": {"type": "string", "description": "The fact to remember, as one self-contained statement."},
+                    "supersedes": {"type": "array", "items": {"type": "string"}, "description": "Optional: ids of earlier memories this fact corrects or replaces. The old entries are kept as history but stop being recalled — write history, do not edit it."},
+                    "commit": {"type": "string", "description": "Optional: the commit this claim about code is true at."}
                 },
                 "required": ["fact"]
             }),
@@ -408,7 +469,17 @@ impl crate::tools::Tool for RememberTool {
             Some(f) if !f.trim().is_empty() => f.trim(),
             _ => return crate::tools::ToolOutput::err("remember: missing or empty `fact`"),
         };
-        match self.store_fact(fact) {
+        let supersedes: Vec<String> = input
+            .get("supersedes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let commit = input.get("commit").and_then(|v| v.as_str());
+        match self.store_fact(fact, &supersedes, commit) {
             Ok(record) => crate::tools::ToolOutput::ok(format!(
                 "remembered (memory {}): {}",
                 record.id, fact
@@ -438,8 +509,38 @@ mod tests {
             verdict: None,
             files: vec![],
             failure_signature: None,
+            supersedes: vec![],
+            commit_ref: None,
             created_at,
         }
+    }
+
+    #[test]
+    fn superseded_records_leave_recall_but_stay_in_history() {
+        let (mut store, dir) = tmp_store();
+        store.append(rec("m1", "the deploy target is staging", 1_700_000_000.0)).unwrap();
+        let mut correction = rec("m2", "the deploy target is production", 1_700_100_000.0);
+        correction.supersedes = vec!["m1".to_string()];
+        correction.commit_ref = Some("abc1234".to_string());
+        store.append(correction).unwrap();
+        // History keeps both; recall serves only the correction.
+        assert_eq!(store.all().len(), 2);
+        let hits = store.search("deploy target", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.id, "m2");
+        assert!(store.audit().is_empty());
+        // A dangling supersedes link is an audit finding.
+        let mut dangling = rec("m3", "another fact", 1_700_200_000.0);
+        dangling.supersedes = vec!["no-such-record".to_string()];
+        store.append(dangling).unwrap();
+        let audit = store.audit();
+        assert_eq!(audit.len(), 1);
+        assert!(audit[0].contains("dangles"), "{audit:?}");
+        // Roundtrip: the new fields persist.
+        let reloaded = MemoryStore::open_at(store.path()).unwrap();
+        assert_eq!(reloaded.all()[1].supersedes, vec!["m1".to_string()]);
+        assert_eq!(reloaded.all()[1].commit_ref.as_deref(), Some("abc1234"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

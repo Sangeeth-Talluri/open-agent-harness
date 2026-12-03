@@ -504,6 +504,36 @@ impl Graph {
         }
         violations
     }
+
+    /// Memories that cite superseded claims (the write-history
+    /// discipline from `crate::memory`): a graph Memory node whose
+    /// record id (`memory:<id>`) appears in `superseded` is a
+    /// stale claim still presented as current knowledge. Reported
+    /// alongside the paper invariants by `oah graph check`; not
+    /// one of the paper's three invariants.
+    pub fn superseded_memory_violations(
+        &self,
+        superseded: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        if superseded.is_empty() {
+            return Vec::new();
+        }
+        self.nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::Memory)
+            .filter(|n| {
+                n.id.strip_prefix("memory:")
+                    .map(|id| superseded.contains(id))
+                    .unwrap_or(false)
+            })
+            .map(|n| {
+                format!(
+                    "memory '{}' ({}) cites a superseded claim: a later memory replaced it — recall serves the correction, and this node is history, not the present",
+                    n.id, n.label
+                )
+            })
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +743,24 @@ mod tests {
         Node::new(id, NodeType::Span, "tool").with_attrs(json!({
             "run_id": run_id, "index": index,
         }))
+    }
+
+    #[test]
+    fn superseded_memory_nodes_are_flagged() {
+        let (mut g, dir) = tmp_graph();
+        g.add_node(node("memory:m1", NodeType::Memory, "old claim")).unwrap();
+        g.add_node(node("memory:m2", NodeType::Memory, "current claim")).unwrap();
+        let superseded: std::collections::HashSet<String> =
+            ["m1".to_string()].into_iter().collect();
+        let violations = g.superseded_memory_violations(&superseded);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].contains("memory:m1"), "{violations:?}");
+        assert!(violations[0].contains("superseded"), "{violations:?}");
+        // No superseded ids → no findings.
+        assert!(g
+            .superseded_memory_violations(&std::collections::HashSet::new())
+            .is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

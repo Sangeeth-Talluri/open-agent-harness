@@ -3949,7 +3949,19 @@ fn cmd_graph(action: GraphAction) -> Result<i32> {
             Ok(0)
         }
         GraphAction::Check => {
-            let violations = graph.verify_invariants();
+            let mut violations = graph.verify_invariants();
+            // Memory discipline (write history, not the present):
+            // graph Memory nodes citing superseded claims, and
+            // dangling supersedes links in the store itself.
+            match MemoryStore::open() {
+                Ok(store) => {
+                    violations.extend(
+                        graph.superseded_memory_violations(&store.superseded_ids()),
+                    );
+                    violations.extend(store.audit());
+                }
+                Err(e) => eprintln!("[oah] graph check: could not open memory store: {e}"),
+            }
             if violations.is_empty() {
                 println!("graph invariants: OK");
                 Ok(0)
