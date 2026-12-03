@@ -399,6 +399,10 @@ struct OrchestrateArgs {
     /// Allow builder and verifier to share a model family (advisory-only).
     #[arg(long)]
     single_model: bool,
+    /// Require the contract's `## Testing decisions` and
+    /// `## Out of scope` sections to be present-or-explicitly-empty.
+    #[arg(long)]
+    require_spec: bool,
     /// Where to write the OpenAgentEval-format trace (default: traces dir).
     #[arg(long)]
     trace_out: Option<PathBuf>,
@@ -2818,10 +2822,19 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
                     "executor run completes".to_string(),
                     "verifier reports VERDICT: PASS".to_string(),
                 ],
+                assumptions: vec![],
+                open_questions: vec![],
+                testing_decisions: vec![],
+                out_of_scope: vec![],
+                testing_decisions_present: false,
+                out_of_scope_present: false,
             }
         }
     };
     contract.validate()?;
+    contract.validate_spec_sections(args.require_spec).with_context(|| {
+        "contract section check (--require-spec)".to_string()
+    })?;
 
     // 2. Shared setup (provider, budgets, gates). The fake provider is
     // a single-model demo by construction: its verifier is advisory-only.
@@ -2943,7 +2956,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         .run(
             "orchestrate/plan",
             vec![Message::user_text(format!(
-                "Plan this task.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nIf the work splits into independent tracks that different workers could do in parallel, end your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\", \"blocked_by\": [\"names of tracks that must finish first\"], \"human_only\": false}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers. Only declare blocked_by for true dependencies; a track that is itself a human-only procedure gets \"human_only\": true.",
+                "Plan this task.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nIf the work splits into independent tracks that different workers could do in parallel, end your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\", \"blocked_by\": [\"names of tracks that must finish first\"], \"human_only\": false}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers. Only declare blocked_by for true dependencies; a track that is itself a human-only procedure gets \"human_only\": true. Also surface your assumptions: end your reply with a fenced ```json block of the form {{\"assumptions\": [\"what you assumed rather than verified\"], \"open_questions\": [\"questions you could not settle\"]}} — an open question blocks the build, so list only questions that genuinely block.",
                 contract.to_markdown()
             ))],
             None,
@@ -2953,6 +2966,31 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     print_outcome(&plan_outcome, events.streamed, setup.agent_config.cost_budget_usd);
     if plan_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
         eprintln!("[oah orchestrate] plan phase did not complete (stop: {}); stopping before build", plan_outcome.stop.as_str());
+        return Ok(2);
+    }
+
+    // 3a. Assumption-surfacing: the planner's assumptions are
+    // printed with the plan (named, so a human can strike the
+    // wrong ones), and open questions — from the contract or the
+    // planner — BLOCK the Plan→Build gate like a missing
+    // contract part. Building on an unsettled question is how
+    // plans go wrong quietly.
+    let notes = open_agent_harness::orchestrator::extract_plan_notes(&plan_outcome.final_text);
+    let mut assumptions: Vec<String> = contract.assumptions.clone();
+    assumptions.extend(notes.assumptions.iter().cloned());
+    if !assumptions.is_empty() {
+        println!("[oah orchestrate] planner assumptions (surfaced, not verified):");
+        for a in &assumptions {
+            println!("  - {a}");
+        }
+    }
+    let mut open_questions: Vec<String> = contract.open_questions.clone();
+    open_questions.extend(notes.open_questions.iter().cloned());
+    if !open_questions.is_empty() {
+        eprintln!("[oah orchestrate] OPEN QUESTIONS block the Plan→Build gate — settle them in the contract and re-run:");
+        for q in &open_questions {
+            eprintln!("  - {q}");
+        }
         return Ok(2);
     }
 

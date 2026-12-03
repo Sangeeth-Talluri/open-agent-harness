@@ -265,6 +265,33 @@ pub struct BuildContract {
     pub ownership: Vec<(String, String)>,
     #[serde(default)]
     pub proof: Vec<String>,
+    /// What the planner assumed rather than verified
+    /// (assumption-surfacing, from the skill review: a plan's
+    /// assumptions are named so a human can strike the wrong
+    /// ones before build, not discover them after).
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    /// Questions the planner could not settle. Non-empty
+    /// open_questions BLOCK the Plan→Build gate (cmd_orchestrate)
+    /// like a missing contract part.
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+    /// `## Testing decisions` — how the result will be proven,
+    /// decided up front. Optional in general; under require_spec
+    /// the section must be present-or-explicitly-empty.
+    #[serde(default)]
+    pub testing_decisions: Vec<String>,
+    /// `## Out of scope` — what this contract deliberately does
+    /// NOT do. Same require_spec rule as testing decisions.
+    #[serde(default)]
+    pub out_of_scope: Vec<String>,
+    /// The Testing decisions section was present in the source
+    /// (Markdown heading or JSON key), even if empty.
+    #[serde(default, skip)]
+    pub testing_decisions_present: bool,
+    /// The Out of scope section was present in the source.
+    #[serde(default, skip)]
+    pub out_of_scope_present: bool,
 }
 
 impl BuildContract {
@@ -279,10 +306,47 @@ impl BuildContract {
     pub fn parse(text: &str) -> Result<Self> {
         let trimmed = text.trim();
         if trimmed.starts_with('{') {
-            return serde_json::from_str(trimmed)
-                .map_err(|e| anyhow!("build contract is not valid JSON: {e}"));
+            let value: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| anyhow!("build contract is not valid JSON: {e}"))?;
+            let mut contract: BuildContract = serde_json::from_value(value.clone())
+                .map_err(|e| anyhow!("build contract is not valid JSON: {e}"))?;
+            // Section presence for JSON = the key exists.
+            contract.testing_decisions_present =
+                value.get("testing_decisions").is_some();
+            contract.out_of_scope_present = value.get("out_of_scope").is_some();
+            return Ok(contract);
         }
         Ok(parse_markdown_contract(trimmed)?)
+    }
+
+    /// The require_spec section rule: `## Testing decisions` and
+    /// `## Out of scope` must be present-or-explicitly-empty —
+    /// a section whose only item is "(none)" counts as
+    /// explicitly empty; an absent section, or a heading with
+    /// nothing under it, does not. No-op unless require_spec.
+    pub fn validate_spec_sections(&self, require_spec: bool) -> Result<()> {
+        if !require_spec {
+            return Ok(());
+        }
+        let mut missing: Vec<&str> = Vec::new();
+        for (name, present, items) in [
+            ("testing decisions", self.testing_decisions_present, &self.testing_decisions),
+            ("out of scope", self.out_of_scope_present, &self.out_of_scope),
+        ] {
+            let explicitly_empty =
+                items.iter().any(|i| i.trim().eq_ignore_ascii_case("(none)"));
+            if !present || (items.is_empty() && !explicitly_empty) {
+                missing.push(name);
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "build contract under require_spec is missing section(s): {} — each must be present, or explicitly empty with a single '(none)' item",
+                missing.join(", ")
+            ))
+        }
     }
 
     /// Fail when any of the five parts is missing. The error names
@@ -335,6 +399,36 @@ impl BuildContract {
         for p in &self.proof {
             out.push_str(&format!("- {p}\n"));
         }
+        if !self.assumptions.is_empty() {
+            out.push_str("\n## Assumptions\n\n");
+            for a in &self.assumptions {
+                out.push_str(&format!("- {a}\n"));
+            }
+        }
+        if !self.open_questions.is_empty() {
+            out.push_str("\n## Open questions\n\n");
+            for q in &self.open_questions {
+                out.push_str(&format!("- {q}\n"));
+            }
+        }
+        if self.testing_decisions_present || !self.testing_decisions.is_empty() {
+            out.push_str("\n## Testing decisions\n\n");
+            if self.testing_decisions.is_empty() {
+                out.push_str("- (none)\n");
+            }
+            for t in &self.testing_decisions {
+                out.push_str(&format!("- {t}\n"));
+            }
+        }
+        if self.out_of_scope_present || !self.out_of_scope.is_empty() {
+            out.push_str("\n## Out of scope\n\n");
+            if self.out_of_scope.is_empty() {
+                out.push_str("- (none)\n");
+            }
+            for o in &self.out_of_scope {
+                out.push_str(&format!("- {o}\n"));
+            }
+        }
         out
     }
 
@@ -350,6 +444,14 @@ enum ContractSection {
     Constraints,
     Ownership,
     Proof,
+    Assumptions,
+    OpenQuestions,
+    TestingDecisions,
+    OutOfScope,
+    /// A heading the contract does not define (e.g. a grill
+    /// contract's `## Decisions`): its content is ignored, not
+    /// absorbed into the previous section.
+    Other,
 }
 
 fn section_from_heading(line: &str) -> Option<ContractSection> {
@@ -367,6 +469,10 @@ fn section_from_heading(line: &str) -> Option<ContractSection> {
         "constraints" => Some(ContractSection::Constraints),
         "ownership" => Some(ContractSection::Ownership),
         "proof" => Some(ContractSection::Proof),
+        "assumptions" => Some(ContractSection::Assumptions),
+        "open questions" => Some(ContractSection::OpenQuestions),
+        "testing decisions" => Some(ContractSection::TestingDecisions),
+        "out of scope" => Some(ContractSection::OutOfScope),
         _ => None,
     }
 }
@@ -412,6 +518,12 @@ fn parse_markdown_contract(text: &str) -> Result<BuildContract> {
         constraints: Vec::new(),
         ownership: Vec::new(),
         proof: Vec::new(),
+        assumptions: Vec::new(),
+        open_questions: Vec::new(),
+        testing_decisions: Vec::new(),
+        out_of_scope: Vec::new(),
+        testing_decisions_present: false,
+        out_of_scope_present: false,
     };
     let mut section: Option<ContractSection> = None;
     for raw in text.lines() {
@@ -419,16 +531,39 @@ fn parse_markdown_contract(text: &str) -> Result<BuildContract> {
         if line.trim().is_empty() {
             continue;
         }
-        // Headings select a section; any other `#` heading (e.g. the
-        // document title) is skipped, not treated as content.
+        // Headings select a section. An unknown `##` heading (a
+        // grill contract's `## Decisions`) selects Other: its
+        // content is ignored rather than absorbed into the
+        // previous section. A lone `#` document title before any
+        // section leaves the section unset, so stray content
+        // before the first real section still errors below.
         if line.trim_start().starts_with('#') {
-            if let Some(s) = section_from_heading(line) {
-                section = Some(s);
+            match section_from_heading(line) {
+                Some(s) => section = Some(s),
+                None => {
+                    if line.trim_start().starts_with("##") || section.is_some() {
+                        section = Some(ContractSection::Other);
+                    }
+                }
+            }
+            match section {
+                Some(ContractSection::TestingDecisions) => {
+                    contract.testing_decisions_present = true
+                }
+                Some(ContractSection::OutOfScope) => contract.out_of_scope_present = true,
+                _ => {}
             }
             continue;
         }
         if let Some(s) = section_from_heading(line) {
             section = Some(s);
+            match s {
+                ContractSection::TestingDecisions => {
+                    contract.testing_decisions_present = true
+                }
+                ContractSection::OutOfScope => contract.out_of_scope_present = true,
+                _ => {}
+            }
             continue;
         }
         let item = strip_bullet(line);
@@ -448,6 +583,21 @@ fn parse_markdown_contract(text: &str) -> Result<BuildContract> {
                 contract.ownership.push(parse_ownership_item(item)?)
             }
             Some(ContractSection::Proof) => contract.proof.push(item.to_string()),
+            Some(ContractSection::Assumptions) => {
+                contract.assumptions.push(item.to_string())
+            }
+            Some(ContractSection::OpenQuestions) => {
+                contract.open_questions.push(item.to_string())
+            }
+            Some(ContractSection::TestingDecisions) => {
+                contract.testing_decisions.push(item.to_string())
+            }
+            Some(ContractSection::OutOfScope) => {
+                contract.out_of_scope.push(item.to_string())
+            }
+            Some(ContractSection::Other) => {
+                // Ignored by design (see the heading rule above).
+            }
             None => {
                 return Err(anyhow!(
                     "build contract line is outside any section (expected ## Result / Inputs / Constraints / Ownership / Proof): '{item}'"
@@ -748,6 +898,47 @@ pub fn assign_verifiers(plan: &SwarmPlan) -> Vec<Vec<usize>> {
     out
 }
 
+/// The planner's surfaced notes: what it assumed, and what it
+/// could not settle. Extracted from a fenced JSON block of the
+/// form `{"assumptions": [...], "open_questions": [...]}` in the
+/// planner's output (see `extract_plan_notes`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanNotes {
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+}
+
+/// Extract the planner's assumptions / open questions from its
+/// output. Same contract as `extract_swarm_plan`: advisory —
+/// malformed notes are ignored, never an error. (An ignored
+/// open question cannot block the build, which is why the
+/// planner prompt asks for the block in exactly this shape.)
+pub fn extract_plan_notes(text: &str) -> PlanNotes {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("```json") {
+        let after = &rest[start + "```json".len()..];
+        match after.find("```") {
+            Some(end) => {
+                candidates.push(after[..end].trim().to_string());
+                rest = &after[end + 3..];
+            }
+            None => break,
+        }
+    }
+    for c in candidates {
+        if !c.contains("\"assumptions\"") && !c.contains("\"open_questions\"") {
+            continue;
+        }
+        if let Ok(notes) = serde_json::from_str::<PlanNotes>(&c) {
+            return notes;
+        }
+    }
+    PlanNotes::default()
+}
+
 /// Extract a [`SwarmPlan`] from planner output text. Looks for a
 /// fenced ```` ```json ```` block first, then for any `{...}` span,
 /// and returns the first candidate that parses as a swarm plan
@@ -994,6 +1185,12 @@ mod tests {
             constraints: vec!["No new dependencies.".to_string()],
             ownership: vec![("src/main.rs".to_string(), "executor".to_string())],
             proof: vec!["cargo test".to_string()],
+            assumptions: vec![],
+            open_questions: vec![],
+            testing_decisions: vec![],
+            out_of_scope: vec![],
+            testing_decisions_present: false,
+            out_of_scope_present: false,
         }
     }
 
@@ -1010,6 +1207,12 @@ mod tests {
             constraints: vec![],
             ownership: vec![],
             proof: vec![],
+            assumptions: vec![],
+            open_questions: vec![],
+            testing_decisions: vec![],
+            out_of_scope: vec![],
+            testing_decisions_present: false,
+            out_of_scope_present: false,
         };
         let err = c.validate().unwrap_err().to_string();
         for part in ["result", "inputs", "constraints", "ownership", "proof"] {
@@ -1021,6 +1224,12 @@ mod tests {
             constraints: vec![],
             ownership: vec![],
             proof: vec![],
+            assumptions: vec![],
+            open_questions: vec![],
+            testing_decisions: vec![],
+            out_of_scope: vec![],
+            testing_decisions_present: false,
+            out_of_scope_present: false,
         };
         let err = partial.validate().unwrap_err().to_string();
         let missing_list = err.split(" (all five").next().unwrap();
@@ -1043,7 +1252,59 @@ mod tests {
     fn contract_parse_json() {
         let json = full_contract().to_json().unwrap();
         let parsed = BuildContract::parse(&json).unwrap();
-        assert_eq!(parsed, full_contract());
+        // The JSON carries the (empty) testing_decisions /
+        // out_of_scope keys, so the parsed contract records
+        // those sections as present-and-explicitly-empty.
+        let mut expected = full_contract();
+        expected.testing_decisions_present = true;
+        expected.out_of_scope_present = true;
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn plan_notes_extraction() {
+        let text = "Plan prose.\n\n```json\n{\"tracks\": [{\"name\": \"a\", \"task\": \"t\", \"owned_files\": [], \"done_criteria\": \"d\"}], \"verifiers\": 1}\n```\n\n```json\n{\"assumptions\": [\"API is v2\"], \"open_questions\": [\"Which region?\"]}\n```\n";
+        let notes = extract_plan_notes(text);
+        assert_eq!(notes.assumptions, vec!["API is v2".to_string()]);
+        assert_eq!(notes.open_questions, vec!["Which region?".to_string()]);
+        // No notes block: empty, not an error.
+        assert_eq!(extract_plan_notes("just prose"), PlanNotes::default());
+    }
+
+    #[test]
+    fn contract_spec_sections_require_spec_rule() {
+        // No require_spec: anything goes.
+        assert!(full_contract().validate_spec_sections(false).is_ok());
+        // require_spec with absent sections: both named.
+        let err = full_contract()
+            .validate_spec_sections(true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("testing decisions"), "{err}");
+        assert!(err.contains("out of scope"), "{err}");
+        // Markdown: sections present with real items pass;
+        // a "(none)" item counts as explicitly empty.
+        let text = "## Result\nx\n\n## Inputs\ny\n\n## Constraints\nz\n\n## Ownership\n- a.rs: exec\n\n## Proof\n- cargo test\n\n## Testing decisions\n- (none)\n\n## Out of scope\n- Windows support\n";
+        let c = BuildContract::parse(text).unwrap();
+        assert!(c.testing_decisions_present && c.out_of_scope_present);
+        assert!(c.validate_spec_sections(true).is_ok());
+        assert_eq!(c.out_of_scope, vec!["Windows support".to_string()]);
+        // A heading with nothing under it is NOT explicitly empty.
+        let text2 = "## Result\nx\n\n## Inputs\ny\n\n## Constraints\nz\n\n## Ownership\n- a.rs: exec\n\n## Proof\n- cargo test\n\n## Testing decisions\n\n## Out of scope\n- (none)\n";
+        let c2 = BuildContract::parse(text2).unwrap();
+        let err = c2.validate_spec_sections(true).unwrap_err().to_string();
+        assert!(err.contains("testing decisions"), "{err}");
+        assert!(!err.contains("out of scope"), "{err}");
+        // Assumptions and open questions parse too.
+        let text3 = "## Result\nx\n\n## Inputs\ny\n\n## Constraints\nz\n\n## Ownership\n- a.rs: exec\n\n## Proof\n- t\n\n## Assumptions\n- The API is v2\n\n## Open questions\n- Which region?\n";
+        let c3 = BuildContract::parse(text3).unwrap();
+        assert_eq!(c3.assumptions, vec!["The API is v2".to_string()]);
+        assert_eq!(c3.open_questions, vec!["Which region?".to_string()]);
+        // Roundtrip through to_markdown keeps the new sections.
+        let md = c3.to_markdown();
+        let c4 = BuildContract::parse(&md).unwrap();
+        assert_eq!(c4.assumptions, c3.assumptions);
+        assert_eq!(c4.open_questions, c3.open_questions);
     }
 
     #[test]
