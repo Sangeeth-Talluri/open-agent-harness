@@ -5692,6 +5692,80 @@ fn print_release_check_report(report: &open_agent_harness::verify::VerifyReport)
             failed.push(r);
         }
     }
+    let u = ui::out();
+    if u.rich {
+        let verdict_ok = failed.is_empty() && untested.is_empty();
+        println!(
+            "\n{}",
+            u.rule(Some(&format!(
+                "release-check · {}",
+                if verdict_ok { "all sections clean" } else { "problems found" }
+            )))
+        );
+        println!(
+            "  {} {}",
+            u.paint(ui::Role::Bold, &format!("passed ({})", passed.len())),
+            if passed.is_empty() {
+                u.paint(ui::Role::Faint, "(none)")
+            } else {
+                String::new()
+            }
+        );
+        for r in &passed {
+            println!(
+                "    {} {} {}",
+                u.mark(ui::Glyph::Check, ui::Role::Success),
+                r.name,
+                u.paint(ui::Role::Faint, &format!("— {} item(s) checked", r.checked))
+            );
+        }
+        println!(
+            "  {} {}",
+            u.paint(ui::Role::Bold, &format!("failed ({})", failed.len())),
+            if failed.is_empty() {
+                u.paint(ui::Role::Faint, "(none)")
+            } else {
+                String::new()
+            }
+        );
+        for r in &failed {
+            println!(
+                "    {} {} {}",
+                u.mark(ui::Glyph::Cross, ui::Role::Danger),
+                r.name,
+                u.paint(ui::Role::Faint, &format!("— {}", r.reason))
+            );
+        }
+        println!(
+            "  {} {}",
+            u.paint(ui::Role::Bold, &format!("untested ({})", untested.len())),
+            if untested.is_empty() {
+                u.paint(ui::Role::Faint, "(none)")
+            } else {
+                String::new()
+            }
+        );
+        for (r, why) in &untested {
+            println!(
+                "    {} {} {}",
+                u.mark(ui::Glyph::Warn, ui::Role::Warn),
+                r.name,
+                u.paint(ui::Role::Faint, &format!("— {why}"))
+            );
+        }
+        println!(
+            "release-check: {}",
+            u.chip(
+                if verdict_ok { "PASS" } else { "FAIL" },
+                if verdict_ok {
+                    ui::Role::Success
+                } else {
+                    ui::Role::Danger
+                }
+            )
+        );
+        return;
+    }
     println!(
         "release-check: {}",
         if failed.is_empty() && untested.is_empty() {
@@ -5994,6 +6068,65 @@ fn surgical_scope(
 }
 
 fn print_scope_report(report: &open_agent_harness::surgical::ScopeReport) {
+    let u = ui::out();
+    if u.rich {
+        // Color-coded partition counts: in-scope green,
+        // incidental dim, out-of-scope red.
+        println!(
+            "{} {} {} {} {} {}",
+            u.paint(ui::Role::Bold, "surgical scope"),
+            u.paint(
+                ui::Role::Success,
+                &format!(
+                    "{} {} in-scope",
+                    u.glyph(ui::Glyph::Check),
+                    report.in_scope.len()
+                )
+            ),
+            u.paint(ui::Role::Faint, "·"),
+            u.paint(
+                ui::Role::Dim,
+                &format!("{} incidental", report.incidental.len())
+            ),
+            u.paint(ui::Role::Faint, "·"),
+            u.paint(
+                if report.out_of_scope.is_empty() {
+                    ui::Role::Dim
+                } else {
+                    ui::Role::Danger
+                },
+                &format!(
+                    "{} {} out-of-scope",
+                    u.glyph(ui::Glyph::Cross),
+                    report.out_of_scope.len()
+                )
+            )
+        );
+        for f in &report.incidental {
+            println!(
+                "  {} {}",
+                u.paint(ui::Role::Faint, "incidental:"),
+                u.paint(ui::Role::Dim, f)
+            );
+        }
+        for f in &report.out_of_scope {
+            println!(
+                "  {} {}",
+                u.paint(ui::Role::Danger, "out-of-scope:"),
+                u.paint(ui::Role::Danger, f)
+            );
+        }
+        if !report.out_of_scope.is_empty() {
+            println!(
+                "  {}",
+                u.paint(
+                    ui::Role::Warn,
+                    "(out-of-scope changes trace to no declared ownership — widen the contract or revert them)"
+                )
+            );
+        }
+        return;
+    }
     println!("surgical scope: {}", report.summary());
     for f in &report.incidental {
         println!("  incidental: {f}");
@@ -6024,21 +6157,96 @@ async fn cmd_verify(
         );
         return Ok(1);
     }
+    let vu = ui::out();
     if revert_test {
         let report = open_agent_harness::verify::revert_test(&cfg.checks, &cwd)?;
-        println!("revert test (method: {})", report.method);
-        println!("baseline: {}", if report.baseline_passed { "pass" } else { "FAIL" });
-        for r in &report.baseline {
-            println!("  [{}] {} — {}", if r.passed { "pass" } else { "FAIL" }, r.name, r.reason);
+        if vu.rich {
+            let row = |r: &open_agent_harness::verify::CheckResult| {
+                println!(
+                    "  {} {} {}",
+                    if r.passed {
+                        vu.chip("pass", ui::Role::Success)
+                    } else {
+                        vu.chip("FAIL", ui::Role::Danger)
+                    },
+                    r.name,
+                    vu.paint(ui::Role::Faint, &format!("— {}", r.reason))
+                );
+            };
+            println!(
+                "{}",
+                vu.rule(Some(&format!("revert test · method: {}", report.method)))
+            );
+            println!(
+                "baseline: {}",
+                vu.chip(
+                    if report.baseline_passed { "pass" } else { "FAIL" },
+                    if report.baseline_passed {
+                        ui::Role::Success
+                    } else {
+                        ui::Role::Danger
+                    }
+                )
+            );
+            for r in &report.baseline {
+                row(r);
+            }
+            println!(
+                "reverted tree: {}",
+                if report.reverted_any_failed {
+                    "at least one check failed (good)"
+                } else {
+                    "all checks passed (bad)"
+                }
+            );
+            for r in &report.reverted {
+                row(r);
+            }
+            for n in &report.notes {
+                println!(
+                    "{} {}",
+                    vu.mark(ui::Glyph::Info, ui::Role::Info),
+                    vu.paint(ui::Role::Dim, n)
+                );
+            }
+            println!(
+                "{}",
+                vu.panel(
+                    "revert test",
+                    &[format!(
+                        "{} {}",
+                        if report.passed {
+                            vu.mark(ui::Glyph::Check, ui::Role::Success)
+                        } else {
+                            vu.mark(ui::Glyph::Cross, ui::Role::Danger)
+                        },
+                        vu.paint(
+                            ui::Role::Bold,
+                            if report.passed { "PASS" } else { "FAIL" }
+                        )
+                    )],
+                    if report.passed {
+                        ui::Role::Success
+                    } else {
+                        ui::Role::Danger
+                    }
+                )
+            );
+        } else {
+            println!("revert test (method: {})", report.method);
+            println!("baseline: {}", if report.baseline_passed { "pass" } else { "FAIL" });
+            for r in &report.baseline {
+                println!("  [{}] {} — {}", if r.passed { "pass" } else { "FAIL" }, r.name, r.reason);
+            }
+            println!("reverted tree: {}", if report.reverted_any_failed { "at least one check failed (good)" } else { "all checks passed (bad)" });
+            for r in &report.reverted {
+                println!("  [{}] {} — {}", if r.passed { "pass" } else { "fail" }, r.name, r.reason);
+            }
+            for n in &report.notes {
+                println!("note: {n}");
+            }
+            println!("revert test: {}", if report.passed { "PASS" } else { "FAIL" });
         }
-        println!("reverted tree: {}", if report.reverted_any_failed { "at least one check failed (good)" } else { "all checks passed (bad)" });
-        for r in &report.reverted {
-            println!("  [{}] {} — {}", if r.passed { "pass" } else { "fail" }, r.name, r.reason);
-        }
-        for n in &report.notes {
-            println!("note: {n}");
-        }
-        println!("revert test: {}", if report.passed { "PASS" } else { "FAIL" });
         // Record both runs in the graph so the revert kill is visible
         // as checks justifying the verdict.
         record_verify_in_graph(&report.baseline, "revert-test/baseline");
@@ -6046,16 +6254,39 @@ async fn cmd_verify(
         return Ok(if report.passed { 0 } else { 1 });
     }
     let report = open_agent_harness::verify::verify(&cfg.checks, &cwd)?;
-    println!("canary self-test: ok (the machinery correctly fails bad checks)");
-    for r in &report.results {
+    if vu.rich {
         println!(
-            "[{}] {} — {}",
-            if r.passed { "pass" } else { "FAIL" },
-            r.name,
-            r.reason
+            "{} canary self-test: ok {}",
+            vu.mark(ui::Glyph::Check, ui::Role::Success),
+            vu.paint(
+                ui::Role::Faint,
+                "(the machinery correctly fails bad checks)"
+            )
         );
+        for r in &report.results {
+            println!(
+                "  {} {} {}",
+                if r.passed {
+                    vu.chip("pass", ui::Role::Success)
+                } else {
+                    vu.chip("FAIL", ui::Role::Danger)
+                },
+                r.name,
+                vu.paint(ui::Role::Faint, &format!("— {}", r.reason))
+            );
+        }
+    } else {
+        println!("canary self-test: ok (the machinery correctly fails bad checks)");
+        for r in &report.results {
+            println!(
+                "[{}] {} — {}",
+                if r.passed { "pass" } else { "FAIL" },
+                r.name,
+                r.reason
+            );
+        }
+        println!("verify: {}", if report.passed { "PASS" } else { "FAIL" });
     }
-    println!("verify: {}", if report.passed { "PASS" } else { "FAIL" });
     // Surgical scope: only measured when ownership was declared
     // (--contract / --owned). [verify] surgical = "fail" makes
     // out-of-scope changes fail the run.
@@ -6092,7 +6323,18 @@ async fn cmd_verify(
         _ => false,
     };
     if surgical_failed {
-        println!("verify: FAIL (surgical gate: out-of-scope changes present)");
+        if vu.rich {
+            println!(
+                "{} {}",
+                vu.mark(ui::Glyph::Cross, ui::Role::Danger),
+                vu.paint(
+                    ui::Role::Danger,
+                    "surgical gate: out-of-scope changes present"
+                )
+            );
+        } else {
+            println!("verify: FAIL (surgical gate: out-of-scope changes present)");
+        }
     }
     // Two-axis review, when asked: Standards × Spec over the
     // diff. Exit 1 only on a BLOCK verdict; an axis that did
@@ -6135,8 +6377,39 @@ async fn cmd_verify(
         .await;
         review_blocked = report.any_block();
         if review_blocked {
-            println!("verify: FAIL (two-axis review: an axis blocked)");
+            if vu.rich {
+                println!(
+                    "{} {}",
+                    vu.mark(ui::Glyph::Cross, ui::Role::Danger),
+                    vu.paint(ui::Role::Danger, "two-axis review: an axis blocked")
+                );
+            } else {
+                println!("verify: FAIL (two-axis review: an axis blocked)");
+            }
         }
+    }
+    if vu.rich {
+        let all_ok = report.passed && !surgical_failed && !review_blocked;
+        println!(
+            "{}",
+            vu.panel(
+                "verify",
+                &[format!(
+                    "{} {}",
+                    if all_ok {
+                        vu.mark(ui::Glyph::Check, ui::Role::Success)
+                    } else {
+                        vu.mark(ui::Glyph::Cross, ui::Role::Danger)
+                    },
+                    vu.paint(ui::Role::Bold, if all_ok { "PASS" } else { "FAIL" })
+                )],
+                if all_ok {
+                    ui::Role::Success
+                } else {
+                    ui::Role::Danger
+                }
+            )
+        );
     }
     Ok(if report.passed && !surgical_failed && !review_blocked {
         0
