@@ -27,13 +27,49 @@ open-source factories and **0 of 13** harnesses, honest checks **0 of
 **2 of 18**. [docs/GAPS.md](docs/GAPS.md) maps each gap to the feature
 that closes it here.
 
+## Install
+
+**macOS / Linux — one line:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sangeeth-Talluri/open-agent-harness/main/install.sh | sh
+```
+
+**Windows — one line (PowerShell):**
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/Sangeeth-Talluri/open-agent-harness/main/install.ps1 | iex"
+```
+
+The scripts download the latest release binary for your machine,
+verify its SHA256 against the release's `SHA256SUMS`, and install
+`oah` with no sudo/admin and no telemetry (to
+`$HOME/.local/bin`, or `$env:LOCALAPPDATA\oah` on Windows).
+
+**With Cargo:**
+
+```bash
+cargo install --git https://github.com/Sangeeth-Talluri/open-agent-harness
+```
+
+**From source:**
+
+```bash
+git clone https://github.com/Sangeeth-Talluri/open-agent-harness
+cd open-agent-harness
+cargo build --release          # binary lands in target/release/oah
+```
+
+**Supported platforms, honestly:** the v0.1.0 release ships a prebuilt
+binary for **Linux x86_64**. macOS (Apple Silicon and Intel) and
+Windows x86_64 binaries are produced by the project's release
+workflow on each new version tag; until those assets land, macOS and
+Windows users can install with `cargo install --git` or from source
+above.
+
 ## Quickstart
 
 ```bash
-# Build (Rust stable, via rustup)
-cargo build --release
-export PATH="$PWD/target/release:$PATH"
-
 # Give it a credential (any one provider is enough)
 export ANTHROPIC_API_KEY=...          # or: oah auth login anthropic
 oah doctor                            # check the setup
