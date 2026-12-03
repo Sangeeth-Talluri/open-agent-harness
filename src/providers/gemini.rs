@@ -19,6 +19,88 @@ pub struct GeminiProvider {
     pub credentials: ResolvedCredentials,
 }
 
+/// Gemini's function-declaration `parameters` is an OpenAPI-3.0 subset,
+/// not full JSON Schema: it rejects ANY field outside its `Schema`
+/// type with a 400 ("Cannot find field") — observed live with
+/// `$schema`/`exclusiveMinimum` (official filesystem server) and the
+/// vendor extension `x-mcp-header` (official everything server).
+/// Tool schemas that come from MCP servers are full JSON Schema, so
+/// sanitize before sending with an ALLOWLIST of the fields Gemini's
+/// Schema actually defines; everything else is dropped recursively.
+/// Also rewrite `type` arrays (`["string", "null"]`) as a scalar type
+/// plus `nullable: true`. Dropping `exclusiveMinimum` widens a numeric
+/// range to its inclusive bound — the standard, safe approximation.
+fn sanitize_schema_for_gemini(schema: &Value) -> Value {
+    const KEEP: &[&str] = &[
+        "type",
+        "format",
+        "title",
+        "description",
+        "nullable",
+        "enum",
+        "items",
+        "properties",
+        "required",
+        "anyOf",
+        "propertyOrdering",
+        "default",
+        "example",
+        "pattern",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+    ];
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if !KEEP.contains(&k.as_str()) {
+                    continue;
+                }
+                if k == "properties" {
+                    // The value of `properties` is a name -> schema map,
+                    // NOT a schema: its keys are property names and must
+                    // all survive (Gemini checks `required` against
+                    // them). Sanitize each property's schema only.
+                    let props = match v {
+                        Value::Object(pmap) => Value::Object(
+                            pmap.iter()
+                                .map(|(name, ps)| {
+                                    (name.clone(), sanitize_schema_for_gemini(ps))
+                                })
+                                .collect(),
+                        ),
+                        other => sanitize_schema_for_gemini(other),
+                    };
+                    out.insert(k.clone(), props);
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_schema_for_gemini(v));
+            }
+            // `type: ["string", "null"]` -> `type: "string", nullable: true`
+            if let Some(Value::Array(types)) = out.get("type").cloned() {
+                let has_null = types.iter().any(|t| t.as_str() == Some("null"));
+                if let Some(first) = types.iter().find(|t| t.as_str() != Some("null")) {
+                    out.insert("type".to_string(), first.clone());
+                    if has_null {
+                        out.insert("nullable".to_string(), Value::Bool(true));
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(sanitize_schema_for_gemini).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 pub fn to_wire(req: &ChatRequest) -> Value {
     let names = super::tool_name_map(&req.messages);
     let mut contents = Vec::new();
@@ -92,7 +174,7 @@ pub fn to_wire(req: &ChatRequest) -> Value {
             "functionDeclarations": req.tools.iter().map(|t| json!({
                 "name": t.name,
                 "description": t.description,
-                "parameters": t.input_schema,
+                "parameters": sanitize_schema_for_gemini(&t.input_schema),
             })).collect::<Vec<_>>(),
         }]);
     }
@@ -209,5 +291,50 @@ impl Provider for GeminiProvider {
             stop_reason,
             cost_usd,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_schema_sanitizer_strips_unsupported_fields() {
+        // Shape emitted by the official MCP filesystem server: `$schema`
+        // on the root and nested properties, an `exclusiveMinimum`, and
+        // a `type` array — all rejected by Gemini's API before this fix.
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": {"type": "string"},
+                "limit": {"type": "integer", "exclusiveMinimum": 0},
+                "note": {"type": ["string", "null"]},
+                "hdr": {"type": "string", "x-mcp-header": "x-custom"}
+            },
+            "required": ["path"]
+        });
+        let out = sanitize_schema_for_gemini(&schema);
+        assert!(out.get("$schema").is_none());
+        assert!(out.get("additionalProperties").is_none());
+        assert!(out["properties"]["hdr"].get("x-mcp-header").is_none());
+        assert_eq!(out["properties"]["hdr"]["type"], "string");
+        // Property NAMES are not schema fields: all must survive,
+        // or Gemini rejects `required` ("property is not defined").
+        let mut names: Vec<&str> = out["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["hdr", "limit", "note", "path"]);
+        assert!(out["properties"]["limit"].get("exclusiveMinimum").is_none());
+        assert_eq!(out["properties"]["limit"]["type"], "integer");
+        assert_eq!(out["properties"]["note"]["type"], "string");
+        assert_eq!(out["properties"]["note"]["nullable"], true);
+        assert_eq!(out["properties"]["path"]["type"], "string");
+        assert_eq!(out["required"][0], "path");
     }
 }
