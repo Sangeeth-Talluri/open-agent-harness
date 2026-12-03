@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- **Outcome-fed routing** (see `docs/ORCHESTRATOR.md`,
+  "Outcome-fed routing"): the router now learns from results.
+  Every finished run appends one record to `outcomes.jsonl` in
+  the data dir — provider, the model the run started on, the
+  router's task class (or `unrouted` for manual/pinned picks),
+  completion, check counts, critic and eval verdicts, and
+  provider-error switches — extracted deterministically from
+  trace facts at the lessons loop's capture points (run/chat
+  end, loop cycles, subtask completions, verify). Aggregated per
+  (provider, model, class) into strong successes / strong
+  failures (weak-evidence runs count in totals only), the track
+  record may reorder candidates **within a fit group** once a
+  (model, class) has ≥ 3 strong outcomes: proven candidates
+  order by strong success rate against a neutral 0.5 for the
+  unproven, and a model with ≥ 2 provider-error switches in its
+  last 10 runs is demoted below equally-fitting reliable ones.
+  Outcomes never change eligibility, cross fit groups, override
+  the budget, a pin, or a `/model` choice. The evidence is
+  attached to every decision record and stated in the reason;
+  `oah route` shows it per candidate, `oah models` prints the
+  track-record table, and `oah doctor` counts models with track
+  records. No ledger = decisions byte-identical to before.
+
 ## 0.3.1 — 2026-12-03
 
 - **Rich CLI UI** (see `docs/UI.md`): a hand-rolled

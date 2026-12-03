@@ -28,7 +28,7 @@ are mapped in their own rows below.
 | Code mode — release-check as a built-in skill | `skills/release-check/SKILL.md`: the release-check skill (read task + acceptance cases + changed files → run the repo's real lint/type/build/test commands → exercise runtime behaviour → review diffs → return each failure with reproduction steps and an owner → report passed/failed/untested separately; never describe an unrun check as passed). `oah verify --release-check` prints the three-section report. "Untested" is precise: not executed (spawn failed, exit −1) or exited 0 having checked 0 items. A non-zero exit is failed even with 0 checked. Since Dec 2 the skill is also discovered and loadable through the general skills system (next row) — the hard-wired verify path is unchanged. |
 | General skills system — SKILL.md discovery + on-demand loading | `src/skills.rs`: skills are directories containing `SKILL.md` (YAML frontmatter with at least `name` + `description`; the body is the instructions), discovered in precedence order from `./.oah/skills/`, `./skills/`, then `~/.config/oah/skills/`; the first definition of a name wins and shadowed copies warn. The built-in `release-check` is discovered by this same mechanism. The system prompt carries only the cheap listing (name + one-line description per skill); the `skill` registry tool loads a full body on demand, through the same human-only gate and result budget as every other tool, and each load is a tool span in the trace. `[skills] enabled` + `allowlist` in `oah.toml` gate the loadable set. A malformed `SKILL.md` warns and is skipped — it never fails a run. `oah skills list` shows discovered skills with their source paths. |
 | Model adaptability — switching + failure-triggered routing | `src/config.rs` (`[models]` + `parse_model_spec`) + `src/agent.rs`: `primary = "<provider>:<model>"` feeds provider/model resolution below the CLI flags and the top-level fields; `fallback` + `escalate_after_failures = N` arm routing. While routing is active, provider errors are retried on the primary; after N *consecutive provider errors* (tool errors never count) the loop switches to the fallback for the rest of the run. A critic `VERDICT: BLOCK` also records a switch, which `oah chat` applies from the next turn (sticky for the session). Every switch is recorded four ways: a `ModelSwitched` session event, `trace.meta.model_switches` (+ `final_model`), a user notice, and a run warning — never silent. Spend stays attributed per step, and `SpendLedger::spend_by_model()` groups it per (provider, model): the run summary prints a spend-by-model line when two models served a run, with unknown prices staying unknown per group. In `oah chat`, `/model <provider>:<model>` switches mid-session (bare `/model` shows the current model). No `[models]` section = behaviour exactly as before. That switching is failure-triggered only; picking a model up front is the router's job (next row). |
-| Auto-decision — the model router picks the model | `src/router.rs` + `src/spec.rs::model_caps` + wiring in `src/agent.rs` / `src/main.rs`: with `[models] mode = "router"`, the harness classifies each task deterministically (keyword/signal table, zero model calls — see the router section below) and picks from the candidate pool by class fit (curated capability tier), then known catalogue price, then context window. Every pick is recorded as a `ModelSelected` session event + `trace.meta.model_decisions` and announced in one line. `oah route "<task>"` is the dry run. Subagent delegations are classified and routed per subtask. `mode = "manual"` (the default, and no `[models]` section at all) is exactly the pre-router behaviour. |
+| Auto-decision — the model router picks the model | `src/router.rs` + `src/spec.rs::model_caps` + wiring in `src/agent.rs` / `src/main.rs`: with `[models] mode = "router"`, the harness classifies each task deterministically (keyword/signal table, zero model calls — see the router section below) and picks from the candidate pool by class fit (curated capability tier), then known catalogue price, then context window — with recorded run outcomes reordering candidates within a fit group once a model has a proven track record (see "Outcome-fed routing" below). Every pick is recorded as a `ModelSelected` session event + `trace.meta.model_decisions` and announced in one line. `oah route "<task>"` is the dry run. Subagent delegations are classified and routed per subtask. `mode = "manual"` (the default, and no `[models]` section at all) is exactly the pre-router behaviour. |
 | Auto events — lifecycle hooks | `src/hooks.rs` + loop wiring in `src/agent.rs`: the loop emits ten events — `run_started`, `run_finished`, `pre_tool`, `post_tool`, `pre_compaction`, `budget_warning` (once, at ≥80% of a known cost budget), `budget_stopped`, `eval_finished`, `model_switched`, `skill_loaded`. Every event lands in the trace as a span (kind `"other"`, name = the event, payload in `inputs`) so evals can grade them, whether or not hooks are configured. `[[hooks]]` entries in `oah.toml` (`event`, `command`, `timeout_secs` default 10) run via `bash -c` with the event JSON on stdin; stdout is captured into the span, truncated at 4,000 chars. A failing, unspawnable, or timed-out hook warns and never crashes the run — except a `pre_tool` hook exiting with code 2, which denies that tool call with the human-only gate's semantics (the model sees the denial; the run continues). Unknown event names are dropped with a startup warning. `eval_finished` fires from the CLI beside the eval span (appended after grading, like the eval span). |
 | Tracing — every run emits a trace; the whole loop is visible in it | `src/trace.rs` (unchanged format) + wiring: every `oah run` and `oah chat` (last turn) writes its trace; spans now cover plan/tool-selection (via the ledger), compaction checkpoints, MCP calls (through the shared registry), eval results (`eval` span), lifecycle events (kind `"other"` spans — see the hooks row), and memory ids (`trace.meta.memory_ids`) plus `single_model`, `spend_limit`, and `model_switches`/`final_model` when routing switched models. |
 | Auto evals — `oae replay` as the verifier gate | `src/eval.rs`: `EvalRunner` locates `oae` (PATH → `OAH_OAE_PATH` / `[eval] oae_path` → `python3 -m openagenteval` from the repo checkout) and grades the run's own trace with `oae replay` against a synthesised one-case dataset with trajectory-only evaluators (no expected answer is invented). `oah run --eval` (or `[eval] auto_eval`) appends the eval span and exits 2 when the eval fails. When no evaluator is found the verdict is an honest skip, never a fake grade. Honest-cost rule at the verdict layer: when the trace says its cost is unknown, `dollars_per_resolved` is forced to `None` even if `oae` printed a figure — `oae` prices unknown models at $0. |
@@ -122,13 +122,85 @@ the next one). Every decision lands in the session
 candidates with fit/cost (or "unknown"), and the pick + reason —
 it builds no providers and calls no model.
 
+**Outcome-fed routing** (`src/outcomes.rs` +
+`router::decide_with_outcomes`): the catalogue above is the prior;
+recorded run outcomes are the feedback. Every finished run that
+used a model appends one record to `outcomes.jsonl` in the oah
+data dir (next to `lessons.jsonl`), extracted deterministically
+from trace facts at the same capture points the lessons loop
+uses — run/chat end, loop cycles, subtask completions, verify —
+with the lessons loop's own signal definitions, so "a check"
+means the same thing in both loops. A record names the provider
+and the model the run *started* on, the router decision's task
+class (or `unrouted` when the model was manually chosen or
+pinned — manual runs are evidence too), whether the run
+completed, check pass/fail counts when checks ran, the critic
+verdict when present, the eval verdict when graded, whether the
+run had to switch away from the model over provider errors, and
+the stop reason.
+
+The evidence model, per (provider, model, task class):
+
+- **Strong success**: the run completed AND carried at least one
+  positive evaluative signal (checks ran and all passed, an eval
+  pass, a critic pass) AND no negative one.
+- **Strong failure**: any negative signal (a failed check, an
+  eval failure, a critic BLOCK), whatever else happened.
+- **Weak evidence**: no evaluative signal at all. The run still
+  records its completion and provider-error facts, and counts in
+  run totals — but never in a success rate.
+
+What a track record may do, applied after catalogue scoring and
+the window/budget filters, in `decide_with_outcomes`:
+
+- **Threshold first**: a (model, class) record speaks only with
+  ≥ 3 strong outcomes behind it. Below that, the candidate's
+  evidence says "insufficient history (n strong outcomes)" and
+  the catalogue ranking stands, untouched.
+- **Within a fit group only**: proven candidates are ordered by
+  strong success rate (successes / strong outcomes). Unproven
+  candidates stand at a neutral 0.5 — a proven record must beat
+  a coin flip to outrank an unproven one, and falls below it
+  when worse. Ordering never crosses fit groups: history cannot
+  lift an unknown-fit model above a known-fit one, or a weaker
+  tier above a stronger one.
+- **Reliability demotion**: reliability is per-model, not
+  per-class — a model with ≥ 2 provider-error switches in its
+  last 10 runs (any class) is demoted below equally-fitting
+  reliable candidates.
+- **Never**: outcomes do not change eligibility (the budget and
+  window filters are untouched, and an over-budget candidate is
+  not rescued), do not override a pin or a `/model` choice (the
+  router is not consulted there), and cannot demote the only
+  eligible candidate away — demotion is relative order within a
+  group, nothing more.
+
+Every decision made with a non-empty ledger attaches each
+candidate's evidence (runs, strong successes/failures, the rate
+when proven, the reliability flag, and a note in words) to the
+decision record, and the reason says what the history did —
+moved the pick (and from whom, and why), confirmed it, or stood
+aside for insufficient history. `oah route` shows the same
+evidence per candidate; `oah models` prints the track-record
+table (per model + class: runs, strong pass/fail, switches,
+rate); `oah doctor` reports how many models have track records.
+With no ledger — or an empty one — decisions are byte-identical
+to the catalogue alone.
+
 **Honest limits**: the classifier is a heuristic over the task
 text — it will sometimes misclassify, and the recorded signals let
 you see why. Tiers are curated only for models already in the
 catalogue, and only as coarse tiers; anything else is unknown fit.
 There is no live-cost learning: prices come from the static
-catalogue table, estimates use fixed output-token assumptions,
-and outcomes do not yet feed back into picks. `oah orchestrate`
+catalogue table and estimates use fixed output-token assumptions.
+Outcome history has its own limits: samples are small (the
+threshold is 3 strong outcomes, not 300 — treat rates as
+evidence, not truth), class labels come from the keyword
+classifier, so a misclassified task teaches the wrong class row;
+a run that switched models mid-run credits its completion to the
+model it started on, with the switch flagged rather than hidden;
+and a model's record says nothing about *why* it failed — that
+is the lessons loop's job, not the router's. `oah orchestrate`
 phase agents are not routed (they run on the configured primary).
 
 ## Agent Teams
@@ -576,8 +648,11 @@ extra step is expected.
   curated only for catalogue models — a model outside the table
   is unknown fit forever until someone curates it. Estimates use
   the catalogue's static prices and a fixed 1,000-output-token
-  assumption; there is no live-cost learning and no feedback from
-  run outcomes into future picks yet. `oah orchestrate` is not
-  routed. In router mode the configured primary must still be
+  assumption; there is no live-cost learning. Run outcomes DO
+  feed back into picks (see "Outcome-fed routing" above), but
+  only within a fit group, only past a 3-strong-outcome
+  threshold, and only as recorded evidence — small samples and
+  keyword-derived class labels bound how much that evidence can
+  mean. `oah orchestrate` is not routed. In router mode the configured primary must still be
   buildable at startup (it backs orchestrate and the session
   default), even though routed runs start on the pool's pick.
