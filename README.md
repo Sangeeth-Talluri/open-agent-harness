@@ -333,18 +333,18 @@ min_checked = 1
   live-cost learning yet (see docs/ORCHESTRATOR.md).
 - **Compaction is extractive, not an LLM summary** — it cannot
   hallucinate, but it is less rich than a model-written summary.
-- **Bedrock streaming** (Converse event-stream) and **Responses-API
-  streaming** are not implemented; those surfaces use the documented
-  single-response path.
+- **Azure streaming** is not implemented; Azure uses the documented
+  single-response path. (Bedrock ConverseStream and Responses-API
+  streaming are implemented and mock-tested.)
 - **No CI workflow yet**: the maintainer's `gh` token lacks the
   `workflow` scope, so `.github/workflows` cannot be pushed from here —
   the same known blocker as the sister repos. `cargo test` is the gate;
-  194 tests pass locally (160 unit + 34 integration, 1 ignored).
+  200 tests pass locally (163 unit + 37 integration, 1 ignored).
 
 ## Development
 
 ```bash
-cargo test            # 194 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, routing, router, hooks
+cargo test            # 200 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, routing, router, hooks
 cargo run --example demo
 ```
 

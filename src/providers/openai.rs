@@ -5,7 +5,7 @@
 //! - Responses API (`openai-responses`, `openai-codex`).
 //! - Azure OpenAI (deployment URL + `api-key` header or Entra Bearer).
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -397,6 +397,182 @@ impl OpenAiProvider {
             cost_usd,
         }
     }
+
+    /// Responses API streaming: server-sent events, one JSON event
+    /// per `data:` line, discriminated by `type`:
+    /// `response.output_text.delta` (text), `response.output_item.added`
+    /// / `response.function_call_arguments.delta` /
+    /// `response.output_item.done` (function calls), and a terminal
+    /// `response.completed` carrying the whole response object.
+    ///
+    /// Events are processed as they arrive — the SSE reader runs in
+    /// its own task and forwards events over a channel, so text
+    /// deltas reach the sink before the stream ends. When the
+    /// terminal event arrives, its embedded response is parsed with
+    /// the same `responses_from_wire` as the non-streaming path, so
+    /// the assembled message, usage, and stop reason are exactly
+    /// what `chat` would have returned. If the stream ends without
+    /// a terminal event, the message is assembled from the deltas
+    /// (and usage stays at whatever the events reported: none —
+    /// unknown tokens are not invented).
+    async fn chat_stream_responses(
+        &self,
+        req: &ChatRequest,
+        sink: &mut dyn StreamSink,
+    ) -> Result<ChatResponse> {
+        let resp = self.build(req, true).send().await?;
+        let resp = super::ensure_success(resp, "OpenAI Responses API (stream)").await?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let reader = tokio::spawn(async move {
+            super::read_sse(resp, |v| {
+                let _ = tx.send(v.clone());
+            })
+            .await
+        });
+        let mut text = String::new();
+        // Function calls by output_index: (call_id, name, arguments).
+        let mut calls: std::collections::BTreeMap<usize, (String, String, String)> =
+            std::collections::BTreeMap::new();
+        let mut completed: Option<Value> = None;
+        let mut failure: Option<String> = None;
+        while let Some(v) = rx.recv().await {
+            match v.get("type").and_then(|t| t.as_str()) {
+                Some("response.output_text.delta") => {
+                    if let Some(d) = v.get("delta").and_then(|d| d.as_str()) {
+                        if !d.is_empty() {
+                            text.push_str(d);
+                            sink.on_event(StreamEvent::TextDelta(d.to_string())).await;
+                        }
+                    }
+                }
+                Some("response.output_item.added") => {
+                    if let Some(item) = v.get("item") {
+                        if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
+                            let idx = v
+                                .get("output_index")
+                                .and_then(|i| i.as_u64())
+                                .unwrap_or(0) as usize;
+                            let id = item
+                                .get("call_id")
+                                .and_then(|i| i.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let name = item
+                                .get("name")
+                                .and_then(|n| n.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !name.is_empty() {
+                                sink.on_event(StreamEvent::ToolUseStart {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                })
+                                .await;
+                            }
+                            calls.insert(idx, (id, name, String::new()));
+                        }
+                    }
+                }
+                Some("response.function_call_arguments.delta") => {
+                    let idx = v
+                        .get("output_index")
+                        .and_then(|i| i.as_u64())
+                        .unwrap_or(0) as usize;
+                    if let Some(d) = v.get("delta").and_then(|d| d.as_str()) {
+                        calls.entry(idx).or_default().2.push_str(d);
+                    }
+                }
+                Some("response.output_item.done") => {
+                    if let Some(item) = v.get("item") {
+                        if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
+                            let idx = v
+                                .get("output_index")
+                                .and_then(|i| i.as_u64())
+                                .unwrap_or(0) as usize;
+                            let entry = calls.entry(idx).or_default();
+                            if let Some(id) = item.get("call_id").and_then(|i| i.as_str()) {
+                                if !id.is_empty() {
+                                    entry.0 = id.to_string();
+                                }
+                            }
+                            if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                                if !name.is_empty() {
+                                    entry.1 = name.to_string();
+                                }
+                            }
+                            if let Some(args) = item.get("arguments").and_then(|a| a.as_str()) {
+                                if !args.is_empty() {
+                                    entry.2 = args.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("response.completed") => {
+                    completed = v.get("response").cloned();
+                }
+                Some("response.failed") => {
+                    let msg = v
+                        .get("response")
+                        .and_then(|r| r.get("error"))
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("response.failed event with no error message")
+                        .to_string();
+                    failure = Some(msg);
+                }
+                Some("response.incomplete") => {
+                    if completed.is_none() {
+                        completed = v.get("response").cloned();
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The reader task ends when the stream does; its error (bad
+        // SSE JSON, a dropped connection) is the run's error.
+        match reader.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(anyhow!("Responses stream reader task failed: {e}")),
+        }
+        if let Some(msg) = failure {
+            return Err(anyhow!("OpenAI Responses API reported failure: {msg}"));
+        }
+        if let Some(r) = &completed {
+            return Ok(self.parse(r, &req.model));
+        }
+        // No terminal event: assemble from the deltas.
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(Content::text(text));
+        }
+        let mut has_tool = false;
+        for (_, (id, name, args)) in calls {
+            if name.is_empty() {
+                continue;
+            }
+            has_tool = true;
+            content.push(Content::ToolUse {
+                id,
+                name,
+                input: serde_json::from_str(&args).unwrap_or(Value::Null),
+            });
+        }
+        Ok(ChatResponse {
+            message: Message {
+                role: Role::Assistant,
+                content,
+            },
+            usage: Usage::default(),
+            stop_reason: if has_tool {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            },
+            cost_usd: None,
+        })
+    }
 }
 
 #[async_trait]
@@ -413,7 +589,10 @@ impl Provider for OpenAiProvider {
     }
 
     fn supports_streaming(&self) -> bool {
-        !self.responses && self.azure.is_none()
+        // Chat Completions and Responses both stream. Azure keeps
+        // the documented single-delta fallback (its streaming event
+        // shape is not implemented).
+        self.azure.is_none()
     }
 
     async fn chat_stream(
@@ -421,9 +600,12 @@ impl Provider for OpenAiProvider {
         req: &ChatRequest,
         sink: &mut dyn StreamSink,
     ) -> Result<ChatResponse> {
-        if self.responses || self.azure.is_some() {
-            // Responses/Azure streaming uses a different event shape;
-            // use the documented single-delta fallback.
+        if self.responses {
+            return self.chat_stream_responses(req, sink).await;
+        }
+        if self.azure.is_some() {
+            // Azure streaming uses a different event shape; use the
+            // documented single-delta fallback.
             let resp = self.chat(req).await?;
             let text = resp.message.text();
             if !text.is_empty() {

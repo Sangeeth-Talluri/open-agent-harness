@@ -385,3 +385,305 @@ async fn bedrock_converse_request_is_signed() {
     assert!(path.contains("/model/") && path.contains("/converse"), "path: {path}");
     assert_eq!(resp.usage.input_tokens, 12);
 }
+
+// ---------------- streaming: chunked raw-byte mock server ----------------
+
+/// A mock server that writes raw byte chunks with a delay between
+/// them (and no content-length: the body ends when the connection
+/// closes). Records the instant each chunk was written, so tests
+/// can prove the client consumed early chunks before later ones
+/// were even sent.
+struct ChunkedServer {
+    base_url: String,
+    sent_at: Arc<Mutex<Vec<std::time::Instant>>>,
+}
+
+async fn chunked_server(content_type: &str, chunks: Vec<Vec<u8>>, delay_ms: u64) -> ChunkedServer {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sent_at: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent = sent_at.clone();
+    let content_type = content_type.to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = match listener.accept().await {
+                Ok(x) => x,
+                Err(_) => return,
+            };
+            let chunks = chunks.clone();
+            let sent = sent.clone();
+            let content_type = content_type.clone();
+            tokio::spawn(async move {
+                // Drain the request (headers + body) before replying.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                        let header_text = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        let content_length: usize = header_text
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\nconnection: close\r\n\r\n"
+                );
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for (i, c) in chunks.iter().enumerate() {
+                    if socket.write_all(c).await.is_err() {
+                        return;
+                    }
+                    let _ = socket.flush().await;
+                    sent.lock().unwrap().push(std::time::Instant::now());
+                    if i + 1 < chunks.len() && delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    ChunkedServer {
+        base_url: format!("http://{addr}"),
+        sent_at,
+    }
+}
+
+struct TimedSink(Vec<(std::time::Instant, StreamEvent)>);
+
+#[async_trait::async_trait]
+impl StreamSink for TimedSink {
+    async fn on_event(&mut self, event: StreamEvent) {
+        self.0.push((std::time::Instant::now(), event));
+    }
+}
+
+impl TimedSink {
+    fn text(&self) -> String {
+        self.0
+            .iter()
+            .filter_map(|(_, e)| match e {
+                StreamEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn first_text_at(&self) -> Option<std::time::Instant> {
+        self.0
+            .iter()
+            .find(|(_, e)| matches!(e, StreamEvent::TextDelta(_)))
+            .map(|(t, _)| *t)
+    }
+}
+
+fn bedrock_provider(base_url: &str) -> open_agent_harness::providers::bedrock::BedrockProvider {
+    open_agent_harness::providers::bedrock::BedrockProvider {
+        id: "bedrock".to_string(),
+        client: reqwest::Client::new(),
+        base_url: base_url.to_string(),
+        region: "us-east-1".to_string(),
+        credentials: ResolvedCredentials::ApiKey("fake-bedrock-key".to_string()),
+    }
+}
+
+#[tokio::test]
+async fn bedrock_streaming_matches_non_streaming() {
+    use open_agent_harness::provider::Provider as _;
+    use open_agent_harness::providers::bedrock::encode_event_frame;
+    // The event sequence for: text "Hello", end_turn, usage 7/3.
+    let payloads: Vec<(&str, Value)> = vec![
+        ("messageStart", json!({"role": "assistant"})),
+        ("contentBlockStart", json!({"contentBlockIndex": 0, "start": {}})),
+        ("contentBlockDelta", json!({"contentBlockIndex": 0, "delta": {"text": "Hel"}})),
+        ("contentBlockDelta", json!({"contentBlockIndex": 0, "delta": {"text": "lo"}})),
+        ("contentBlockStop", json!({"contentBlockIndex": 0})),
+        ("messageStop", json!({"stopReason": "end_turn"})),
+        ("metadata", json!({"usage": {"inputTokens": 7, "outputTokens": 3}, "metrics": {"latencyMs": 5}})),
+    ];
+    let mut bytes = Vec::new();
+    for (t, p) in &payloads {
+        bytes.extend_from_slice(&encode_event_frame(t, p.to_string().as_bytes()));
+    }
+    // Split the byte stream at awkward boundaries (mid-prelude,
+    // mid-frame) and delay between chunks: the parser must cope,
+    // and the first delta must reach the sink before the last
+    // chunk is even written.
+    let cut1 = 5;
+    let cut2 = bytes.len() / 2;
+    let chunks = vec![
+        bytes[..cut1].to_vec(),
+        bytes[cut1..cut2].to_vec(),
+        bytes[cut2..].to_vec(),
+    ];
+    let server = chunked_server("application/vnd.amazon.event-stream", chunks, 200).await;
+    let provider = bedrock_provider(&server.base_url);
+    let req = ChatRequest::new("anthropic.claude-test", vec![Message::user_text("hi")]);
+    let mut sink = TimedSink(Vec::new());
+    let resp = provider.chat_stream(&req, &mut sink).await.unwrap();
+    assert_eq!(sink.text(), "Hello");
+    let sent = server.sent_at.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    let first_delta = sink.first_text_at().unwrap();
+    assert!(
+        first_delta < sent[2],
+        "first text delta must arrive before the final chunk is sent"
+    );
+    drop(sent);
+    assert_eq!(resp.message.text(), "Hello");
+    assert_eq!(resp.usage.input_tokens, 7);
+    assert_eq!(resp.usage.output_tokens, 3);
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    // The same logical response over the JSON API must assemble
+    // to exactly the same message, usage, and stop reason.
+    let handler: Handler = Arc::new(|_m, _p, _b| {
+        (
+            "application/json".to_string(),
+            json!({
+                "output": {"message": {"role": "assistant", "content": [{"text": "Hello"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 7, "outputTokens": 3}
+            })
+            .to_string(),
+        )
+    });
+    let json_server = mock_server(handler).await;
+    let provider2 = bedrock_provider(&json_server.base_url);
+    let plain = provider2.chat(&req).await.unwrap();
+    assert_eq!(resp.message, plain.message);
+    assert_eq!(resp.usage, plain.usage);
+    assert_eq!(resp.stop_reason, plain.stop_reason);
+}
+
+#[tokio::test]
+async fn bedrock_streaming_assembles_tool_calls() {
+    use open_agent_harness::provider::Provider as _;
+    use open_agent_harness::providers::bedrock::encode_event_frame;
+    let payloads: Vec<(&str, Value)> = vec![
+        ("messageStart", json!({"role": "assistant"})),
+        (
+            "contentBlockStart",
+            json!({"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tu1", "name": "bash"}}}),
+        ),
+        (
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{\"argv\":"}}}),
+        ),
+        (
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": " [\"ls\"]}"}}}),
+        ),
+        ("contentBlockStop", json!({"contentBlockIndex": 0})),
+        ("messageStop", json!({"stopReason": "tool_use"})),
+        ("metadata", json!({"usage": {"inputTokens": 9, "outputTokens": 4}})),
+    ];
+    let mut bytes = Vec::new();
+    for (t, p) in &payloads {
+        bytes.extend_from_slice(&encode_event_frame(t, p.to_string().as_bytes()));
+    }
+    let server = chunked_server(
+        "application/vnd.amazon.event-stream",
+        vec![bytes],
+        0,
+    )
+    .await;
+    let provider = bedrock_provider(&server.base_url);
+    let req = ChatRequest::new("anthropic.claude-test", vec![Message::user_text("hi")]);
+    let mut sink = TimedSink(Vec::new());
+    let resp = provider.chat_stream(&req, &mut sink).await.unwrap();
+    let calls = resp.message.tool_uses();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "tu1");
+    assert_eq!(calls[0].1, "bash");
+    assert_eq!(calls[0].2, json!({"argv": ["ls"]}));
+    assert_eq!(resp.stop_reason, StopReason::ToolUse);
+    assert_eq!(resp.usage.input_tokens, 9);
+    assert!(sink
+        .0
+        .iter()
+        .any(|(_, e)| matches!(e, StreamEvent::ToolUseStart { name, .. } if name == "bash")));
+}
+
+#[tokio::test]
+async fn responses_streaming_matches_non_streaming() {
+    use open_agent_harness::provider::Provider as _;
+    let completed = json!({
+        "id": "resp_1",
+        "status": "completed",
+        "output": [
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "Hello"}]},
+            {"type": "function_call", "call_id": "fc1", "name": "bash",
+             "arguments": "{\"command\": \"pwd\"}"}
+        ],
+        "usage": {"input_tokens": 40, "output_tokens": 9}
+    });
+    let events: Vec<Value> = vec![
+        json!({"type": "response.output_text.delta", "item_id": "msg1", "output_index": 0, "delta": "Hel"}),
+        json!({"type": "response.output_text.delta", "item_id": "msg1", "output_index": 0, "delta": "lo"}),
+        json!({"type": "response.output_item.added", "output_index": 1,
+               "item": {"type": "function_call", "call_id": "fc1", "name": "bash", "arguments": ""}}),
+        json!({"type": "response.function_call_arguments.delta", "output_index": 1, "delta": "{\"command\": \"pwd\"}"}),
+        json!({"type": "response.output_item.done", "output_index": 1,
+               "item": {"type": "function_call", "call_id": "fc1", "name": "bash", "arguments": "{\"command\": \"pwd\"}"}}),
+        json!({"type": "response.completed", "response": completed}),
+    ];
+    let mut sse = String::new();
+    for e in &events {
+        sse.push_str(&format!("data: {e}\n\n"));
+    }
+    // Two chunks, split mid-event, delayed: deltas must be consumed
+    // incrementally, not after the whole body lands.
+    let bytes = sse.into_bytes();
+    let cut = bytes.len() / 3;
+    let chunks = vec![bytes[..cut].to_vec(), bytes[cut..].to_vec()];
+    let server = chunked_server("text/event-stream", chunks, 200).await;
+    let provider = build_provider("openai-responses", &cfg(&server.base_url), &resolved_key()).unwrap();
+    assert!(provider.supports_streaming());
+    let req = ChatRequest::new("gpt-5", vec![Message::user_text("hi")]);
+    let mut sink = TimedSink(Vec::new());
+    let resp = provider.chat_stream(&req, &mut sink).await.unwrap();
+    assert_eq!(sink.text(), "Hello");
+    let sent = server.sent_at.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sink.first_text_at().unwrap() < sent[1],
+        "first text delta must arrive before the final chunk is sent"
+    );
+    drop(sent);
+    assert_eq!(resp.message.text(), "Hello");
+    let calls = resp.message.tool_uses();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, "bash");
+    assert_eq!(resp.usage.input_tokens, 40);
+    assert_eq!(resp.stop_reason, StopReason::ToolUse);
+
+    // Equality with the non-streaming parse of the same object.
+    let handler: Handler = Arc::new(move |_m, _p, _b| {
+        ("application/json".to_string(), completed.to_string())
+    });
+    let json_server = mock_server(handler).await;
+    let provider2 = build_provider("openai-responses", &cfg(&json_server.base_url), &resolved_key()).unwrap();
+    let plain = provider2.chat(&req).await.unwrap();
+    assert_eq!(resp.message, plain.message);
+    assert_eq!(resp.usage, plain.usage);
+    assert_eq!(resp.stop_reason, plain.stop_reason);
+}
