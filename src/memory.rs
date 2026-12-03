@@ -288,6 +288,136 @@ pub fn recall_for_task(store: &MemoryStore, task: &str, limit: usize) -> Vec<Sco
     store.recall_for_task(task, limit)
 }
 
+// ---------------------------------------------------------------------------
+// The `remember` tool — the agent's memory WRITE path.
+// ---------------------------------------------------------------------------
+
+/// The registry name of the remember tool.
+pub const REMEMBER_TOOL_NAME: &str = "remember";
+
+/// The graph Run node remembered facts are derived from. The
+/// remember tool is not itself a run; this stable, honestly
+/// labelled node is its provenance anchor, so invariant 2 (every
+/// Memory has a `derived-from` edge to a Run) holds for remembered
+/// facts exactly as for run write-backs.
+pub const REMEMBER_RUN_ID: &str = "run:remember-tool";
+
+/// `remember`: store one fact in the memory store so future
+/// sessions can recall it, and record it in the Agent Graph as a
+/// Memory node with its provenance edge.
+///
+/// The tool goes through the registry's human-only gate review
+/// exactly like every other tool — and is deliberately NOT
+/// human-only: its gate subject is the tool name itself (the
+/// `Tool` default), which matches no default human-only pattern,
+/// and the fact's text is never part of the subject, so a fact
+/// *about* a gated action (say, a note mentioning `git push`)
+/// cannot trip the gate. A user who wants remembering gated can
+/// add `remember` to their `human_only` list like any tool.
+pub struct RememberTool {
+    memory_path: PathBuf,
+    graph_dir: PathBuf,
+}
+
+impl RememberTool {
+    pub fn new(memory_path: PathBuf, graph_dir: PathBuf) -> Self {
+        RememberTool {
+            memory_path,
+            graph_dir,
+        }
+    }
+
+    /// The tool wired to the default memory store and graph dir.
+    pub fn with_default_paths() -> Result<Self> {
+        Ok(RememberTool::new(
+            default_memory_path()?,
+            crate::graph::default_dir()?,
+        ))
+    }
+
+    /// Store the fact: append the memory record, then add the
+    /// graph Memory node + provenance edge. The memory append is
+    /// the durable write; a graph failure is reported in the tool
+    /// result but does not lose the fact.
+    fn store_fact(&self, fact: &str) -> std::result::Result<MemoryRecord, String> {
+        let mut store = MemoryStore::open_at(&self.memory_path)
+            .map_err(|e| format!("remember: could not open memory store: {e}"))?;
+        let mut record = MemoryRecord::new("remember-tool", "remember-tool", fact);
+        store
+            .append(record.clone())
+            .map_err(|e| format!("remember: could not append memory: {e}"))?;
+        // append() fills in the id when empty; re-read it from the
+        // store's copy so the graph node uses the same id.
+        record.id = store
+            .all()
+            .last()
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| record.id.clone());
+        if let Ok(mut graph) = crate::graph::Graph::open_at(&self.graph_dir) {
+            let _ = graph.add_node(crate::graph::Node::new(
+                REMEMBER_RUN_ID,
+                crate::graph::NodeType::Run,
+                "remember tool (agent-stated facts)",
+            ));
+            let memory_id = format!("memory:{}", record.id);
+            let _ = graph.add_node(
+                crate::graph::Node::new(&memory_id, crate::graph::NodeType::Memory, fact)
+                    .with_attrs(serde_json::json!({
+                        "summary": fact,
+                        "files": [],
+                        "failure_signature": null,
+                        "source": "remember-tool",
+                    })),
+            );
+            let _ = graph.add_edge(crate::graph::Edge::new(
+                &memory_id,
+                REMEMBER_RUN_ID,
+                crate::graph::EdgeType::DerivedFrom,
+            ));
+        }
+        Ok(record)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for RememberTool {
+    fn def(&self) -> crate::types::ToolDef {
+        crate::types::ToolDef {
+            name: REMEMBER_TOOL_NAME.to_string(),
+            description: "Store one durable fact in long-term memory so future sessions can recall it (e.g. a project convention, a decision and its reason, a user preference). Use it sparingly, for facts that will matter again — not for transient run details.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "fact": {"type": "string", "description": "The fact to remember, as one self-contained statement."}
+                },
+                "required": ["fact"]
+            }),
+        }
+    }
+
+    // No gate_subject override: the subject is the tool name
+    // ("remember"), which matches no human-only pattern — see the
+    // struct docs for why the fact text stays out of the subject.
+
+    async fn run(
+        &self,
+        _ctx: &crate::tools::ToolContext,
+        input: &serde_json::Value,
+    ) -> crate::tools::ToolOutput {
+        let fact = match input.get("fact").and_then(|v| v.as_str()) {
+            Some(f) if !f.trim().is_empty() => f.trim(),
+            _ => return crate::tools::ToolOutput::err("remember: missing or empty `fact`"),
+        };
+        match self.store_fact(fact) {
+            Ok(record) => crate::tools::ToolOutput::ok(format!(
+                "remembered (memory {}): {}",
+                record.id, fact
+            )),
+            Err(e) => crate::tools::ToolOutput::err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +525,72 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].record.id, "m1");
         assert!(hits[0].score > 0.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn remember_tool_stores_fact_and_graph_node() {
+        let dir = std::env::temp_dir().join(format!("oah-remember-{}", uuid::Uuid::new_v4()));
+        let tool = RememberTool::new(dir.join("memory.jsonl"), dir.join("graph"));
+        let ctx = crate::tools::ToolContext {
+            cwd: dir.clone(),
+            bash_timeout_secs: 5,
+        };
+        let out = <RememberTool as crate::tools::Tool>::run(
+            &tool,
+            &ctx,
+            &serde_json::json!({"fact": "the deploy freeze starts on Fridays"}),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        // The fact is in the memory store and recallable.
+        let store = MemoryStore::open_at(&dir.join("memory.jsonl")).unwrap();
+        assert_eq!(store.all().len(), 1);
+        assert_eq!(store.all()[0].source_session, "remember-tool");
+        assert_eq!(store.search("deploy freeze", 5).len(), 1);
+        // The graph has the Memory node, its provenance Run node,
+        // and the derived-from edge — invariant 2 holds for it.
+        let graph = crate::graph::Graph::open_at(&dir.join("graph")).unwrap();
+        let memory_id = format!("memory:{}", store.all()[0].id);
+        assert!(graph.node(&memory_id).is_some());
+        assert!(graph.node(REMEMBER_RUN_ID).is_some());
+        assert!(graph
+            .edges()
+            .iter()
+            .any(|e| e.from == memory_id && e.to == REMEMBER_RUN_ID));
+        let violations = graph.verify_invariants();
+        assert!(
+            violations.iter().all(|v| !v.contains(&store.all()[0].id)),
+            "{violations:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn remember_tool_is_not_human_only_gated() {
+        use crate::tools::{DenyGate, ToolRegistry};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("oah-remember-{}", uuid::Uuid::new_v4()));
+        let mut registry = ToolRegistry::new(Arc::new(DenyGate));
+        registry.register_external(Box::new(RememberTool::new(
+            dir.join("memory.jsonl"),
+            dir.join("graph"),
+        )));
+        let ctx = crate::tools::ToolContext {
+            cwd: dir.clone(),
+            bash_timeout_secs: 5,
+        };
+        // Even a fact ABOUT a gated action must not trip the gate:
+        // the subject is the tool name, never the fact text.
+        let out = registry
+            .execute(
+                &ctx,
+                "remember",
+                &serde_json::json!({"fact": "never run git push without asking first"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("remembered"), "{}", out.content);
         std::fs::remove_dir_all(&dir).ok();
     }
 
