@@ -413,10 +413,31 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         cfg.models.as_ref().map(|m| m.router_enabled()).unwrap_or(false);
 
     let provider_arg = args.provider.clone();
+    // Router mode with no provider named anywhere (no CLI flag, no
+    // top-level field, no [models] primary): seed the session's
+    // provider/model from the first pool candidate. Without this the
+    // session provider fell back to the hard-coded default and setup
+    // demanded THAT provider's credential before the router could
+    // route at all — a gemini-only pool failed with "no credential
+    // found for provider 'anthropic'" (first live router run,
+    // 2026-12-03).
+    let router_seed: Option<(String, String)> = if router_mode
+        && provider_arg.is_none()
+        && cfg.provider.is_none()
+        && models_primary.is_none()
+    {
+        cfg.models
+            .as_ref()
+            .and_then(|m| m.pool_specs().ok())
+            .and_then(|specs| specs.into_iter().next())
+    } else {
+        None
+    };
     let mut provider_id = provider_arg
         .clone()
         .or_else(|| cfg.provider.clone())
         .or_else(|| models_primary.as_ref().map(|(p, _)| p.clone()))
+        .or_else(|| router_seed.as_ref().map(|(p, _)| p.clone()))
         .unwrap_or_else(|| "anthropic".to_string());
     let mut demo_fallback = false;
     let has_config_key = cfg.api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false);
@@ -436,6 +457,12 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         .or_else(|| cfg.model.clone())
         .or_else(|| {
             models_primary
+                .as_ref()
+                .filter(|(p, _)| *p == provider_id)
+                .map(|(_, m)| m.clone())
+        })
+        .or_else(|| {
+            router_seed
                 .as_ref()
                 .filter(|(p, _)| *p == provider_id)
                 .map(|(_, m)| m.clone())

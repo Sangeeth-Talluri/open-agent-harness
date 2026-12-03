@@ -94,6 +94,53 @@ fn route_without_a_pool_is_a_clear_error() {
 }
 
 #[test]
+fn router_mode_run_without_any_named_provider_uses_the_pool() {
+    // Regression (first live router run, 2026-12-03): with
+    // mode = "router" and candidates set, but NO provider named
+    // anywhere (no CLI flag, no top-level field, no [models]
+    // primary), setup used to fall back to the hard-coded default
+    // provider and demand ITS credential ("no credential found for
+    // provider 'anthropic'") before the router could route. The
+    // session provider/model must seed from the pool instead.
+    let dir = temp_dir("run-named-none");
+    std::fs::write(
+        dir.join("oah.toml"),
+        "[models]\nmode = \"router\"\ncandidates = [\"fake:fake-1\"]\n",
+    )
+    .unwrap();
+    let script = dir.join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"text":"seeded answer","input_tokens":10,"output_tokens":5}]"#,
+    )
+    .unwrap();
+    let trace = dir.join("trace.json");
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .args([
+            "run",
+            "--script",
+            script.to_str().unwrap(),
+            "--trace-out",
+            trace.to_str().unwrap(),
+            "Say hello",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "run failed: {}", combined(&out));
+    let text = combined(&out);
+    assert!(
+        text.contains("router: auto-picked fake/fake-1"),
+        "output: {text}"
+    );
+    assert!(text.contains("seeded answer"), "output: {text}");
+    let trace_text = std::fs::read_to_string(&trace).unwrap();
+    assert!(trace_text.contains("model_decisions"), "trace: {trace_text}");
+}
+
+#[test]
 fn router_mode_run_picks_and_records_the_decision() {
     let dir = temp_dir("run");
     // Two fake-provider candidates whose NAMES carry catalogue
