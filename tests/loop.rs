@@ -71,14 +71,17 @@ fn text_steps(n: usize) -> String {
     format!("[{}]", steps.join(","))
 }
 
-/// A check script that fails the first time it runs (printing a
-/// distinctive line) and passes afterwards, via a counter file.
+/// A check script that fails the first two times it runs
+/// (printing a distinctive line) and passes afterwards, via a
+/// counter file. Two failures because the loop's preflight runs
+/// the check once before cycle 1: preflight + cycle 1's
+/// post-cycle check fail, cycle 2's post-cycle check passes.
 fn write_flaky_check(dir: &Path) {
     let script = "#!/bin/sh\n\
         f=\"./check-count\"\n\
         n=0; [ -f \"$f\" ] && n=$(cat \"$f\")\n\
         n=$((n+1)); echo \"$n\" > \"$f\"\n\
-        if [ \"$n\" -lt 2 ]; then echo \"boom: still broken (attempt $n)\"; exit 1; fi\n\
+        if [ \"$n\" -lt 3 ]; then echo \"boom: still broken (attempt $n)\"; exit 1; fi\n\
         echo \"all green\"; exit 0\n";
     std::fs::write(dir.join("check.sh"), script).unwrap();
 }
@@ -213,8 +216,9 @@ fn loop_stops_honestly_when_the_check_cannot_run() {
     let dir = temp_dir("spawnerr");
     let script = write_script(&dir, &text_steps(1));
     // A working directory that does not exist: the check's shell
-    // cannot even be spawned there. The loop must stop saying
-    // the check could not run — not report a pass or a fail.
+    // cannot even be spawned there. The loop's preflight must
+    // refuse before cycle 1, saying the check could not run —
+    // not report a pass or a fail, and not spend a cycle.
     let missing = dir.join("no-such-dir");
     let out = loop_cmd(&dir)
         .arg("loop")
@@ -228,9 +232,11 @@ fn loop_stops_honestly_when_the_check_cannot_run() {
         .unwrap();
     let text = combined(&out);
     assert_eq!(out.status.code(), Some(2), "{text}");
-    assert!(text.contains("check could not run"), "{text}");
+    // The preflight refuses before cycle 1: the check could not
+    // run, said plainly, with no cycle spent.
+    assert!(text.contains("stopped before cycle 1"), "{text}");
     assert!(text.contains("could not run check command"), "{text}");
-    assert!(text.contains("loop finished: 1 cycle(s)"), "{text}");
+    assert!(!text.contains("loop finished"), "{text}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -268,7 +274,8 @@ fn loop_stops_at_the_human_only_gate() {
 }
 
 /// A stub `gh`: `pr view` reports PR 7; `pr checks` fails the
-/// first time and passes the second (counter file).
+/// first two times (the loop preflight consumes one run) and
+/// passes the third (counter file).
 fn write_stub_gh(bin_dir: &Path) {
     std::fs::create_dir_all(bin_dir).unwrap();
     let stub = "#!/bin/sh\n\
@@ -277,7 +284,7 @@ fn write_stub_gh(bin_dir: &Path) {
         \u{20} f=\"$(dirname \"$0\")/checks-count\"\n\
         \u{20} n=0; [ -f \"$f\" ] && n=$(cat \"$f\")\n\
         \u{20} n=$((n+1)); echo \"$n\" > \"$f\"\n\
-        \u{20} if [ \"$n\" -lt 2 ]; then echo 'build  fail  2m'; exit 1; fi\n\
+        \u{20} if [ \"$n\" -lt 3 ]; then echo 'build  fail  2m'; exit 1; fi\n\
         \u{20} echo 'build  pass  2m'; exit 0\n\
         fi\n\
         echo \"unexpected gh args: $@\" >&2; exit 9\n";

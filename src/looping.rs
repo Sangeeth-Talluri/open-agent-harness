@@ -61,6 +61,32 @@ pub fn run_check(command: &str, cwd: &Path) -> Result<CheckOutcome, String> {
     })
 }
 
+/// The preflight verdict for a check-driven loop or diagnose
+/// run (the diagnosing-bugs discipline, mechanized): before any
+/// cycle is spent, the check must be RED — capable of failing,
+/// and failing now. A check that already passes means the bug
+/// is absent or the check cannot catch it; a check that cannot
+/// run at all means the loop would spin on noise. Both refuse.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Preflight {
+    /// The check ran and failed: there is a red loop to work.
+    Ready(CheckOutcome),
+    /// The check already passes — refuse (bug absent, or the
+    /// check cannot catch it).
+    RefusePassed(CheckOutcome),
+    /// The check could not run — refuse, with the reason.
+    RefuseNotRun(String),
+}
+
+/// Run the preflight: `command` once, before cycle 1.
+pub fn preflight_check(command: &str, cwd: &Path) -> Preflight {
+    match run_check(command, cwd) {
+        Ok(outcome) if outcome.passed => Preflight::RefusePassed(outcome),
+        Ok(outcome) => Preflight::Ready(outcome),
+        Err(e) => Preflight::RefuseNotRun(e),
+    }
+}
+
 /// Keep the last `max_chars` characters of `text`, marking the
 /// cut honestly when anything was dropped.
 pub fn tail(text: &str, max_chars: usize) -> String {
@@ -326,6 +352,31 @@ mod tests {
         assert!(!bad.passed);
         assert_eq!(bad.exit_code, Some(3));
         assert!(bad.output_tail.contains("still-broken"));
+    }
+
+    #[test]
+    fn preflight_requires_a_red_check() {
+        let dir = std::env::temp_dir();
+        // Failing check → ready to work.
+        assert!(matches!(
+            preflight_check("exit 1", &dir),
+            Preflight::Ready(_)
+        ));
+        // Passing check → refuse: nothing to fix, or the check
+        // cannot catch the bug.
+        assert!(matches!(
+            preflight_check("true", &dir),
+            Preflight::RefusePassed(_)
+        ));
+        // Unrunnable check → refuse as not-run.
+        let missing = std::env::temp_dir().join(format!(
+            "oah-loop-no-such-dir-{}",
+            uuid::Uuid::new_v4()
+        ));
+        assert!(matches!(
+            preflight_check("true", &missing),
+            Preflight::RefuseNotRun(_)
+        ));
     }
 
     #[test]

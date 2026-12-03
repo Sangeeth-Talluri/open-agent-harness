@@ -337,6 +337,60 @@ impl LessonStore {
     /// Add a candidate lesson, or extend the evidence of the
     /// existing lesson for the same (kind, key). An established
     /// lesson is never demoted or re-texted.
+    /// Add a candidate lesson from outside the trace-capture
+    /// path (`oah diagnose` records its winning hypothesis this
+    /// way). Re-adding the same (kind, key) only appends the new
+    /// evidence ref. Returns true when a new candidate was
+    /// created.
+    pub fn add_candidate(
+        &mut self,
+        kind: &str,
+        key: &str,
+        text: &str,
+        evidence_ref: &str,
+    ) -> Result<bool> {
+        if let Some(existing) = self
+            .lessons
+            .iter_mut()
+            .find(|l| l.kind == kind && l.key == key)
+        {
+            if !existing.evidence.iter().any(|e| e == evidence_ref) {
+                existing.evidence.push(evidence_ref.to_string());
+                self.save()?;
+            }
+            return Ok(false);
+        }
+        self.lessons.push(Lesson {
+            id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
+            kind: kind.to_string(),
+            key: key.to_string(),
+            text: text.to_string(),
+            evidence: vec![evidence_ref.to_string()],
+            status: LessonStatus::Candidate,
+            created: now(),
+            last_confirmed: None,
+        });
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Promote an existing candidate on genuinely new evidence —
+    /// a ref the lesson does not already carry (the run that
+    /// created a candidate cannot also confirm it). Returns the
+    /// lesson text when a promotion happened.
+    pub fn confirm_candidate(
+        &mut self,
+        kind: &str,
+        key: &str,
+        evidence_ref: &str,
+    ) -> Result<Option<String>> {
+        let promoted = self.promote(kind, key, evidence_ref);
+        if promoted.is_some() {
+            self.save()?;
+        }
+        Ok(promoted)
+    }
+
     fn upsert_lesson(
         &mut self,
         kind: &str,

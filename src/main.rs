@@ -68,6 +68,27 @@ enum Command {
     },
     /// Check the local setup: config, credentials, git.
     Doctor,
+    /// Diagnose a bug with the phased discipline: the --check
+    /// must be red first (preflight), then one agent run
+    /// minimises, hypothesises, instruments with a [DEBUG-xxxx]
+    /// tag, fixes, and cleans up; the harness re-runs the check
+    /// and greps the tag away before believing any of it.
+    Diagnose {
+        /// The symptom, in one line.
+        symptom: String,
+        /// The check command: fails now, must pass when fixed.
+        #[arg(long)]
+        check: String,
+        /// Working directory.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        max_steps: Option<usize>,
+    },
     /// Run the configured honest checks, optionally with the revert test.
     Verify {
         /// Also run the revert test (checks must fail without the change).
@@ -1991,6 +2012,33 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         (task, check.clone(), check)
     };
 
+    // Preflight (the diagnosing-bugs discipline): the check must
+    // be RED before cycle 1 — a check that already passes means
+    // the bug is absent or the check cannot catch it, and a check
+    // that cannot run would spin the loop on noise. Both refuse,
+    // before any model spend.
+    let preflight_tail = match open_agent_harness::looping::preflight_check(&check_cmd, &cwd) {
+        open_agent_harness::looping::Preflight::Ready(outcome) => {
+            eprintln!(
+                "[oah] loop preflight: check is red (exit {:?}) — starting",
+                outcome.exit_code
+            );
+            outcome.output_tail.clone()
+        }
+        open_agent_harness::looping::Preflight::RefusePassed(_) => {
+            eprintln!(
+                "[oah] loop stopped before cycle 1: the check already passes — the bug is absent, or this check cannot catch it. Loop refused (a green check has nothing to fix)."
+            );
+            return Ok(2);
+        }
+        open_agent_harness::looping::Preflight::RefuseNotRun(why) => {
+            eprintln!(
+                "[oah] loop stopped before cycle 1: the check could not run: {why}. Loop refused (a check that cannot run proves nothing)."
+            );
+            return Ok(2);
+        }
+    };
+
     let cfg = open_agent_harness::config::load()?;
     let max_cycles = match args.max_cycles {
         Some(0) => {
@@ -2070,7 +2118,13 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
     );
 
     let mut cycles: Vec<CycleRecord> = Vec::new();
-    let mut next_prompt = task.clone();
+    // Cycle 1 sees the preflight's red output in the same format
+    // later cycles get from their post-cycle check — the agent
+    // never works blind on a failure the harness already saw.
+    let mut next_prompt = format!(
+        "{task}\n\n[loop cycle 1 of {max_cycles}] The check `{check_desc}` failed with:\n{}\nFix it.",
+        preflight_tail.trim_end()
+    );
     let stop: LoopStop;
     let mut cycle = 0usize;
     loop {
@@ -4465,6 +4519,146 @@ fn print_release_check_report(report: &open_agent_harness::verify::VerifyReport)
     }
 }
 
+async fn cmd_diagnose(
+    symptom: String,
+    check: String,
+    cwd: Option<PathBuf>,
+    provider: Option<String>,
+    model: Option<String>,
+    max_steps: Option<usize>,
+) -> Result<i32> {
+    use open_agent_harness::diagnose as diag;
+    use open_agent_harness::looping::{preflight_check, run_check, Preflight};
+    let cwd = cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    // Phase 0 — preflight: the check must be red.
+    let red_output = match preflight_check(&check, &cwd) {
+        Preflight::Ready(outcome) => {
+            println!(
+                "[oah] diagnose preflight: check is red (exit {:?}) — proceeding",
+                outcome.exit_code
+            );
+            outcome.output_tail.clone()
+        }
+        Preflight::RefusePassed(_) => {
+            eprintln!(
+                "[oah] diagnose refused: the check already passes — the bug is absent, or this check cannot catch it. Diagnose needs a red-capable check."
+            );
+            return Ok(2);
+        }
+        Preflight::RefuseNotRun(why) => {
+            eprintln!("[oah] diagnose refused: the check could not run: {why}");
+            return Ok(2);
+        }
+    };
+    let tag = diag::new_debug_tag();
+    let run_args = RunArgs {
+        task: Some(diag::diagnose_prompt(&symptom, &check, &tag, &red_output)),
+        provider,
+        model,
+        base_url: None,
+        spec: None,
+        require_spec: false,
+        max_steps,
+        budget_tokens: None,
+        budget_cost: None,
+        session: None,
+        resume: None,
+        trace_out: None,
+        eval: false,
+        stream: false,
+        approve_all: false,
+        ask: false,
+        cwd: Some(cwd.clone()),
+        script: None,
+        single_model: false,
+    };
+    let setup = setup(&run_args, false).await?;
+    let mut agent = make_agent(&setup, &run_args);
+    let mut events = PrintEvents { streamed: false };
+    let outcome = agent
+        .run(
+            "diagnose",
+            vec![Message::user_text(run_args.task.clone().unwrap_or_default())],
+            None,
+            &mut events,
+        )
+        .await?;
+    print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
+    let text = outcome.final_text.clone();
+
+    // Harness-side verification — the agent's word is not proof.
+    let hypotheses = diag::parse_hypotheses(&text);
+    let winning_id = diag::parse_winning(&text);
+    let winning = hypotheses.iter().find(|h| Some(&h.id) == winning_id.as_ref());
+    println!("\n[oah] diagnose report");
+    println!("  hypotheses recorded: {}", hypotheses.len());
+    for h in &hypotheses {
+        let mark = if Some(&h.id) == winning_id.as_ref() { " ← winning" } else { "" };
+        println!("    {}: {}{}", h.id, h.statement, mark);
+        if h.prediction.is_empty() {
+            println!("      (no falsifiable prediction stated)");
+        }
+    }
+    if text.contains("NO CORRECT SEAM") {
+        println!("  HEADLINE: no correct seam for a regression test — the seam is the finding");
+    }
+    let post = run_check(&check, &cwd);
+    let check_passed = matches!(&post, Ok(o) if o.passed);
+    match &post {
+        Ok(o) => println!(
+            "  check after fix: {} (exit {:?})",
+            if o.passed { "PASS" } else { "STILL FAILING" },
+            o.exit_code
+        ),
+        Err(e) => println!("  check after fix: COULD NOT RUN — {e}"),
+    }
+    let leftovers = diag::tag_leftovers(&cwd, &tag);
+    if leftovers.is_empty() {
+        println!("  cleanup: no [{tag}] instrumentation left in the tree");
+    } else {
+        println!(
+            "  cleanup: [{tag}] STILL PRESENT in: {}",
+            leftovers.join(", ")
+        );
+    }
+    // Graph + lesson: hypotheses hang off the Failure; the
+    // winning hypothesis becomes a lesson candidate (a second,
+    // independent diagnosis of the same symptom promotes it).
+    if let Ok(mut g) = open_agent_harness::graph::Graph::open() {
+        match diag::record_in_graph(&mut g, &symptom, &check, &hypotheses, winning_id.as_deref()) {
+            Ok(fid) => println!("  graph: failure {fid} with {} hypothesis node(s)", hypotheses.len()),
+            Err(e) => println!("  graph: recording failed: {e}"),
+        }
+    }
+    if check_passed {
+        if let Some(h) = winning {
+            let lesson_text = format!(
+                "Diagnosis of '{symptom}': root cause ({}) — {}. Check: {check}",
+                h.id, h.statement
+            );
+            if let Ok(mut store) = open_agent_harness::lessons::LessonStore::open() {
+                let key = symptom.clone();
+                match store.confirm_candidate("diagnosis", &key, &format!("diagnose:{}", outcome.trace.trace_id)) {
+                    Ok(Some(_)) => println!("  lesson: an earlier candidate for this symptom is now ESTABLISHED"),
+                    _ => {
+                        let _ = store.add_candidate(
+                            "diagnosis",
+                            &key,
+                            &lesson_text,
+                            &format!("diagnose:{}", outcome.trace.trace_id),
+                        );
+                        println!("  lesson: winning hypothesis recorded as a candidate");
+                    }
+                }
+            }
+        }
+        println!("  commit message (diagnose does not commit): {}", diag::commit_message(&symptom, winning));
+    }
+    Ok(if check_passed && leftovers.is_empty() { 0 } else { 1 })
+}
+
 /// The surgical scope report for `oah verify` / orchestrate:
 /// ownership comes from the contract's ownership entries plus
 /// any extra `--owned` entries; `None` when no ownership was
@@ -4600,6 +4794,14 @@ async fn main() {
         Command::Route { task } => cmd_route(&task),
         Command::Auth { action } => cmd_auth(action).await.map(|_| 0),
         Command::Doctor => cmd_doctor().map(|_| 0),
+        Command::Diagnose {
+            symptom,
+            check,
+            cwd,
+            provider,
+            model,
+            max_steps,
+        } => cmd_diagnose(symptom, check, cwd, provider, model, max_steps).await,
         Command::Verify {
             revert_test,
             cwd,

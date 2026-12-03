@@ -74,6 +74,7 @@ pub mod provider;
 pub mod providers;
 pub mod router;
 pub mod session;
+pub mod diagnose;
 pub mod grill;
 pub mod map;
 pub mod skills;
