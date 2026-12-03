@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- **Rich CLI UI** (see `docs/UI.md`): a hand-rolled
+  presentation layer (`src/ui.rs`, zero new dependencies) —
+  semantic color roles, glyphs with ASCII fallbacks, panels,
+  ANSI-aware tables, trees, chips, humanized numbers, an
+  stderr spinner + live step log. Rich rendering is TTY-only:
+  piped output stays byte-for-byte the legacy plain text
+  (asserted by `tests/ui_cli.rs`). Highlights: startup banner
+  and run-summary panels for `run`/`chat`, provider-error
+  panels, `doctor` as a status panel, `skills list` and team
+  roster/board as tables, sectioned `discover`, lesson cards
+  in `learn`, verdict panels and a color-coded surgical
+  partition in `verify`, the orchestrate phase timeline with
+  SHIP/BLOCK verdict panels, swarm frontier waves, two-axis
+  review panels, `/grill` rounds, and the wayfinder map as a
+  tree. Opt-outs: `NO_COLOR`, `OAH_NO_COLOR`, `TERM=dumb`,
+  and a global `--no-color`; `OAH_ASCII=1` forces ASCII
+  glyphs. New small commands: `oah graph summary` (counts +
+  invariant status) and `oah ui preview` (one of each
+  element, no agent run). No behavior changes: same
+  commands, exit codes, and semantics — presentation only.
+
 ## 0.3.0 — 2026-12-03
 
 - **Skills & workflow milestone** (see
