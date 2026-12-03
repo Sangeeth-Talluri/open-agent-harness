@@ -1490,6 +1490,11 @@ impl Agent {
                         outcome: stop.as_str().to_string(),
                     });
                 }
+                // Outcome ledger: the subtask's own record — its
+                // trace carries its provider/model and the routing
+                // decision that chose them (or "unrouted").
+                // Best-effort, like the delegation log above.
+                let _ = crate::outcomes::record_trace(&trace, None);
                 Ok(DelegatedOutcome {
                     text,
                     trace,

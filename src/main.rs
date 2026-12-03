@@ -2083,6 +2083,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
             record_run_in_graph_and_memory(&trace, &session_path);
             capture_lessons(&trace, None);
+            capture_outcome(&trace, None);
         }
         return Ok(0);
     }
@@ -2166,6 +2167,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     // Lessons: capture candidates / promotions from this run's
     // trace (and its eval verdict, when graded). Best-effort.
     capture_lessons(&outcome.trace, eval_verdict.as_ref());
+    capture_outcome(&outcome.trace, eval_verdict.as_ref());
     Ok(if eval_failed {
         // A run that fails its eval is reported as failed, not completed.
         2
@@ -2621,6 +2623,7 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         eprintln!("[oah] loop cycle {cycle} trace: {}", tp.display());
         record_run_in_graph_and_memory(&outcome.trace, &session_path);
         capture_lessons(&outcome.trace, None);
+        capture_outcome(&outcome.trace, None);
         let human_blocks = outcome.human_only_blocks.clone();
         cycles.push(record);
         if check.passed {
@@ -3674,6 +3677,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         std::fs::write(&tp, swarm.trace.to_json())?;
         eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
         capture_lessons(&swarm.trace, None);
+        capture_outcome(&swarm.trace, None);
         if let Some(stop) = &swarm.stopped {
             eprintln!(
                 "[oah orchestrate] swarm build stopped ({}): {}; stopping before test",
@@ -3770,6 +3774,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         std::fs::write(&tp, build_trace.to_json())?;
         eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
         capture_lessons(&build_trace, None);
+        capture_outcome(&build_trace, None);
         if exec_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
             if !exec_outcome.human_only_blocks.is_empty() {
                 match open_agent_harness::wizard::emit_handoff_wizard(
@@ -4504,6 +4509,10 @@ fn cmd_doctor() -> Result<()> {
         .iter()
         .filter(|s| static_source(s.id, &store) != Source::None || s.id == "ollama")
         .count();
+    // Outcome ledger (read-only aggregate; see docs/ORCHESTRATOR.md,
+    // "Outcome-fed routing").
+    let outcome_models =
+        open_agent_harness::outcomes::OutcomeBook::load_default().models_with_records();
     // Ecosystem discovery (read-only scan; see docs/DISCOVERY.md).
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let instructions = discover::load_instructions(&cwd);
@@ -4573,6 +4582,13 @@ fn cmd_doctor() -> Result<()> {
                 ),
             ));
         }
+        rows.push((
+            "outcomes".to_string(),
+            format!(
+                "{outcome_models} model(s) with recorded track records {}",
+                u.paint(ui::Role::Faint, "(`oah models` for the table)")
+            ),
+        ));
         let body = u.kv(&rows);
         println!(
             "{}",
@@ -4604,6 +4620,7 @@ fn cmd_doctor() -> Result<()> {
             n_skills
         );
     }
+    println!("model track records: {outcome_models} model(s) with recorded outcomes");
     Ok(())
 }
 
@@ -4639,6 +4656,63 @@ fn cmd_models(provider: Option<String>) -> Result<()> {
         }
         if s.oauth {
             println!("    OAuth login available: oah auth login {}", s.id);
+        }
+    }
+    // Track record: the outcome ledger's per-(model, class)
+    // aggregates — the evidence outcome-fed routing ranks on.
+    // Shown only when the ledger has anything in it.
+    let book = open_agent_harness::outcomes::OutcomeBook::load_default();
+    if !book.is_empty() {
+        let rows: Vec<&open_agent_harness::outcomes::ClassStats> = book
+            .class_rows()
+            .iter()
+            .filter(|r| provider.as_deref().map(|p| p == r.provider.as_str()).unwrap_or(true))
+            .collect();
+        if !rows.is_empty() {
+            let rate = |r: &open_agent_harness::outcomes::ClassStats| {
+                r.success_rate().map(|x| format!("{x:.2}")).unwrap_or_else(|| "n/a".to_string())
+            };
+            let u = ui::out();
+            println!();
+            if u.rich {
+                let table_rows: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            format!("{}/{}", r.provider, r.model),
+                            r.task_class.clone(),
+                            r.runs.to_string(),
+                            r.strong_successes.to_string(),
+                            r.strong_failures.to_string(),
+                            r.provider_error_switches.to_string(),
+                            rate(r),
+                        ]
+                    })
+                    .collect();
+                println!("{}", u.rule(Some("track record (outcome ledger)")));
+                println!(
+                    "{}",
+                    u.table(
+                        &["model", "class", "runs", "strong pass", "strong fail", "switches", "rate"],
+                        &table_rows
+                    )
+                );
+            } else {
+                println!("track record (outcome ledger):");
+                for r in rows {
+                    println!(
+                        "    {}/{} [{}]: {} runs · {} strong successes · {} strong failures · {} provider-error switches · success rate {}",
+                        r.provider,
+                        r.model,
+                        r.task_class,
+                        r.runs,
+                        r.strong_successes,
+                        r.strong_failures,
+                        r.provider_error_switches,
+                        rate(r)
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -4800,6 +4874,19 @@ fn record_verify_in_graph_scoped(
     }
     record_run_in_graph_and_memory(&trace, std::path::Path::new("oah-verify"));
     capture_lessons(&trace, None);
+    capture_outcome(&trace, None);
+}
+
+/// Record a finished run's outcome in the outcome ledger
+/// (outcomes.rs) — the router's feedback path. Called at the
+/// same points as `capture_lessons`. Best-effort, like the
+/// graph/memory recording: a ledger failure is a warning, never
+/// a run failure. Traces that name no provider (verify
+/// bookkeeping traces) record nothing.
+fn capture_outcome(trace: &Trace, eval: Option<&open_agent_harness::eval::EvalVerdict>) {
+    if let Err(e) = open_agent_harness::outcomes::record_trace(trace, eval) {
+        eprintln!("[oah] warning: outcome capture failed: {e}");
+    }
 }
 
 /// Capture self-improvement lessons from a finished run's trace
