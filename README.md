@@ -255,6 +255,28 @@ each credential comes from (never the secret).
   compaction (tools used, files touched, commands run) at a configurable
   context cap; subagents spawned via the `task` tool get a smaller cap,
   their own step limit, and a nested trace.
+- **Agent teams** — `[team] enabled = true` gives a session a
+  persistent team of named agents (own model per agent: pin >
+  router > session; own budgets; own transcript): a persisted
+  mailbox per agent (note / ask / follow-up / stop, delivered at
+  step boundaries), a shared blackboard (`context` tool), a task
+  board with claim/complete/block, and a lead `team` tool
+  (spawn / message / ask / board / context / status / stop). In
+  `oah chat`: `/agents`, `/focus <name>`, `/ask <name> <q>`,
+  `/board`, `/teamstop <name>`; after a session, `oah agents
+  --session <file>` inspects the team from its files. In a git
+  repo each agent works in its own worktree on an
+  `oah-team/<name>` branch (never auto-merged or pushed);
+  `oah agents --clean` removes finished worktrees, refusing
+  dirty ones. Example:
+
+  ```toml
+  [team]
+  enabled = true
+  max_agents = 8
+  default_agent_budget_tokens = 50000
+  # worktrees = true   # per-agent git worktrees (default on in a git repo)
+  ```
 - **Sessions** — JSONL session files (pi-style), resumable with
   `--resume`.
 - **Traces** — every run exports an

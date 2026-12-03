@@ -34,6 +34,7 @@ are mapped in their own rows below.
 | Auto evals — `oae replay` as the verifier gate | `src/eval.rs`: `EvalRunner` locates `oae` (PATH → `OAH_OAE_PATH` / `[eval] oae_path` → `python3 -m openagenteval` from the repo checkout) and grades the run's own trace with `oae replay` against a synthesised one-case dataset with trajectory-only evaluators (no expected answer is invented). `oah run --eval` (or `[eval] auto_eval`) appends the eval span and exits 2 when the eval fails. When no evaluator is found the verdict is an honest skip, never a fake grade. Honest-cost rule at the verdict layer: when the trace says its cost is unknown, `dollars_per_resolved` is forced to `None` even if `oae` printed a figure — `oae` prices unknown models at $0. |
 | Memory — session memory + recall before planning | `src/memory.rs`: `MemoryStore` (JSONL, same layout as sessions), token-overlap retrieval (shared-token score, ×1.5 for failure verdicts/signatures, recency bonus; zero-overlap is never a hit). `Agent::run` recalls before planning and inserts the brief as a user message after the task; the injected memory ids go in `trace.meta.memory_ids`. `oah memory search <query>` lists hits. No embeddings, no SQLite, no new dependencies. |
 | Knowledge graph — agent-graph state | `src/graph.rs`: the Agent Graph paper's node types (Agent, Run, Task, Span, Artifact, Check, Verdict, Failure, Memory, EvalCase) and edge families (causal, dependency, provenance, similarity + Used, ProducedBy, Verifies, DerivedFrom, DependsOn, FailedWith), stored as two JSONL files. `extract_from_trace` is deterministic extraction from recorded facts only (files touched, commands run, failure signatures, check outcomes). `verify_invariants` checks the paper's three invariants (every Verdict justified by a Check; every Memory derived from a Run; spans form a causal chain). Every run records its trace in the graph and appends a memory (with the `DerivedFrom` edge); verify runs record their checks. `oah graph file|failures|memories|check`. |
+| Agent teams — named agents, mailboxes, shared context, task board | `src/team.rs` + `src/worktree.rs` + the `team`/`context` tools and chat commands: a persistent team per session with named agents (own model via pin > router > session, own budgets, own child session), a persisted mailbox per agent (note / ask / follow-up / stop, delivered at step boundaries), a blackboard (shared key→text store, mirrored to the graph), a task board (claim/complete/block), and per-agent git worktrees (`oah-team/<name>` branches) when the run is inside a repository. Off by default (`[team] enabled = true`). See the Agent Teams section below. |
 
 ## The model router (auto-decision)
 
@@ -128,6 +129,193 @@ There is no live-cost learning: prices come from the static
 catalogue table, estimates use fixed output-token assumptions,
 and outcomes do not yet feed back into picks. `oah orchestrate`
 phase agents are not routed (they run on the configured primary).
+
+## Agent Teams
+
+The Claude-style team layer: instead of one-shot subagents that
+return a single result, a session can hold a **persistent team**
+of named agents that run concurrently, exchange messages, share
+context, divide up a task board, and be observed, steered, and
+questioned while they work. It is off by default:
+
+```toml
+[team]
+enabled = true
+max_agents = 8                        # default 8; a spawn past the cap is refused
+default_agent_budget_tokens = 50000   # optional per-agent cumulative cap
+worktrees = true                      # default: on when the run is in a git repo
+```
+
+Bad values fail closed at startup (a zero cap or budget is a
+config error, never a silent default). With teams off, the `team`
+and `context` tools are absent and chat team commands report
+that teams are off; behaviour is otherwise unchanged.
+
+### The model
+
+A `Team` belongs to one session (`src/team.rs`). Its state lives
+beside the session file in a `<session>.team/` directory:
+`team.json` (roster), `blackboard.json`, `board.json`, one
+`mailbox-<name>.jsonl` per agent, and one `<name>.session.jsonl`
+transcript per agent. Everything is inspectable after the fact —
+`oah agents --session <file>` renders roster + board +
+blackboard from those files with no model calls.
+
+An agent has a name (given or auto `agent-1`, `agent-2`, …), a
+role string, its own provider/model (resolved by the usual
+precedence: explicit pin > router pick > session model — a pin
+the session cannot build is refused honestly), its own budgets
+(the subagent caps, plus the optional cumulative
+`default_agent_budget_tokens`), and a lifecycle state:
+`starting / running / waiting_input / done / failed / stopped`.
+Agents run as **concurrent tokio tasks in the one harness
+process** — cooperative async, the same honest concurrency model
+as the swarm, not OS threads or separate processes. Team agents
+are depth-1: a member may use the one-shot `task` tool under the
+existing depth rules, but it cannot spawn a team of its own.
+
+### Mailbox and steering
+
+Every agent has an inbox (a tokio channel for live delivery plus
+the persisted JSONL mailbox). Message kinds:
+
+- `note` — fire-and-forget information.
+- `ask` — expects a reply; carries a correlation id. The reply
+  completes the waiting caller and is also persisted to the
+  asker's mailbox.
+- `follow_up` — a new instruction appended to the agent's work;
+  to an idle agent it resumes the agent.
+- `stop` — ends the agent's run at its next step boundary.
+
+Delivery to a running agent happens **at its next step
+boundary** (the loop drains its inbox between model calls).
+Senders are the user (chat/CLI), the lead (the `team` tool), and
+other agents (agent-to-agent asks and notes are allowed). Every
+message is written to the trace (a `team_message` span) and to
+the delegation log with sender/recipient/kind, so the whole
+conversation is auditable.
+
+Two boundary rules keep asks from ever being lost silently. An
+ask that arrives after a run's last step boundary is *absorbed*:
+it is answered from that run's final text (the agent never saw
+the question as a separate turn — that is the honest semantics
+of the answer). An `ask` to a finished agent resumes it for one
+run to answer, within its remaining budget; if the budget is
+exhausted, the ask fails immediately saying so, and is not
+delivered. Asks addressed to `lead` or `user` are refused with
+the reason (they have no answering run) — send a note instead.
+
+### Shared context (blackboard)
+
+The blackboard is a team-scoped key→text store any member can
+read/write through the `context` tool (or the `team` tool's
+context verb). Rules: last-writer-wins per key, with the writer
+and timestamp recorded; the store is persisted as JSON and
+mirrored to the Agent Graph as nodes. When an agent finishes a
+run, its final text is posted automatically as
+`result:<agent-name>`. The lead sees a compact digest (keys +
+first lines, bounded) in a member's spawn context and on demand
+— the whole store is never dumped unbounded.
+
+### Task board
+
+A deliberately small shared task list: title, owner (agent name
+or unclaimed), status (`open / claimed / done / blocked`), an
+optional `blocked_by` name string, and a short result note on
+completion. A claim on an already-claimed task is refused and
+the refusal is recorded; board events land in the trace. This is
+the progress-tracking surface — no dependency graphs beyond the
+`blocked_by` string.
+
+### The lead's `team` tool
+
+Verbs: `spawn(name, task, role?, model?)`, `message(to, kind,
+text)`, `ask(to, text)` (blocks for the reply with a bounded
+wait; a timeout is an honest error, and a late reply still lands
+in the asker's inbox), `board` (list/add/claim/complete/block),
+`context` (read/write/list), `status` (every agent: state,
+current step, spend so far, last activity), `stop(name)`. All
+verbs pass the human-only gate and budgets like any tool. A
+spawn past `[team] max_agents` is refused, and a spawn that
+would exceed the run's remaining token budget is refused
+honestly.
+
+### User surfaces
+
+In `oah chat`:
+
+- `/agents` — the roster: name, state, model, spend, current
+  activity, result preview, branch.
+- `/focus <name>` — subsequent plain lines go to that agent as
+  follow-ups (its reply prints when it is idle or finishes);
+  the prompt shows `[<name>]> ` while focused. `/focus lead` (or
+  `main`) returns. Focus is a chat-UI concept only — it never
+  changes permissions.
+- `/ask <name> <question>` — one-shot ask; the reply prints.
+- `/board` — the task board.
+- `/teamstop <name>` — request an agent's stop.
+
+Leaving chat stops the team (bounded wait) and folds the
+remaining team spans into the session trace. In `oah run`, the
+run is not over until the team is idle: member traces and spend
+roll up into the lead's trace and ledger before either is
+written or graded, so `oah run --eval` grades the whole team's
+work. The run summary gains a spend-by-agent line (the by-model
+view is unchanged).
+
+### Git worktree isolation
+
+When the run's working directory is inside a git repository and
+`[team] worktrees` is not disabled, each spawned agent gets its
+**own git worktree on its own branch** (`oah-team/<agent-name>`,
+created from the current HEAD, under the team dir's
+`worktrees/` folder). Its file tools and bash are rooted in that
+worktree (its own `task` delegations inherit the root), and its
+system prompt names the branch. Two agents can edit the same
+path without colliding; the main tree is never touched.
+
+Outside a git repository — or if worktree creation fails — the
+agent falls back to the shared directory, and that is recorded
+visibly: a `team_worktree` trace event and a note on the agent's
+status. Isolation is never pretended.
+
+On completion, the agent's status and its blackboard result
+record the branch, the commits it made (subjects), and a diff
+stat against the base it started from, plus an uncommitted-
+changes count when it left any. **The harness never merges and
+never pushes.** Merging a branch is a normal git action for the
+user or lead (and `git push` / `git merge` are already on the
+default human-only gate list).
+
+Worktrees are kept after the run for inspection. `oah agents
+--clean [--session <file>]` removes finished agents' worktrees:
+a worktree with uncommitted changes is refused and its changes
+are listed; a removed worktree's branch is deleted only when it
+carries no commits beyond its base — a branch with commits is
+kept, and the report says so.
+
+Swarm workers do **not** get worktrees: `oah orchestrate` phases
+share one workspace by design (the tester must see the files the
+executor wrote), so isolation would break the phase chain.
+Worktree isolation is a team-agents feature.
+
+### Honest limits
+
+- Concurrency is async tasks in one process. A stop lands at
+  the agent's next step boundary — a long provider call or tool
+  call is not interrupted mid-flight.
+- Ask-resume is one run per ask, within the agent's remaining
+  budget; there is no background "always listening" agent.
+- Two agents asking each other simultaneously deadlock until
+  one side's ask times out (the timeout error is honest, and
+  the late reply still lands in the asker's inbox).
+- Teams are per-session. There are no cross-session teams, no
+  team persistence across processes beyond the inspectable
+  files, and no live-monitoring dashboard — `/agents` and
+  `oah agents` are the status surfaces.
+- Worktree cleanup is manual (`oah agents --clean`); kept
+  branches accumulate until the user merges or deletes them,
+  like any other git branches.
 
 ## Browser access via Playwright MCP
 
@@ -225,6 +413,12 @@ extra step is expected.
 - **Subagent traces as separate run subgraphs.** `extract_from_trace`
   flattens nested spans depth-first; a subagent's spans appear in
   the parent's chain, not as their own Run node.
+- **Agent-team growth edges.** Teams are per-session (no
+  cross-session teams, no team handoff between processes),
+  asks to the lead/user are notes-only (they have no answering
+  run), and swarm workers do not get worktree isolation (the
+  orchestrate phases share one workspace by design). See the
+  Agent Teams section's honest-limits list.
 - **MCP non-text content blocks** (images, resources) are an honest
   error today, not rendered. Multi-server tool-name collisions are
   not namespaced (one server at a time is the supported shape).

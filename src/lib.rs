@@ -36,6 +36,9 @@
 //!   a session, with mailboxes (note / ask / follow-up / stop), a
 //!   shared blackboard, and a task board. Off unless `[team]
 //!   enabled = true`.
+//! - [`worktree`] — per-agent git worktree isolation for team
+//!   agents (`oah-team/<name>` branches), with status accounting
+//!   and refuse-dirty cleanup.
 //! - [`config`] — `oah.toml`.
 //! - [`eval`] — auto-evals: grade a run's trace with OpenAgentEval.
 //! - [`pricing`] — the model price table (unknown stays unknown).
