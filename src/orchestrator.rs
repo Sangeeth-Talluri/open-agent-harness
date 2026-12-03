@@ -533,6 +533,69 @@ impl SwarmPlan {
     }
 }
 
+/// Assign workers to verifiers: contiguous chunks of track
+/// indices, one chunk per verifier, sizes differing by at most
+/// one (earlier verifiers take the extra worker). With the
+/// plan's 1-verifier-per-2–4-workers ratio, each verifier reviews
+/// 2–4 workers' outputs. Requires a validated plan (≥1 track,
+/// ≥1 verifier); surplus verifiers get empty chunks.
+pub fn assign_verifiers(plan: &SwarmPlan) -> Vec<Vec<usize>> {
+    let workers = plan.tracks.len();
+    let verifiers = plan.verifiers.max(1);
+    let base = workers / verifiers;
+    let extra = workers % verifiers;
+    let mut out = Vec::with_capacity(verifiers);
+    let mut start = 0usize;
+    for v in 0..verifiers {
+        let n = base + if v < extra { 1 } else { 0 };
+        out.push((start..start + n).collect());
+        start += n;
+    }
+    out
+}
+
+/// Extract a [`SwarmPlan`] from planner output text. Looks for a
+/// fenced ```` ```json ```` block first, then for any `{...}` span,
+/// and returns the first candidate that parses as a swarm plan
+/// AND validates (≥1 track, ≥1 verifier). Returns `None` when the
+/// text carries no usable plan — the caller then runs the plain
+/// single-executor build. Planner prose is advisory: a malformed
+/// or invalid plan in it is ignored, never an error.
+pub fn extract_swarm_plan(text: &str) -> Option<SwarmPlan> {
+    let mut candidates: Vec<String> = Vec::new();
+    // Fenced json blocks.
+    let mut rest = text;
+    while let Some(start) = rest.find("```json") {
+        let after = &rest[start + "```json".len()..];
+        match after.find("```") {
+            Some(end) => {
+                candidates.push(after[..end].trim().to_string());
+                rest = &after[end + 3..];
+            }
+            None => break,
+        }
+    }
+    // Any balanced {...} span containing "tracks".
+    if let Some(start) = text.find('{') {
+        if let Some(end) = text.rfind('}') {
+            if end > start {
+                candidates.push(text[start..=end].to_string());
+            }
+        }
+    }
+    for c in candidates {
+        if !c.contains("\"tracks\"") {
+            continue;
+        }
+        if let Ok(plan) = serde_json::from_str::<SwarmPlan>(&c) {
+            if plan.validate().is_ok() {
+                return Some(plan);
+            }
+        }
+    }
+    None
+}
+
 // ------------------------------------------------------------------- phases
 
 /// The code-mode phase gates: spec → plan → build → test → review →
@@ -848,6 +911,68 @@ mod tests {
 
         let empty = SwarmPlan { tracks: vec![], verifiers: 1 };
         assert!(empty.validate().is_err());
+    }
+
+    fn plan_with(workers: usize, verifiers: usize) -> SwarmPlan {
+        SwarmPlan {
+            tracks: (0..workers)
+                .map(|i| Track {
+                    name: format!("t{i}"),
+                    task: "do it".into(),
+                    owned_files: vec![],
+                    done_criteria: "done".into(),
+                })
+                .collect(),
+            verifiers,
+        }
+    }
+
+    #[test]
+    fn verifier_assignment_chunks_workers() {
+        // 4 workers, 1 verifier: it reviews all four.
+        assert_eq!(assign_verifiers(&plan_with(4, 1)), vec![vec![0, 1, 2, 3]]);
+        // 4 workers, 2 verifiers: two each.
+        assert_eq!(
+            assign_verifiers(&plan_with(4, 2)),
+            vec![vec![0, 1], vec![2, 3]]
+        );
+        // 5 workers, 2 verifiers: 3 + 2 (earlier verifier takes the extra).
+        assert_eq!(
+            assign_verifiers(&plan_with(5, 2)),
+            vec![vec![0, 1, 2], vec![3, 4]]
+        );
+        // 7 workers, 3 verifiers: 3 + 2 + 2.
+        assert_eq!(
+            assign_verifiers(&plan_with(7, 3)),
+            vec![vec![0, 1, 2], vec![3, 4], vec![5, 6]]
+        );
+        // Every worker is assigned exactly once.
+        let flat: Vec<usize> = assign_verifiers(&plan_with(9, 4))
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(flat, (0..9).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn swarm_plan_extraction_from_planner_text() {
+        let plan_json = r#"{"tracks": [{"name": "api", "task": "add endpoint", "owned_files": ["src/api.rs"], "done_criteria": "tests pass"}, {"name": "docs", "task": "write docs", "owned_files": [], "done_criteria": "docs exist"}], "verifiers": 1}"#;
+        // Fenced block in prose.
+        let text = format!("Here is the plan.\n\n```json\n{plan_json}\n```\n\nProceeding.");
+        let plan = extract_swarm_plan(&text).unwrap();
+        assert_eq!(plan.worker_count(), 2);
+        assert_eq!(plan.tracks[0].name, "api");
+        // Bare JSON object.
+        let plan = extract_swarm_plan(plan_json).unwrap();
+        assert_eq!(plan.verifier_count(), 1);
+        // No plan in the text: None, not an error.
+        assert!(extract_swarm_plan("just prose, no json at all").is_none());
+        assert!(extract_swarm_plan("{\"unrelated\": true}").is_none());
+        // A plan that fails validation (0 verifiers) is not usable.
+        let bad = r#"{"tracks": [{"name": "a", "task": "t", "done_criteria": "d"}], "verifiers": 0}"#;
+        assert!(extract_swarm_plan(bad).is_none());
+        // Malformed JSON is ignored.
+        assert!(extract_swarm_plan("```json\n{\"tracks\": [}\n```").is_none());
     }
 
     #[test]

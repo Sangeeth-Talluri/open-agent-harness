@@ -495,9 +495,6 @@ impl Agent {
         // must not convert a finished final step into a budget stop.
         query_budget.max_steps = None;
         let mut subagents_spawned = 0usize;
-        // Lazily opened on first delegation; None keeps runs without
-        // subagents from creating the file.
-        let mut delegation_log: Option<DelegationLog> = None;
         let mut warnings = Vec::new();
         if self.config.cost_budget_usd.is_some() {
             warnings.push(
@@ -824,25 +821,18 @@ impl Agent {
                         .and_then(|t| t.as_str())
                         .unwrap_or("")
                         .to_string();
-                    match self.run_subagent(task_id, &sub_task, events).await {
-                        Ok((text, trace, child_usage, child_cost)) => {
+                    match self
+                        .run_delegated(task_id, &sub_task, "task tool delegation", events)
+                        .await
+                    {
+                        Ok(delegated) => {
+                            let (text, trace, child_usage, child_cost) = (
+                                delegated.text,
+                                delegated.trace,
+                                delegated.usage,
+                                delegated.cost_usd,
+                            );
                             subagents_spawned += 1;
-                            // Attribute the delegated spend to this
-                            // parent task in the JSONL log.
-                            if delegation_log.is_none() {
-                                delegation_log = DelegationLog::open_default().ok();
-                            }
-                            if let Some(log) = &delegation_log {
-                                let _ = log.log(&DelegationEntry {
-                                    task: sub_task.clone(),
-                                    parent_task_id: task_id.to_string(),
-                                    depth: self.depth + 1,
-                                    tokens_spent: child_usage.total(),
-                                    cost_usd: child_cost,
-                                    reason: "task tool delegation".into(),
-                                    outcome: "completed".into(),
-                                });
-                            }
                             // Delegated spend belongs to this run's
                             // totals: the parent's ledger and usage
                             // both include it, so they stay in
@@ -875,21 +865,9 @@ impl Agent {
                             (text, false, Some(trace))
                         }
                         Err(e) => {
+                            // run_delegated already wrote the
+                            // failure entry to the delegation log.
                             subagents_spawned += 1;
-                            if delegation_log.is_none() {
-                                delegation_log = DelegationLog::open_default().ok();
-                            }
-                            if let Some(log) = &delegation_log {
-                                let _ = log.log(&DelegationEntry {
-                                    task: sub_task.clone(),
-                                    parent_task_id: task_id.to_string(),
-                                    depth: self.depth + 1,
-                                    tokens_spent: 0,
-                                    cost_usd: None, // unknown: the child never reported spend
-                                    reason: "task tool delegation".into(),
-                                    outcome: format!("failed: {e}"),
-                                });
-                            }
                             (format!("subagent failed: {e}"), true, None)
                         }
                     }
@@ -1268,12 +1246,68 @@ impl Agent {
         outcome
     }
 
+    /// Run one delegated child task through the same machinery as
+    /// the `task` tool — same caps (subagent step/context limits),
+    /// same depth rules, same per-subtask routing — and record the
+    /// delegation in the JSONL delegation log. This is the public
+    /// entry point for programmatic fan-out (the swarm runner in
+    /// `oah orchestrate`); the `task` tool arm calls it too, so
+    /// both paths get identical bookkeeping. An `Err` means the
+    /// child run itself failed to execute (the failure is logged);
+    /// a child that ran and stopped — including on a budget — is
+    /// an `Ok` whose `stop` says how it ended.
+    pub async fn run_delegated(
+        &self,
+        task_id: &str,
+        task: &str,
+        reason: &str,
+        events: &mut dyn EventSink,
+    ) -> Result<DelegatedOutcome> {
+        match self.run_subagent(task_id, task, events).await {
+            Ok((text, trace, usage, cost, stop, steps)) => {
+                if let Ok(log) = DelegationLog::open_default() {
+                    let _ = log.log(&DelegationEntry {
+                        task: task.to_string(),
+                        parent_task_id: task_id.to_string(),
+                        depth: self.depth + 1,
+                        tokens_spent: usage.total(),
+                        cost_usd: cost,
+                        reason: reason.to_string(),
+                        outcome: stop.as_str().to_string(),
+                    });
+                }
+                Ok(DelegatedOutcome {
+                    text,
+                    trace,
+                    usage,
+                    cost_usd: cost,
+                    stop,
+                    steps,
+                })
+            }
+            Err(e) => {
+                if let Ok(log) = DelegationLog::open_default() {
+                    let _ = log.log(&DelegationEntry {
+                        task: task.to_string(),
+                        parent_task_id: task_id.to_string(),
+                        depth: self.depth + 1,
+                        tokens_spent: 0,
+                        cost_usd: None, // unknown: the child never reported spend
+                        reason: reason.to_string(),
+                        outcome: format!("failed: {e}"),
+                    });
+                }
+                Err(e)
+            }
+        }
+    }
+
     async fn run_subagent(
         &self,
         task_id: &str,
         task: &str,
         events: &mut dyn EventSink,
-    ) -> Result<(String, Trace, Usage, Option<f64>)> {
+    ) -> Result<(String, Trace, Usage, Option<f64>, AgentStop, usize)> {
         let mut child_config = self.config.clone();
         child_config.max_steps = self.config.subagent_max_steps;
         child_config.context_cap_tokens = self.config.subagent_context_cap_tokens;
@@ -1337,8 +1371,24 @@ impl Agent {
             outcome.trace,
             outcome.usage,
             outcome.cost_usd,
+            outcome.stop,
+            outcome.steps,
         ))
     }
+}
+
+/// The result of one delegated child run (see
+/// [`Agent::run_delegated`]).
+#[derive(Debug)]
+pub struct DelegatedOutcome {
+    pub text: String,
+    pub trace: Trace,
+    pub usage: Usage,
+    /// Total child cost, or None when any child call's price was
+    /// unknown.
+    pub cost_usd: Option<f64>,
+    pub stop: AgentStop,
+    pub steps: usize,
 }
 
 /// Build a checkpoint from the run's messages so far: the goal is

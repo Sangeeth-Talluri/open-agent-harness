@@ -18,7 +18,7 @@ are mapped in their own rows below.
 | Planner / Executor / Verifier roles (Opus planner-reviewer + Sonnet executor + different-family verifier in the Claude adaptation) | `src/orchestrator.rs`: `Role` (Planner / Executor / Verifier), `RoleConfig { provider, model }`, `resolve_roles()` / `resolve_roles_pinned()` mapping each role to a provider/model. `oah orchestrate` runs three agents in sequence: planner → executor → verifier. **Per-role models are configurable** in `[orchestrator]` (`planner` / `executor` / `verifier` / `critic`, each `"<provider>:<model>"`): a pinned role runs on its own provider + model (recorded in the build trace's `meta.roles` and in each phase trace's model); unpinned roles use the run default, exactly as before. The critic pin attaches as a blocking critic to the build phase. Cross-family rules are checked against the *resolved* roles: verifier vs executor, critic vs executor **and** planner. A malformed pin is a hard config error; an unbuildable pin fails startup naming the role — never a silent fall back to the default. Precedence: explicit pin > router pick > primary/default (the router does not route orchestrate phase agents, so for orchestrate: pin > default). |
 | Cross-family verifier (never the same model that wrote the code) | `resolve_roles()` reuses `crate::agent::validate_critic`: verifier family must differ from builder family. Same-family is rejected unless `--single-model` is passed, in which case the verifier is advisory-only, the run prints a visible warning, and `trace.meta.single_model` records it (wired in `Agent::run`). |
 | Build contract (result, inputs, constraints, ownership, proof) | `src/orchestrator.rs`: `BuildContract` (serde). `parse()` reads JSON or short Markdown (`## Result` / `## Inputs` / `## Constraints` / `## Ownership` / `## Proof`); `validate()` fails naming every missing part; `to_markdown()` renders the shared plan file. `oah orchestrate --contract <file>` loads and validates it before any agent runs. |
-| `/swarm` — parallel workers, one verifier per 2–4 workers | `src/orchestrator.rs`: `SwarmPlan { tracks: Vec<Track> }`, `Track { name, task, owned_files, done_criteria }`. `verifier_count()` + `validate()` (error on 0 verifiers) + `ratio_warning()` (warn when workers-per-verifier is outside 2–4). Spawning one subagent per track is still open (see "Still open"): the plan shape and ratio are implemented; the fan-out rides the existing `task` subagent mechanism and is not yet wired into `oah orchestrate`. |
+| `/swarm` — parallel workers, one verifier per 2–4 workers | `src/orchestrator.rs`: `SwarmPlan { tracks: Vec<Track> }`, `Track { name, task, owned_files, done_criteria }`, `assign_verifiers()` (worker chunks per verifier), `extract_swarm_plan()` (a validated plan out of planner output). **Wired into `oah orchestrate`**: the plan comes from `--swarm <file>` or the planner's own output; the build phase fans out one delegated worker subagent per track (the same child-run machinery, caps, and depth rules as the `task` tool, via `Agent::run_delegated`), workers run **concurrently as tokio tasks**, then one fresh-context verifier agent per assignment reviews its workers' outputs and the verdicts feed the Ship gate like the critic's (any BLOCK blocks). A budget stop in any child — or the swarm's summed usage crossing the run budget — stops the swarm before verification and is recorded in the build trace (`swarm/build` span with per-worker/per-verifier child spans; `meta.swarm` carries stops, verdicts, `budget_stop`) and in the delegation log (reason `swarm fan-out`). A pinned critic, when set, adds one review pass over the combined swarm output. Stated limits: workers are scoped by prompt (owned files are declared, not enforced by the tool registry), and concurrency is cooperative async on one process — not OS threads or separate processes. |
 | Phase gates — spec → plan → build → test → review → ship | `src/orchestrator.rs`: `Phase` + `PhaseEvidence { verify_passed, critic_passed }` + `can_advance(from, to, evidence)`. Phases advance one step at a time; Ship additionally requires `verify_passed` **and** `critic_passed == Some(true)`. `oah orchestrate` walks the gates and prints a phase report; a blocked gate means NOT SHIPPED (exit 2). Test evidence: with `[[checks]]` configured, `oah verify` runs and its result is the evidence; with no checks configured the gate blocks Ship — except in the scripted-demo mode, where there is nothing real to verify. |
 | Phase-scoped tools (plan read-only, build adds write/edit/bash) | `src/orchestrator.rs`: `ToolPolicy::allowed_tools(phase)` + `check(phase, tool)`. Plan/Spec/Review: read, grep, glob, ls. Build: + write, edit, bash, task. Test: + bash. Ship: none — ship-shaped actions go through the human-only gate only. Enforced two ways: `AgentConfig.tool_allowlist` filters the tool *definitions* offered to the model (`Agent::tool_defs`), and the per-phase registry adds disallowed tools to the human-only list as a second layer. |
 | Checkpoint before compaction (goal, owned paths, interfaces, test results, next action) | `src/orchestrator.rs`: `Checkpoint` (serde) + `to_json()` / `from_json()`. `Agent::run` writes a `SessionEvent::Checkpoint` to the session file before every compaction, built from the messages so far (goal = first user message, owned paths = files read/written/edited). `oah orchestrate` also builds one from the contract + run outcomes and prints it at the phase boundary. |
@@ -138,10 +138,10 @@ phase agents are not routed (they run on the configured primary).
   harness copies the *discipline* (strong planner, cheap executor,
   different-family verifier) and resolves models from its own
   catalogue (`src/spec.rs`), never from Antigravity's names.
-- **`/swarm` as a command.** Antigravity's `/swarm` has no harness
-  equivalent; the native pattern is subagents (the existing `task`
-  tool), one per independent track, with the coordinator judging
-  results.
+- **`/swarm` as a standalone command.** Antigravity's `/swarm` has
+  no harness command of its own; the fan-out lives inside
+  `oah orchestrate` (see the map row above), driven by `--swarm`
+  or the planner's plan.
 - **A picked default real model.** No Layer-1 model is chosen —
   that is a user decision (design doc, decision 1). The
   out-of-the-box default is the scripted demo only, clearly labelled
@@ -174,11 +174,10 @@ phase agents are not routed (they run on the configured primary).
 
 ## Still open (not hidden)
 
-- **Swarm fan-out.** `SwarmPlan`/`Track` and the verifier ratio are
-  implemented; `oah orchestrate` still runs a single executor agent.
-  Fan-out (one executor per track, results posted to the shared
-  plan) is the next step; file-scoping a track's tools needs a
-  further `ToolRegistry` change.
+- **Track file-scoping enforcement.** Swarm workers are scoped by
+  prompt: each track's `owned_files` are declared in its task text,
+  not enforced by the tool registry. Enforcing them needs a
+  per-child `ToolRegistry` change.
 - **Keep-warm enforcement / cache-safe compaction.** `keep_warm` is
   a policy flag plus accounting (`CacheReport`); compaction still
   drops the middle of the message list, which can include cached

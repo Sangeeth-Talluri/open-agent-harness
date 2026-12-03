@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use open_agent_harness::agent::{
-    validate_critic, Agent, AgentConfig, CriticConfig, EventSink,
+    validate_critic, Agent, AgentConfig, CriticConfig, EventSink, NullEvents,
 };
 use open_agent_harness::eval::{eval_span, EvalRunner};
 use open_agent_harness::graph::{extract_from_trace, Edge, EdgeType, Graph, Node, NodeType};
@@ -32,7 +32,7 @@ use open_agent_harness::spec;
 use open_agent_harness::tools::{
     mcp::McpClient, AllowGate, Approval, ApprovalGate, DenyGate, ToolContext, ToolRegistry,
 };
-use open_agent_harness::types::Message;
+use open_agent_harness::types::{Message, Usage};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -217,6 +217,12 @@ struct OrchestrateArgs {
     /// contract is built from the task text.
     #[arg(long)]
     contract: Option<PathBuf>,
+    /// Swarm plan file (JSON: {"tracks": [...], "verifiers": N}).
+    /// When given — or when the planner's output contains a valid
+    /// swarm plan — the build phase fans out: one worker subagent
+    /// per track, then verifier agents over the workers' outputs.
+    #[arg(long)]
+    swarm: Option<PathBuf>,
     #[arg(long)]
     provider: Option<String>,
     #[arg(long)]
@@ -1325,6 +1331,337 @@ async fn build_role_provider(
     Ok(built)
 }
 
+/// Parse a verifier/critic run's verdict from its final text:
+/// `Some(true)` = VERDICT: PASS on a completed run, `Some(false)`
+/// = VERDICT: BLOCK, `None` = no usable verdict (the Ship gate
+/// treats that as missing Review evidence).
+fn verdict_of(out: &open_agent_harness::agent::RunOutcome) -> Option<bool> {
+    let verdict = out.final_text.to_uppercase();
+    if out.stop == open_agent_harness::agent::AgentStop::Completed
+        && verdict.contains("VERDICT: PASS")
+    {
+        Some(true)
+    } else if verdict.contains("VERDICT: BLOCK") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The outcome of a swarm build (see [`run_swarm_build`]).
+struct SwarmBuild {
+    /// All workers' outputs, one section per track.
+    combined_text: String,
+    total_steps: usize,
+    /// Per-verifier verdicts, aligned with `assign_verifiers`.
+    /// Empty when the swarm stopped before verification.
+    verdicts: Vec<Option<bool>>,
+    /// Set when the swarm stopped early (a worker stopped —
+    /// including on a budget — or the swarm total crossed the
+    /// run budget). The build is then incomplete and the run
+    /// stops before the test phase.
+    stopped: Option<open_agent_harness::agent::AgentStop>,
+    stop_detail: String,
+    budget_stop: bool,
+    /// The build-phase trace: one `swarm/build` agent span with a
+    /// child agent span per worker and per verifier, each nesting
+    /// that child's own trace spans.
+    trace: Trace,
+}
+
+/// The swarm build: fan the plan's tracks out to worker subagents
+/// (delegated child runs off one executor-phase coordinator —
+/// the same machinery, caps, and depth rules as the `task` tool),
+/// then fan verification out to the plan's verifier agents, each
+/// reviewing its assigned workers' outputs in fresh context.
+///
+/// Workers run concurrently (tokio tasks over a shared
+/// coordinator). Budgets bind twice: per child (the subagent caps
+/// and the run's budget values apply inside each child run) and
+/// across the swarm (the summed usage is checked against the run
+/// budgets before verification starts). A budget stop in any
+/// child stops the swarm and is recorded in the trace meta; the
+/// swarm never proceeds to verification on partial work.
+async fn run_swarm_build(
+    setup: &Setup,
+    run_args: &RunArgs,
+    roles: &open_agent_harness::orchestrator::ResolvedRoles,
+    executor_provider: Arc<dyn Provider>,
+    verifier_provider: Arc<dyn Provider>,
+    plan: &open_agent_harness::orchestrator::SwarmPlan,
+    contract: &BuildContract,
+    task: &str,
+    single_model: bool,
+    events: &mut PrintEvents,
+) -> Result<SwarmBuild> {
+    println!(
+        "[oah orchestrate] swarm: {} worker(s), {} verifier(s)",
+        plan.worker_count(),
+        plan.verifier_count()
+    );
+    // The coordinator is an executor-phase agent that never runs
+    // its own loop — it exists so every worker is a delegated
+    // child run with the subagent caps and depth rules, and so
+    // each delegation lands in the delegation log.
+    let coordinator = Arc::new(phase_agent(
+        setup,
+        run_args,
+        setup.registry.clone(),
+        Phase::Build,
+        "You are the Executor. Carry out the build contract: implement the change, using write/edit/bash as needed. Own the files listed in the contract.".to_string(),
+        single_model,
+        true,
+        executor_provider.clone(),
+        roles.executor.model.clone(),
+    ));
+    let mut handles = Vec::new();
+    for track in &plan.tracks {
+        let c = coordinator.clone();
+        let owned = if track.owned_files.is_empty() {
+            "(none declared)".to_string()
+        } else {
+            track.owned_files.join(", ")
+        };
+        let prompt = format!(
+            "You are a swarm worker implementing one track of a larger task.\n\nOVERALL TASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nYOUR TRACK: {}\n{}\nOwned files: {}\nDone criteria: {}\n\nImplement only your track. When finished, summarize what you did and how the done criteria are met.",
+            contract.to_markdown(),
+            track.name,
+            track.task,
+            owned,
+            track.done_criteria
+        );
+        handles.push(tokio::spawn(async move {
+            let mut ev = NullEvents;
+            c.run_delegated("orchestrate/build", &prompt, "swarm fan-out", &mut ev)
+                .await
+                .map_err(|e| e.to_string())
+        }));
+    }
+    let mut results: Vec<std::result::Result<open_agent_harness::agent::DelegatedOutcome, String>> =
+        Vec::new();
+    for h in handles {
+        results.push(match h.await {
+            Ok(r) => r,
+            Err(e) => Err(format!("worker task failed to join: {e}")),
+        });
+    }
+
+    // Aggregate the workers; find the first stop, if any.
+    let mut total_usage = Usage::default();
+    let mut total_cost: Option<f64> = Some(0.0);
+    let mut total_steps = 0usize;
+    let mut stopped: Option<open_agent_harness::agent::AgentStop> = None;
+    let mut stop_detail = String::new();
+    let mut budget_stop = false;
+    for (i, track) in plan.tracks.iter().enumerate() {
+        match &results[i] {
+            Ok(o) => {
+                total_usage.add(&o.usage);
+                match (total_cost, o.cost_usd) {
+                    (Some(acc), Some(c)) => total_cost = Some(acc + c),
+                    _ => total_cost = None,
+                }
+                total_steps += o.steps;
+                println!(
+                    "[oah orchestrate] swarm worker '{}': {} ({} steps)",
+                    track.name,
+                    o.stop.as_str(),
+                    o.steps
+                );
+                if stopped.is_none()
+                    && o.stop != open_agent_harness::agent::AgentStop::Completed
+                {
+                    budget_stop = matches!(
+                        o.stop,
+                        open_agent_harness::agent::AgentStop::TokenBudget
+                            | open_agent_harness::agent::AgentStop::CostBudget
+                    );
+                    stop_detail = format!(
+                        "worker '{}' stopped ({})",
+                        track.name,
+                        o.stop.as_str()
+                    );
+                    stopped = Some(o.stop.clone());
+                }
+            }
+            Err(e) => {
+                println!("[oah orchestrate] swarm worker '{}': FAILED — {e}", track.name);
+                if stopped.is_none() {
+                    stop_detail = format!("worker '{}' failed: {e}", track.name);
+                    stopped = Some(open_agent_harness::agent::AgentStop::ProviderError(
+                        e.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    // The run budget binds the swarm as a whole, not just each
+    // child: summed usage is checked before verification starts.
+    if stopped.is_none() {
+        if let Some(tb) = setup.agent_config.token_budget {
+            if total_usage.total() > tb {
+                stopped = Some(open_agent_harness::agent::AgentStop::TokenBudget);
+                budget_stop = true;
+                stop_detail = format!(
+                    "swarm total {} tokens exceeds the run token budget {tb}",
+                    total_usage.total()
+                );
+            }
+        }
+        if let (Some(cb), Some(tc)) = (setup.agent_config.cost_budget_usd, total_cost) {
+            if tc > cb {
+                stopped = Some(open_agent_harness::agent::AgentStop::CostBudget);
+                budget_stop = true;
+                stop_detail =
+                    format!("swarm total cost {tc:.4} exceeds the run cost budget {cb:.4}");
+            }
+        }
+    }
+
+    let combined_text = plan
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match &results[i] {
+            Ok(o) => format!("### Track {} ({})\n{}", t.name, o.stop.as_str(), o.text),
+            Err(e) => format!("### Track {} (failed)\n(worker failed: {e})", t.name),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    // Verification fan-out — only over complete work.
+    let assignment = open_agent_harness::orchestrator::assign_verifiers(plan);
+    let mut verdicts: Vec<Option<bool>> = Vec::new();
+    let mut verifier_spans: Vec<Span> = Vec::new();
+    if stopped.is_none() {
+        for (j, group) in assignment.iter().enumerate() {
+            if group.is_empty() {
+                verdicts.push(None);
+                continue;
+            }
+            let sections = group
+                .iter()
+                .map(|&i| {
+                    let t = &plan.tracks[i];
+                    let body = match &results[i] {
+                        Ok(o) => o.text.clone(),
+                        Err(e) => format!("(worker failed: {e})"),
+                    };
+                    format!(
+                        "### Track {}\nTask: {}\nDone criteria: {}\n\nWorker output:\n{}",
+                        t.name, t.task, t.done_criteria, body
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let verifier = phase_agent(
+                setup,
+                run_args,
+                phase_registry(setup, Phase::Review),
+                Phase::Review,
+                "You are a swarm Verifier, a fresh reviewer who did not write this code. Read the assigned workers' outputs, check each against its track's done criteria and the build contract's proof, and end with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK' with the reason. Read-only tools only.".to_string(),
+                single_model,
+                false,
+                verifier_provider.clone(),
+                roles.verifier.model.clone(),
+            );
+            let out = verifier
+                .run(
+                    &format!("orchestrate/swarm-review-{j}"),
+                    vec![Message::user_text(format!(
+                        "Verify these swarm workers' outputs.\n\nOVERALL TASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nASSIGNED WORK:\n{}",
+                        contract.to_markdown(),
+                        sections
+                    ))],
+                    None,
+                    events,
+                )
+                .await?;
+            print_outcome(&out, events.streamed, setup.agent_config.cost_budget_usd);
+            total_usage.add(&out.usage);
+            match (total_cost, out.cost_usd) {
+                (Some(acc), Some(c)) => total_cost = Some(acc + c),
+                _ => total_cost = None,
+            }
+            total_steps += out.steps;
+            verdicts.push(verdict_of(&out));
+            let mut span = Span::new("agent", &format!("swarm/verifier:{j}"));
+            span.tokens_in = out.trace.spans.iter().map(|s| s.tokens_in).sum();
+            span.tokens_out = out.trace.spans.iter().map(|s| s.tokens_out).sum();
+            span.children = out.trace.spans;
+            span.meta = json!({
+                "tracks": group.iter().map(|&i| plan.tracks[i].name.clone()).collect::<Vec<_>>(),
+                "verdict": verdicts.last().copied().flatten(),
+            });
+            verifier_spans.push(span);
+        }
+    }
+
+    // Assemble the build trace: one swarm span, workers and
+    // verifiers nested under it, the whole fan-out in meta.
+    let mut builder = TraceBuilder::new("orchestrate/build", &roles.executor.model);
+    builder.trace.meta["provider"] = json!(executor_provider.id());
+    builder.trace.meta["roles"] = roles_meta(roles);
+    builder.trace.meta["swarm"] = json!({
+        "tracks": plan.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+        "verifiers": plan.verifier_count(),
+        "assignment": assignment,
+        "worker_stops": plan.tracks.iter().enumerate().map(|(i, t)| {
+            let stop = match &results[i] {
+                Ok(o) => o.stop.as_str().to_string(),
+                Err(_) => "failed".to_string(),
+            };
+            (t.name.clone(), stop)
+        }).collect::<std::collections::HashMap<_, _>>(),
+        "verdicts": verdicts,
+        "budget_stop": budget_stop,
+        "stopped": stopped.as_ref().map(|s| s.as_str()),
+        "stop_detail": stop_detail,
+    });
+    let mut swarm_span = Span::new("agent", "swarm/build");
+    swarm_span.tokens_in = total_usage.input_tokens;
+    swarm_span.tokens_out = total_usage.output_tokens;
+    if let Some(s) = &stopped {
+        swarm_span.error = Some(format!("{}: {}", s.as_str(), stop_detail));
+    }
+    for (i, track) in plan.tracks.iter().enumerate() {
+        let mut span = Span::new("agent", &format!("swarm/worker:{}", track.name));
+        match &results[i] {
+            Ok(o) => {
+                span.tokens_in = o.trace.spans.iter().map(|s| s.tokens_in).sum();
+                span.tokens_out = o.trace.spans.iter().map(|s| s.tokens_out).sum();
+                span.children = o.trace.spans.clone();
+                if o.stop != open_agent_harness::agent::AgentStop::Completed {
+                    span.error = Some(format!("worker stopped: {}", o.stop.as_str()));
+                }
+                span.meta = json!({"stop": o.stop.as_str(), "steps": o.steps});
+            }
+            Err(e) => {
+                span.error = Some(e.clone());
+                span.meta = json!({"stop": "failed"});
+            }
+        }
+        swarm_span.children.push(span);
+    }
+    swarm_span.children.extend(verifier_spans);
+    builder.push(swarm_span);
+    let status = if stopped.is_some() {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    let trace = builder.finish(status, json!(combined_text), total_cost.is_none());
+    Ok(SwarmBuild {
+        combined_text,
+        total_steps,
+        verdicts,
+        stopped,
+        stop_detail,
+        budget_stop,
+        trace,
+    })
+}
+
 async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     let task = args.task.clone();
 
@@ -1476,7 +1813,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         .run(
             "orchestrate/plan",
             vec![Message::user_text(format!(
-                "Plan this task.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}",
+                "Plan this task.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nIf the work splits into independent tracks that different workers could do in parallel, end your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\"}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers.",
                 contract.to_markdown()
             ))],
             None,
@@ -1489,51 +1826,138 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         return Ok(2);
     }
 
-    // 4. Build phase — executor agent, full tools.
+    // 3b. Swarm plan resolution: an explicit --swarm file wins
+    // (and must parse — a bad file is a hard error, not a silent
+    // fallback); otherwise a valid plan in the planner's output is
+    // adopted; otherwise the build stays a single executor run.
+    let swarm_plan: Option<open_agent_harness::orchestrator::SwarmPlan> = match &args.swarm {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading swarm plan {}", path.display()))?;
+            let plan: open_agent_harness::orchestrator::SwarmPlan =
+                serde_json::from_str(&text)
+                    .with_context(|| format!("parsing swarm plan {}", path.display()))?;
+            plan.validate()
+                .with_context(|| format!("validating swarm plan {}", path.display()))?;
+            if let Some(w) = plan.ratio_warning() {
+                eprintln!("[oah orchestrate] warning: {w}");
+            }
+            println!(
+                "[oah orchestrate] swarm plan from {} — {} worker(s), {} verifier(s)",
+                path.display(),
+                plan.worker_count(),
+                plan.verifier_count()
+            );
+            Some(plan)
+        }
+        None => match open_agent_harness::orchestrator::extract_swarm_plan(&plan_outcome.final_text) {
+            Some(plan) => {
+                if let Some(w) = plan.ratio_warning() {
+                    eprintln!("[oah orchestrate] warning: {w}");
+                }
+                println!(
+                    "[oah orchestrate] swarm plan from the planner's output — {} worker(s), {} verifier(s)",
+                    plan.worker_count(),
+                    plan.verifier_count()
+                );
+                Some(plan)
+            }
+            None => None,
+        },
+    };
+
+    // 4. Build phase — one executor agent, or the swarm fan-out
+    // when a swarm plan is in play. Either way the rest of the
+    // flow consumes the same products: the build's text, its stop
+    // label and step count, and (swarm only) the fan-out record.
     println!("[oah orchestrate] phase: build");
-    let mut executor = phase_agent(
-        &setup,
-        &run_args,
-        setup.registry.clone(),
-        Phase::Build,
-        "You are the Executor. Carry out the build contract: implement the change, using write/edit/bash as needed. Own the files listed in the contract.".to_string(),
-        single_model,
-        true,
-        executor_provider,
-        roles.executor.model.clone(),
-    );
-    // A pinned critic reviews the executor's output at the end of
-    // the build run; a BLOCK verdict stops the run (CriticBlocked)
-    // before the test phase, like any blocking critic.
-    if let (Some(rc), Some(cp)) = (&roles.critic, &critic_provider) {
-        executor.critic = Some(CriticConfig {
-            provider: cp.clone(),
-            model: rc.model.clone(),
-            blocking: true,
-        });
-    }
-    let exec_outcome = executor
-        .run(
-            "orchestrate/build",
-            vec![Message::user_text(format!(
-                "Execute the plan.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nPLAN:\n{}",
-                contract.to_markdown(),
-                plan_outcome.final_text
-            ))],
-            None,
+    let tp = trace_path(&run_args)?;
+    let mut swarm_build: Option<SwarmBuild> = None;
+    let (build_text, build_stop_label, build_steps) = if let Some(plan) = &swarm_plan {
+        let swarm = run_swarm_build(
+            &setup,
+            &run_args,
+            &roles,
+            executor_provider.clone(),
+            verifier_provider.clone(),
+            plan,
+            &contract,
+            &task,
+            single_model,
             &mut events,
         )
         .await?;
-    print_outcome(&exec_outcome, events.streamed, setup.agent_config.cost_budget_usd);
-    let tp = trace_path(&run_args)?;
-    let mut build_trace = exec_outcome.trace.clone();
-    build_trace.meta["roles"] = roles_meta(&roles);
-    std::fs::write(&tp, build_trace.to_json())?;
-    eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
-    if exec_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
-        eprintln!("[oah orchestrate] build phase did not complete (stop: {}); stopping before test", exec_outcome.stop.as_str());
-        return Ok(2);
-    }
+        std::fs::write(&tp, swarm.trace.to_json())?;
+        eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
+        if let Some(stop) = &swarm.stopped {
+            eprintln!(
+                "[oah orchestrate] swarm build stopped ({}): {}; stopping before test",
+                stop.as_str(),
+                swarm.stop_detail
+            );
+            println!("[oah orchestrate] phase report");
+            println!("  plan:    {} ({} steps)", plan_outcome.stop.as_str(), plan_outcome.steps);
+            println!(
+                "  build:   swarm stopped — {}{}",
+                swarm.stop_detail,
+                if swarm.budget_stop { " (budget stop)" } else { "" }
+            );
+            println!("  result:  NOT SHIPPED (build incomplete)");
+            return Ok(2);
+        }
+        let steps = swarm.total_steps;
+        let text = swarm.combined_text.clone();
+        swarm_build = Some(swarm);
+        (text, "completed".to_string(), steps)
+    } else {
+        let mut executor = phase_agent(
+            &setup,
+            &run_args,
+            setup.registry.clone(),
+            Phase::Build,
+            "You are the Executor. Carry out the build contract: implement the change, using write/edit/bash as needed. Own the files listed in the contract.".to_string(),
+            single_model,
+            true,
+            executor_provider,
+            roles.executor.model.clone(),
+        );
+        // A pinned critic reviews the executor's output at the end of
+        // the build run; a BLOCK verdict stops the run (CriticBlocked)
+        // before the test phase, like any blocking critic.
+        if let (Some(rc), Some(cp)) = (&roles.critic, &critic_provider) {
+            executor.critic = Some(CriticConfig {
+                provider: cp.clone(),
+                model: rc.model.clone(),
+                blocking: true,
+            });
+        }
+        let exec_outcome = executor
+            .run(
+                "orchestrate/build",
+                vec![Message::user_text(format!(
+                    "Execute the plan.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nPLAN:\n{}",
+                    contract.to_markdown(),
+                    plan_outcome.final_text
+                ))],
+                None,
+                &mut events,
+            )
+            .await?;
+        print_outcome(&exec_outcome, events.streamed, setup.agent_config.cost_budget_usd);
+        let mut build_trace = exec_outcome.trace.clone();
+        build_trace.meta["roles"] = roles_meta(&roles);
+        std::fs::write(&tp, build_trace.to_json())?;
+        eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
+        if exec_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
+            eprintln!("[oah orchestrate] build phase did not complete (stop: {}); stopping before test", exec_outcome.stop.as_str());
+            return Ok(2);
+        }
+        (
+            exec_outcome.final_text.clone(),
+            exec_outcome.stop.as_str().to_string(),
+            exec_outcome.steps,
+        )
+    };
 
     // 5. Test phase — honest checks when configured. With no checks
     // configured there is no Test evidence: the gate blocks Ship
@@ -1560,41 +1984,96 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         report.passed
     };
 
-    // 6. Review phase — verifier agent, read-only, fresh context.
+    // 6. Review phase. Single build: one verifier agent, fresh
+    // context. Swarm build: the swarm's verifier agents already
+    // reviewed their assigned workers inside the build; their
+    // verdicts aggregate here with the same rules (any BLOCK
+    // blocks; all PASS passes; anything else is no verdict), and
+    // a pinned critic, when set, adds one independent pass over
+    // the combined swarm output.
     println!("[oah orchestrate] phase: review");
-    let verifier = phase_agent(
-        &setup,
-        &run_args,
-        phase_registry(&setup, Phase::Review),
-        Phase::Review,
-        "You are the Verifier, a fresh reviewer who did not write this code. Read the change and the executor's result, check it against the build contract's proof, and end with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK' with the reason. Read-only tools only.".to_string(),
-        single_model,
-        false,
-        verifier_provider,
-        roles.verifier.model.clone(),
-    );
-    let ver_outcome = verifier
-        .run(
-            "orchestrate/review",
-            vec![Message::user_text(format!(
-                "Verify the completed work.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nEXECUTOR RESULT:\n{}",
-                contract.to_markdown(),
-                exec_outcome.final_text
-            ))],
-            None,
-            &mut events,
-        )
-        .await?;
-    print_outcome(&ver_outcome, events.streamed, setup.agent_config.cost_budget_usd);
-    let verdict = ver_outcome.final_text.to_uppercase();
-    let critic_passed = if ver_outcome.stop == open_agent_harness::agent::AgentStop::Completed
-        && verdict.contains("VERDICT: PASS")
-    {
-        Some(true)
-    } else if verdict.contains("VERDICT: BLOCK") {
-        Some(false)
+    let (critic_passed, review_stop_label) = if let Some(swarm) = &swarm_build {
+        let mut combined = if swarm.verdicts.iter().any(|v| *v == Some(false)) {
+            Some(false)
+        } else if !swarm.verdicts.is_empty()
+            && swarm.verdicts.iter().all(|v| *v == Some(true))
+        {
+            Some(true)
+        } else {
+            None
+        };
+        println!(
+            "[oah orchestrate] swarm verdicts: {:?} (aggregated: {:?})",
+            swarm.verdicts, combined
+        );
+        if let (Some(rc), Some(cp)) = (&roles.critic, &critic_provider) {
+            let critic = phase_agent(
+                &setup,
+                &run_args,
+                phase_registry(&setup, Phase::Review),
+                Phase::Review,
+                "You are the Critic, a fresh reviewer who did not write this code. Read the swarm's combined output, check it against the build contract's proof, and end with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK' with the reason. Read-only tools only.".to_string(),
+                single_model,
+                false,
+                cp.clone(),
+                rc.model.clone(),
+            );
+            let out = critic
+                .run(
+                    "orchestrate/review",
+                    vec![Message::user_text(format!(
+                        "Review the swarm's combined work.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nSWARM RESULT:\n{}",
+                        contract.to_markdown(),
+                        build_text
+                    ))],
+                    None,
+                    &mut events,
+                )
+                .await?;
+            print_outcome(&out, events.streamed, setup.agent_config.cost_budget_usd);
+            match verdict_of(&out) {
+                Some(false) => combined = Some(false),
+                // A critic that ran but returned no verdict leaves
+                // the review evidence incomplete.
+                None => {
+                    if combined == Some(true) {
+                        combined = None;
+                    }
+                }
+                Some(true) => {}
+            }
+            println!("[oah orchestrate] pinned critic verdict: {:?}", verdict_of(&out));
+        }
+        (combined, "swarm".to_string())
     } else {
-        None
+        let verifier = phase_agent(
+            &setup,
+            &run_args,
+            phase_registry(&setup, Phase::Review),
+            Phase::Review,
+            "You are the Verifier, a fresh reviewer who did not write this code. Read the change and the executor's result, check it against the build contract's proof, and end with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK' with the reason. Read-only tools only.".to_string(),
+            single_model,
+            false,
+            verifier_provider,
+            roles.verifier.model.clone(),
+        );
+        let ver_outcome = verifier
+            .run(
+                "orchestrate/review",
+                vec![Message::user_text(format!(
+                    "Verify the completed work.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nEXECUTOR RESULT:\n{}",
+                    contract.to_markdown(),
+                    build_text
+                ))],
+                None,
+                &mut events,
+            )
+            .await?;
+        print_outcome(&ver_outcome, events.streamed, setup.agent_config.cost_budget_usd);
+        (
+            verdict_of(&ver_outcome),
+            ver_outcome.stop.as_str().to_string(),
+        )
     };
 
     // 7. Checkpoint before compaction / handoff.
@@ -1622,9 +2101,9 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     let evidence = PhaseEvidence { verify_passed, critic_passed };
     println!("\n[oah orchestrate] phase report");
     println!("  plan:    {} ({} steps)", plan_outcome.stop.as_str(), plan_outcome.steps);
-    println!("  build:   {} ({} steps)", exec_outcome.stop.as_str(), exec_outcome.steps);
+    println!("  build:   {} ({} steps)", build_stop_label, build_steps);
     println!("  test:    verify_passed={verify_passed}");
-    println!("  review:  {} (critic_passed={:?})", ver_outcome.stop.as_str(), critic_passed);
+    println!("  review:  {} (critic_passed={:?})", review_stop_label, critic_passed);
     let mut current = Phase::Spec;
     let mut shipped = false;
     for next in [Phase::Plan, Phase::Build, Phase::Test, Phase::Review, Phase::Ship] {

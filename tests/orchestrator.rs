@@ -328,3 +328,192 @@ fn orchestrate_unbuildable_role_model_fails_startup_naming_role() {
     assert!(text.contains("nope"), "error must name the provider:\n{text}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+const SWARM_PLAN_JSON: &str = r#"{"tracks": [
+  {"name": "alpha", "task": "do alpha", "owned_files": ["a.txt"], "done_criteria": "alpha done"},
+  {"name": "beta", "task": "do beta", "owned_files": ["b.txt"], "done_criteria": "beta done"},
+  {"name": "gamma", "task": "do gamma", "owned_files": ["c.txt"], "done_criteria": "gamma done"},
+  {"name": "delta", "task": "do delta", "owned_files": ["d.txt"], "done_criteria": "delta done"}
+], "verifiers": 1}"#;
+
+/// Write the swarm fixtures (contract, plan, script) into `dir`
+/// and return the script path. Script steps are consumed from
+/// one shared fake-provider sequence: planner first, then the
+/// four workers (identical steps, any order), then the verifier.
+fn swarm_fixture(dir: &Path, script_steps: &str) -> PathBuf {
+    std::fs::write(dir.join("README.md"), "# demo workspace\n").unwrap();
+    std::fs::write(dir.join("contract.md"), CONTRACT_MD).unwrap();
+    std::fs::write(dir.join("plan.json"), SWARM_PLAN_JSON).unwrap();
+    let script = dir.join("script.json");
+    std::fs::write(&script, script_steps).unwrap();
+    script
+}
+
+fn swarm_command(dir: &Path, script: &Path, trace_out: &Path, extra: &[&str]) -> Output {
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, dir);
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "orchestrate".into(),
+        "Build the thing".into(),
+        "--contract".into(),
+        "contract.md".into(),
+        "--swarm".into(),
+        dir.join("plan.json").into(),
+        "--provider".into(),
+        "fake".into(),
+        "--script".into(),
+        script.into(),
+        "--trace-out".into(),
+        trace_out.into(),
+    ];
+    for a in extra {
+        args.push((*a).into());
+    }
+    cmd.current_dir(dir).args(&args).output().unwrap()
+}
+
+/// Swarm fan-out, happy path: a 4-track plan executes all four
+/// worker subagents, the verifier reviews them and passes, and
+/// the run ships. The build trace nests worker + verifier spans
+/// under `swarm/build`, and the delegation log records the
+/// fan-out with its reason.
+#[test]
+fn swarm_fanout_runs_workers_and_verifier_and_ships() {
+    let dir = temp_dir("swarm-ok");
+    let worker = r#"{"text": "track implemented", "tool_calls": [], "input_tokens": 10, "output_tokens": 5}"#;
+    let script = swarm_fixture(
+        &dir,
+        &format!(
+            r#"[
+              {{"text": "plan ready", "tool_calls": [], "input_tokens": 10, "output_tokens": 5}},
+              {worker}, {worker}, {worker}, {worker},
+              {{"text": "all tracks verified. VERDICT: PASS", "tool_calls": [], "input_tokens": 10, "output_tokens": 5}}
+            ]"#
+        ),
+    );
+    let trace_out = dir.join("trace.json");
+    let out = swarm_command(&dir, &script, &trace_out, &[]);
+    let text = combined(&out);
+    assert!(out.status.success(), "swarm run should ship; output:\n{text}");
+    assert!(
+        text.contains("SHIP: all phase gates pass"),
+        "run ships:\n{text}"
+    );
+    assert!(text.contains("swarm plan from"), "plan source logged:\n{text}");
+    for track in ["alpha", "beta", "gamma", "delta"] {
+        assert!(
+            text.contains(&format!("swarm worker '{track}'")),
+            "worker {track} reported:\n{text}"
+        );
+    }
+    // Trace: swarm meta + nested spans.
+    let trace: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&trace_out).unwrap()).unwrap();
+    let stops = &trace["meta"]["swarm"]["worker_stops"];
+    for track in ["alpha", "beta", "gamma", "delta"] {
+        assert_eq!(stops[track], "completed", "worker {track} stop");
+    }
+    assert_eq!(trace["meta"]["swarm"]["verdicts"], serde_json::json!([true]));
+    assert_eq!(trace["meta"]["swarm"]["budget_stop"], false);
+    let build_span = trace["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "swarm/build")
+        .expect("swarm/build span");
+    let child_names: Vec<&str> = build_span["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(child_names.len(), 5, "4 workers + 1 verifier: {child_names:?}");
+    for track in ["alpha", "beta", "gamma", "delta"] {
+        assert!(
+            child_names.contains(&format!("swarm/worker:{track}").as_str()),
+            "worker span for {track}: {child_names:?}"
+        );
+    }
+    assert!(child_names.contains(&"swarm/verifier:0"));
+    // Delegation log: one entry per worker, with the fan-out reason.
+    let log = std::fs::read_to_string(
+        dir.join(".local").join("share").join("oah").join("delegations.jsonl"),
+    )
+    .expect("delegation log written under the isolated HOME");
+    let fanout: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("\"reason\":\"swarm fan-out\""))
+        .collect();
+    assert_eq!(fanout.len(), 4, "one delegation entry per worker: {log}");
+    assert!(fanout.iter().all(|l| l.contains("\"outcome\":\"completed\"")));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A verifier BLOCK verdict blocks the Ship gate, like a critic
+/// BLOCK in the single-executor flow.
+#[test]
+fn swarm_verifier_block_stops_the_ship_gate() {
+    let dir = temp_dir("swarm-block");
+    let worker = r#"{"text": "track implemented", "tool_calls": [], "input_tokens": 10, "output_tokens": 5}"#;
+    let script = swarm_fixture(
+        &dir,
+        &format!(
+            r#"[
+              {{"text": "plan ready", "tool_calls": [], "input_tokens": 10, "output_tokens": 5}},
+              {worker}, {worker}, {worker}, {worker},
+              {{"text": "track gamma is wrong. VERDICT: BLOCK", "tool_calls": [], "input_tokens": 10, "output_tokens": 5}}
+            ]"#
+        ),
+    );
+    let trace_out = dir.join("trace.json");
+    let out = swarm_command(&dir, &script, &trace_out, &[]);
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(2), "BLOCK must exit 2:\n{text}");
+    assert!(text.contains("NOT SHIPPED"), "ship gate holds:\n{text}");
+    let trace: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&trace_out).unwrap()).unwrap();
+    assert_eq!(trace["meta"]["swarm"]["verdicts"], serde_json::json!([false]));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A budget stop inside a worker child stops the whole swarm
+/// honestly: no verification over partial work, exit 2, and the
+/// stop recorded as a budget stop in the trace meta.
+#[test]
+fn swarm_child_budget_stop_propagates() {
+    let dir = temp_dir("swarm-budget");
+    // The planner's step stays under the 100-token run budget;
+    // every worker step blows straight through it.
+    let worker = r#"{"text": "expensive partial work", "tool_calls": [], "input_tokens": 500, "output_tokens": 5}"#;
+    let script = swarm_fixture(
+        &dir,
+        &format!(
+            r#"[
+              {{"text": "plan ready", "tool_calls": [], "input_tokens": 10, "output_tokens": 5}},
+              {worker}, {worker}, {worker}, {worker}
+            ]"#
+        ),
+    );
+    let trace_out = dir.join("trace.json");
+    let out = swarm_command(&dir, &script, &trace_out, &["--budget-tokens", "100"]);
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(2), "budget stop must exit 2:\n{text}");
+    assert!(
+        text.contains("budget stop"),
+        "the stop is named as a budget stop:\n{text}"
+    );
+    assert!(text.contains("NOT SHIPPED"), "nothing ships:\n{text}");
+    let trace: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&trace_out).unwrap()).unwrap();
+    assert_eq!(trace["meta"]["swarm"]["budget_stop"], true);
+    let stops = &trace["meta"]["swarm"]["worker_stops"];
+    for track in ["alpha", "beta", "gamma", "delta"] {
+        assert_eq!(stops[track], "token_budget", "worker {track} stop");
+    }
+    assert_eq!(
+        trace["meta"]["swarm"]["verdicts"],
+        serde_json::json!([]),
+        "no verification over partial work"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

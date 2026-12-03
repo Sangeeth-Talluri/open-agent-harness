@@ -163,7 +163,13 @@ each credential comes from (never the secret).
   ownership, proof) and phase gates spec → plan → build → test →
   review → ship. Phase-scoped tools (plan/review read-only) are
   enforced as a definition allowlist plus a registry second layer.
-  A checkpoint is written to the session file before every compaction.
+  Roles can be pinned per phase in `[orchestrator]`
+  (`planner`/`executor`/`verifier`/`critic` as `<provider>:<model>`).
+  With a swarm plan (`--swarm plan.json`, or a plan in the planner's
+  own output) the build fans out: one worker subagent per track,
+  run concurrently, then verifier agents over the workers' outputs
+  feeding the same Ship gate. A checkpoint is written to the session
+  file before every compaction.
   See [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md).
 - **MCP** — stdio MCP client (`[[mcp.servers]]` in `oah.toml`):
   discovered tools register through the same registry, so the
@@ -344,12 +350,12 @@ min_checked = 1
 - **No CI workflow yet**: the maintainer's `gh` token lacks the
   `workflow` scope, so `.github/workflows` cannot be pushed from here —
   the same known blocker as the sister repos. `cargo test` is the gate;
-  200 tests pass locally (163 unit + 37 integration, 1 ignored).
+  221 tests pass locally (174 unit + 47 integration, 1 ignored).
 
 ## Development
 
 ```bash
-cargo test            # 200 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, routing, router, hooks
+cargo test            # 221 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, routing, router, hooks
 cargo run --example demo
 ```
 

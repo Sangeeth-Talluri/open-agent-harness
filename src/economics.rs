@@ -504,14 +504,19 @@ impl DelegationLog {
         &self.path
     }
 
-    /// Append one delegation entry (one JSON line).
+    /// Append one delegation entry (one JSON line). The line is
+    /// assembled in memory and written with a single `write_all`:
+    /// swarm workers log concurrently, and a formatted `writeln!`
+    /// can interleave its pieces with another writer's, corrupting
+    /// the JSONL.
     pub fn log(&self, entry: &DelegationEntry) -> Result<()> {
-        let line = serde_json::to_string(entry)?;
+        let mut line = serde_json::to_string(entry)?;
+        line.push('\n');
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
-        writeln!(file, "{line}")?;
+        file.write_all(line.as_bytes())?;
         file.flush()?;
         Ok(())
     }
