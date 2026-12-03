@@ -1570,20 +1570,24 @@ async fn run_team_member(team: Arc<Team>, name: String, agent: Agent, messages: 
     };
     let mut events = NullEvents;
     let task_id = format!("{}/team/{}", team.session_id, name);
-    match agent
+    let result = agent
         .run(&task_id, messages, writer.as_mut(), &mut events)
-        .await
-    {
+        .await;
+    // The run's loop has ended. From here, deliveries queue
+    // instead of entering this run's channel (begin_finish), the
+    // channel is drained one last time, and leftovers are
+    // absorbed: asks are answered from this run's final text (or
+    // its failure), the rest queue for the next run. No message
+    // is lost in the finish window.
+    team.begin_finish(&name);
+    if let Some(link) = &agent.team_link {
+        let (leftover, _) = drain_team_inbox(link).await;
+        if !leftover.is_empty() {
+            team.absorb_leftover(&name, leftover);
+        }
+    }
+    match result {
         Ok(mut outcome) => {
-            // Messages that arrived after the run's last step
-            // boundary are not lost: asks are answered from this
-            // run's final text, the rest queue for the next run.
-            if let Some(link) = &agent.team_link {
-                let (leftover, _) = drain_team_inbox(link).await;
-                if !leftover.is_empty() {
-                    team.absorb_leftover(&name, leftover);
-                }
-            }
             outcome.spend_ledger.stamp_agent(&name);
             let entries = outcome.spend_ledger.entries().to_vec();
             let messages = std::mem::take(&mut outcome.messages);
@@ -1918,7 +1922,14 @@ impl Agent {
         let mut msg = TeamMessage::new(from, to, MessageKind::Ask, text);
         msg.correlation_id = Some(corr.clone());
         team.deliver(msg)?;
-        if !team.is_running(to) {
+        // Resume the agent only when the ask actually landed in
+        // its queue (it was idle, or finishing). An ask delivered
+        // live to a running agent is answered by that run — at
+        // its next step boundary, or from its final text — and
+        // launching a second run here would be spurious. (If the
+        // run ends with the ask still queued, the wait loop below
+        // launches the resume then.)
+        if team.has_queued_ask(to, &corr) {
             if let Err(e) = self.launch_member(team, to) {
                 team.cancel_waiter(&corr);
                 return Err(anyhow!(
@@ -1926,17 +1937,34 @@ impl Agent {
                 ));
             }
         }
-        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
-            Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(_)) => {
-                team.cancel_waiter(&corr);
-                Err(anyhow!("ask to '{to}' failed: the reply channel closed"))
-            }
-            Err(_) => {
-                team.cancel_waiter(&corr);
-                Err(anyhow!(
-                    "ask to '{to}' timed out after {timeout_secs}s with no reply; the question was delivered, and a late reply will land in {from}'s inbox"
-                ))
+        // Wait for the reply, polling briefly: if the ask ended
+        // up queued on an agent that has since gone idle (it
+        // arrived while that agent was finishing its previous
+        // run), resume the agent so the queued ask gets its turn
+        // instead of waiting out the timeout.
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let mut rx = rx;
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), &mut rx).await {
+                Ok(Ok(reply)) => return Ok(reply),
+                Ok(Err(_)) => {
+                    team.cancel_waiter(&corr);
+                    return Err(anyhow!(
+                        "ask to '{to}' failed: the reply channel closed"
+                    ));
+                }
+                Err(_) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        team.cancel_waiter(&corr);
+                        return Err(anyhow!(
+                            "ask to '{to}' timed out after {timeout_secs}s with no reply; the question was delivered, and a late reply will land in {from}'s inbox"
+                        ));
+                    }
+                    if !team.is_running(to) && team.has_queued_ask(to, &corr) {
+                        let _ = self.launch_member(team, to);
+                    }
+                }
             }
         }
     }

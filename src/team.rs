@@ -295,6 +295,12 @@ struct AgentRecord {
     last_result: String,
     last_stop: Option<String>,
     running: bool,
+    /// Set when a run has ended but its bookkeeping (final inbox
+    /// drain + `finish_run`) is still in flight. Deliveries in
+    /// this window must queue, never go into the finished run's
+    /// channel — nobody would drain it, and an ask sent there
+    /// would never be answered.
+    finishing: bool,
     stop_requested: bool,
     sender: Option<tokio::sync::mpsc::Sender<TeamMessage>>,
     /// The agent's retained conversation, for resume runs.
@@ -491,6 +497,32 @@ impl Team {
             .collect()
     }
 
+    /// Mark a run as finishing: its loop has ended, and the
+    /// runner is about to drain the inbox one last time and call
+    /// `finish_run`/`fail_run`. From this point `deliver` queues
+    /// instead of sending live, so no message can be lost in the
+    /// finished run's channel.
+    pub fn begin_finish(&self, name: &str) {
+        let mut agents = self.agents.lock().unwrap();
+        if let Some(r) = agents.get_mut(name) {
+            r.finishing = true;
+        }
+    }
+
+    /// Whether an ask with this correlation id is sitting in the
+    /// agent's idle queue (delivered while it was finishing or
+    /// idle, not yet consumed by a run).
+    pub fn has_queued_ask(&self, name: &str, correlation_id: &str) -> bool {
+        let agents = self.agents.lock().unwrap();
+        match agents.get(name) {
+            Some(r) => r.queued.iter().any(|m| {
+                m.kind == MessageKind::Ask
+                    && m.correlation_id.as_deref() == Some(correlation_id)
+            }),
+            None => false,
+        }
+    }
+
     pub fn is_running(&self, name: &str) -> bool {
         self.agents
             .lock()
@@ -594,6 +626,7 @@ impl Team {
                     last_result: String::new(),
                     last_stop: None,
                     running: false,
+                    finishing: false,
                     stop_requested: false,
                     sender: None,
                     messages: Vec::new(),
@@ -640,6 +673,7 @@ impl Team {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         r.sender = Some(tx);
         r.running = true;
+        r.finishing = false;
         r.state = AgentState::Running;
         r.last_activity = now_ts();
         r.activity = "starting a run".to_string();
@@ -669,13 +703,17 @@ impl Team {
         entries: Vec<SpendEntry>,
         trace: crate::trace::Trace,
     ) {
+        // Ordering matters: everything this run produced (the
+        // blackboard post, its trace + spend entries, the trace
+        // event) is committed BEFORE `running` is cleared, and ask
+        // replies go out last of all. A waiter that observes the
+        // agent idle — or an asker whose reply arrived — must
+        // never find the run's outputs still missing.
         let (state, detail) = {
             let mut agents = self.agents.lock().unwrap();
             let Some(r) = agents.get_mut(name) else {
                 return;
             };
-            r.running = false;
-            r.sender = None;
             r.steps = steps;
             r.usage.add(usage);
             r.cost_usd = match (r.cost_usd, cost_usd) {
@@ -710,7 +748,6 @@ impl Team {
         if !final_text.trim().is_empty() {
             let _ = self.bb_write(name, &format!("result:{name}"), &preview(final_text, 4000));
         }
-        self.answer_asks(name, final_text, stop.as_str());
         self.pending_traces
             .lock()
             .unwrap()
@@ -721,7 +758,16 @@ impl Team {
             json!({"agent": name, "stop": stop.as_str(), "steps": steps}),
             json!({"state": state.as_str(), "detail": detail}),
         );
+        {
+            let mut agents = self.agents.lock().unwrap();
+            if let Some(r) = agents.get_mut(name) {
+                r.running = false;
+                r.finishing = false;
+                r.sender = None;
+            }
+        }
         self.persist_roster();
+        self.answer_asks(name, final_text, stop.as_str());
         self.notify_idle(name);
     }
 
@@ -729,26 +775,34 @@ impl Team {
     /// returned `Err`): state Failed, pending asks answered with
     /// the honest failure, never silence.
     pub fn fail_run(&self, name: &str, error: &str) {
+        // Same commit order as finish_run: state + event first,
+        // `running` cleared after, ask replies last.
         {
             let mut agents = self.agents.lock().unwrap();
             let Some(r) = agents.get_mut(name) else {
                 return;
             };
-            r.running = false;
-            r.sender = None;
             r.state = AgentState::Failed;
             r.detail = error.to_string();
             r.last_stop = Some("failed".to_string());
             r.last_activity = now_ts();
             r.activity = "failed".to_string();
         }
-        self.answer_asks(name, "", "failed");
         self.record_event(
             "team_agent_finished",
             json!({"agent": name, "stop": "failed"}),
             json!({"state": "failed", "detail": error}),
         );
+        {
+            let mut agents = self.agents.lock().unwrap();
+            if let Some(r) = agents.get_mut(name) {
+                r.running = false;
+                r.finishing = false;
+                r.sender = None;
+            }
+        }
         self.persist_roster();
+        self.answer_asks(name, "", "failed");
         self.notify_idle(name);
     }
 
@@ -842,7 +896,7 @@ impl Team {
         let Some(r) = agents.get_mut(&msg.to) else {
             return Err(anyhow!("no team agent named '{}'", msg.to));
         };
-        if r.running {
+        if r.running && !r.finishing {
             if let Some(tx) = &r.sender {
                 match tx.try_send(msg.clone()) {
                     Ok(()) => return Ok(Delivery::Live),
@@ -1007,11 +1061,13 @@ impl Team {
                 "stop sent to '{name}'; it stops at its next step boundary"
             ))
         } else {
-            let mut agents = self.agents.lock().unwrap();
-            if let Some(r) = agents.get_mut(name) {
-                r.state = AgentState::Stopped;
-                r.detail = format!("stopped by {from}");
-                r.activity = "stopped".to_string();
+            {
+                let mut agents = self.agents.lock().unwrap();
+                if let Some(r) = agents.get_mut(name) {
+                    r.state = AgentState::Stopped;
+                    r.detail = format!("stopped by {from}");
+                    r.activity = "stopped".to_string();
+                }
             }
             self.persist_roster();
             Ok(format!("agent '{name}' marked stopped"))
@@ -1711,6 +1767,50 @@ mod tests {
         assert_eq!(parse_chat_command("/model fake:x"), ChatCommand::NotTeam);
         assert_eq!(parse_chat_command("/ask alice"), ChatCommand::NotTeam);
         assert_eq!(parse_chat_command("/focus"), ChatCommand::NotTeam);
+    }
+
+    #[test]
+    fn deliver_during_finishing_queues_instead_of_going_live() {
+        // Regression: an ask delivered in the window between a
+        // run's last inbox drain and finish_run used to enter the
+        // finished run's channel, where nobody would drain it —
+        // the asker hung until timeout. While finishing,
+        // deliveries must queue (and be visible to has_queued_ask
+        // so the asker can resume the agent).
+        let dir = temp_dir("finishing");
+        let team = team_in(&dir, 4);
+        team.register("alice", "r", "fake", "fake-1", None, "task").unwrap();
+        let _setup = team.begin_run("alice").unwrap();
+        team.begin_finish("alice");
+        let mut msg = TeamMessage::new("lead", "alice", MessageKind::Ask, "are you there?");
+        msg.correlation_id = Some("corr-1".to_string());
+        let d = team.deliver(msg).unwrap();
+        assert_eq!(d, Delivery::Queued);
+        assert!(team.has_queued_ask("alice", "corr-1"));
+        assert!(!team.has_queued_ask("alice", "corr-other"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stop_idle_agent_marks_stopped() {
+        // Regression: request_stop's idle path persisted the
+        // roster while still holding the agents lock, and
+        // persist_roster -> snapshots() re-locks it — a
+        // self-deadlock that hung `oah chat` on exit after /ask.
+        let dir = temp_dir("stopidle");
+        let team = team_in(&dir, 4);
+        team.register("alice", "r", "fake", "fake-1", None, "task").unwrap();
+        let msg = team.request_stop("user", "alice").unwrap();
+        assert!(msg.contains("marked stopped"), "{msg}");
+        assert_eq!(team.snapshot("alice").unwrap().state, AgentState::Stopped);
+        // Stopping again is a no-op report, not an error.
+        let msg = team.request_stop("user", "alice").unwrap();
+        assert!(msg.contains("already stopped"), "{msg}");
+        // stop_all over a stopped + an idle agent also returns.
+        team.register("bob", "r", "fake", "fake-1", None, "task").unwrap();
+        team.stop_all("user");
+        assert_eq!(team.snapshot("bob").unwrap().state, AgentState::Stopped);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
