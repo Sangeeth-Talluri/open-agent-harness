@@ -175,6 +175,12 @@ pub struct TeamSection {
     pub max_agents: Option<usize>,
     #[serde(default)]
     pub default_agent_budget_tokens: Option<u64>,
+    /// Git worktree isolation per team agent. `None` (the
+    /// default) = on when the run is inside a git repository;
+    /// `Some(false)` disables it (agents share the run's working
+    /// directory).
+    #[serde(default)]
+    pub worktrees: Option<bool>,
 }
 
 impl TeamSection {
@@ -200,6 +206,7 @@ impl TeamSection {
             enabled: true,
             max_agents: self.max_agents.unwrap_or(8),
             default_agent_budget_tokens: self.default_agent_budget_tokens,
+            worktrees: self.worktrees.unwrap_or(true),
         }))
     }
 }
@@ -677,12 +684,18 @@ timeout_secs = 5
         // Present but disabled: still off.
         let cfg: Config = toml::from_str("[team]\nenabled = false\n").unwrap();
         assert_eq!(cfg.team_settings().unwrap(), None);
-        // Enabled with defaults: max_agents 8, no cumulative cap.
+        // Enabled with defaults: max_agents 8, no cumulative cap,
+        // worktree isolation on.
         let cfg: Config = toml::from_str("[team]\nenabled = true\n").unwrap();
         let s = cfg.team_settings().unwrap().unwrap();
         assert!(s.enabled);
         assert_eq!(s.max_agents, 8);
         assert_eq!(s.default_agent_budget_tokens, None);
+        assert!(s.worktrees);
+        // Worktrees can be explicitly disabled.
+        let cfg: Config = toml::from_str("[team]\nenabled = true\nworktrees = false\n").unwrap();
+        let s = cfg.team_settings().unwrap().unwrap();
+        assert!(!s.worktrees);
         // Enabled with explicit values.
         let cfg: Config = toml::from_str(
             "[team]\nenabled = true\nmax_agents = 3\ndefault_agent_budget_tokens = 5000\n",

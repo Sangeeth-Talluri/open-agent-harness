@@ -241,6 +241,130 @@ fn chat_team_commands_focus_and_ask() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn agents_clean_removes_finished_worktree_and_keeps_branch() {
+    // Needs git; skip honestly where it is unavailable.
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = temp_dir("worktree");
+    // A real git repo with one committed file.
+    git_in(&dir, &["init", "-q"]);
+    std::fs::write(dir.join("README.md"), "# repo\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(
+        &dir,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    );
+    // Alice is pinned to fake:alice-m, resolvable via the
+    // [models] fallback pair — so her provider instance has its
+    // own script queue. Step 2's bash commits only on alice's
+    // branch (the lead runs it too, on the repo's default branch,
+    // where the branch check makes it a no-op).
+    std::fs::write(
+        dir.join("oah.toml"),
+        "[team]\nenabled = true\n\n[models]\nfallback = \"fake:alice-m\"\n",
+    )
+    .unwrap();
+    let script = dir.join("script.json");
+    std::fs::write(
+        &script,
+        r#"[
+          {"tool_calls": [{"name": "team", "input": {"verb": "spawn", "name": "alice", "task": "do the work", "model": "fake:alice-m"}}], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
+          {"tool_calls": [{"name": "bash", "input": {"command": "if [ \"$(git rev-parse --abbrev-ref HEAD)\" = \"oah-team/alice\" ]; then echo team-work > wt.txt && git add wt.txt && git -c user.email=a@a -c user.name=a commit -q -m team-work; fi"}}], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
+          {"text": "done", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001}
+        ]"#,
+    )
+    .unwrap();
+    let session = dir.join("sess.jsonl");
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .arg("run")
+        .arg("coordinate a small team")
+        .args(["--provider", "fake", "--script"])
+        .arg(&script)
+        .arg("--session")
+        .arg(&session)
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(out.status.success(), "run should succeed:\n{text}");
+    // Her commit landed on her branch, never in the main tree.
+    assert!(!dir.join("wt.txt").exists(), "main tree must stay clean");
+    assert_eq!(
+        git_in(&dir, &["show", "oah-team/alice:wt.txt"]),
+        "team-work"
+    );
+    let team_dir = dir.join("sess.team");
+    let wt_path = team_dir.join("worktrees").join("alice");
+    assert!(wt_path.exists(), "worktree is kept after the run");
+
+    // `oah agents` shows her branch.
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .arg("agents")
+        .arg("--session")
+        .arg(&session)
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(text.contains("branch: oah-team/alice"), "{text}");
+
+    // `--clean` removes the worktree and keeps the branch (it
+    // carries a commit).
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .arg("agents")
+        .arg("--clean")
+        .arg("--session")
+        .arg(&session)
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(out.status.success(), "clean should succeed:\n{text}");
+    assert!(
+        text.contains("alice: worktree removed; branch oah-team/alice kept (1 commit(s)"),
+        "{text}"
+    );
+    assert!(!wt_path.exists(), "worktree dir removed");
+    assert_eq!(
+        git_in(&dir, &["rev-parse", "--verify", "refs/heads/oah-team/alice"]).len(),
+        40,
+        "branch kept"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The stub `oae` from tests/eval.rs: prints `$STUB_OUTPUT` and
 /// copies the `--traces` file to `$STUB_TRACE_COPY`.
 fn write_stub_oae(dir: &Path) -> PathBuf {

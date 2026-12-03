@@ -54,6 +54,12 @@ pub struct TeamSettings {
     /// runs. `None` = each run is bounded by the run's own budget
     /// values, exactly like a `task` subagent.
     pub default_agent_budget_tokens: Option<u64>,
+    /// Git worktree isolation: when true (the default) and the
+    /// run is inside a git repository, each agent works in its
+    /// own worktree on its own branch. Outside a repository (or
+    /// when creation fails) the agent shares the run's directory
+    /// and the record says so — isolation is never faked.
+    pub worktrees: bool,
 }
 
 impl Default for TeamSettings {
@@ -62,6 +68,7 @@ impl Default for TeamSettings {
             enabled: false,
             max_agents: 8,
             default_agent_budget_tokens: None,
+            worktrees: true,
         }
     }
 }
@@ -263,6 +270,25 @@ pub struct AgentSnapshot {
     pub activity: String,
     /// Preview of the agent's last final text (truncated).
     pub last_result: String,
+    /// The agent's worktree branch (`oah-team/<name>`), when it
+    /// is isolated in a git worktree.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The agent's worktree path, when isolated.
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// The commit the agent's branch was created from.
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    /// Why the agent is NOT isolated, when worktrees are on but
+    /// no worktree could be provided (not a git repository, or
+    /// creation failed). Empty when isolated or worktrees off.
+    #[serde(default)]
+    pub worktree_note: String,
+    /// After a run: branch + commits + diff stat summary for the
+    /// agent's worktree (see `worktree::WorktreeStatus::summary`).
+    #[serde(default)]
+    pub work_summary: Option<String>,
 }
 
 /// What `oah agents` loads from a team dir.
@@ -311,6 +337,13 @@ struct AgentRecord {
     queued: Vec<TeamMessage>,
     pending_asks: Vec<PendingAsk>,
     idle_notify: Arc<tokio::sync::Notify>,
+    /// Git worktree isolation for this agent (see
+    /// `Team::prepare_worktree`).
+    worktree_path: Option<PathBuf>,
+    branch: Option<String>,
+    base_commit: Option<String>,
+    worktree_note: String,
+    work_summary: Option<String>,
 }
 
 impl AgentRecord {
@@ -330,6 +363,14 @@ impl AgentRecord {
             last_activity: self.last_activity,
             activity: self.activity.clone(),
             last_result: self.last_result.clone(),
+            branch: self.branch.clone(),
+            worktree_path: self
+                .worktree_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            base_commit: self.base_commit.clone(),
+            worktree_note: self.worktree_note.clone(),
+            work_summary: self.work_summary.clone(),
         }
     }
 }
@@ -351,6 +392,11 @@ pub struct Team {
     pub settings: TeamSettings,
     /// Depth of the lead agent; members run at `lead_depth + 1`.
     pub lead_depth: usize,
+    /// The run's working directory (the lead's tool root).
+    cwd: PathBuf,
+    /// The git repository root containing `cwd`, when worktree
+    /// isolation is on and the run is inside a repository.
+    repo_root: Option<PathBuf>,
     agents: Mutex<HashMap<String, AgentRecord>>,
     order: Mutex<Vec<String>>,
     blackboard: Mutex<HashMap<String, BlackboardEntry>>,
@@ -416,6 +462,7 @@ impl Team {
         settings: TeamSettings,
         lead_depth: usize,
         graph_dir: Option<PathBuf>,
+        cwd: PathBuf,
     ) -> Result<Arc<Team>> {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("creating team dir {}", dir.display()))?;
@@ -447,11 +494,21 @@ impl Team {
                 }
             }
         }
+        // Worktree isolation is available only when the run's
+        // working directory is inside a git repository; that is
+        // decided once, here, and every spawn consults it.
+        let repo_root = if settings.worktrees {
+            crate::worktree::repo_root(&cwd)
+        } else {
+            None
+        };
         let team = Arc::new(Team {
             session_id: session_id.into(),
             dir,
             settings,
             lead_depth,
+            cwd,
+            repo_root,
             agents: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             blackboard: Mutex::new(blackboard),
@@ -634,6 +691,11 @@ impl Team {
                     queued: Vec::new(),
                     pending_asks: Vec::new(),
                     idle_notify: Arc::new(tokio::sync::Notify::new()),
+                    worktree_path: None,
+                    branch: None,
+                    base_commit: None,
+                    worktree_note: String::new(),
+                    work_summary: None,
                 },
             );
         }
@@ -658,6 +720,87 @@ impl Team {
         );
         self.persist_roster();
         Ok(())
+    }
+
+    /// Prepare the agent's git worktree (spawn time): when
+    /// worktree isolation is on and the run is inside a git
+    /// repository, create `worktrees/<name>` on branch
+    /// `oah-team/<name>` from HEAD and return its path. Every
+    /// other outcome — isolation off, not a repository, creation
+    /// failed — returns `None` (the agent shares the run's
+    /// directory), and when isolation was requested but could not
+    /// be provided, the reason is recorded on the agent's record
+    /// and as a trace event: never pretend isolation exists when
+    /// it doesn't.
+    pub fn prepare_worktree(&self, name: &str) -> Option<PathBuf> {
+        if !self.settings.worktrees {
+            return None;
+        }
+        let Some(repo) = &self.repo_root else {
+            self.set_worktree_note(
+                name,
+                "shared directory — the run is not inside a git repository, so no worktree isolation",
+            );
+            self.record_event(
+                "team_worktree",
+                json!({"agent": name, "isolated": false, "reason": "not a git repository"}),
+                Value::Null,
+            );
+            return None;
+        };
+        let branch = format!("oah-team/{name}");
+        let path = self.dir.join("worktrees").join(name);
+        match crate::worktree::create(repo, &path, &branch) {
+            Ok(info) => {
+                {
+                    let mut agents = self.agents.lock().unwrap();
+                    if let Some(r) = agents.get_mut(name) {
+                        r.worktree_path = Some(info.path.clone());
+                        r.branch = Some(info.branch.clone());
+                        r.base_commit = Some(info.base_commit.clone());
+                        r.worktree_note = String::new();
+                    }
+                }
+                self.record_event(
+                    "team_worktree",
+                    json!({
+                        "agent": name,
+                        "isolated": true,
+                        "branch": info.branch,
+                        "path": info.path.display().to_string(),
+                        "base": info.base_commit,
+                    }),
+                    Value::Null,
+                );
+                self.persist_roster();
+                Some(info.path)
+            }
+            Err(e) => {
+                self.set_worktree_note(
+                    name,
+                    &format!("shared directory — worktree creation failed: {e}"),
+                );
+                self.record_event(
+                    "team_worktree",
+                    json!({"agent": name, "isolated": false, "reason": format!("{e}")}),
+                    Value::Null,
+                );
+                None
+            }
+        }
+    }
+
+    fn set_worktree_note(&self, name: &str, note: &str) {
+        let mut agents = self.agents.lock().unwrap();
+        if let Some(r) = agents.get_mut(name) {
+            r.worktree_note = note.to_string();
+        }
+    }
+
+    /// The agent's worktree path, when it is isolated.
+    pub fn worktree_path(&self, name: &str) -> Option<PathBuf> {
+        let agents = self.agents.lock().unwrap();
+        agents.get(name).and_then(|r| r.worktree_path.clone())
     }
 
     /// Atomically claim the agent for a new run: creates its live
@@ -703,6 +846,23 @@ impl Team {
         entries: Vec<SpendEntry>,
         trace: crate::trace::Trace,
     ) {
+        // Worktree outcome for this run: branch, commits, and a
+        // diff stat against the base the worktree was created
+        // from — recorded on the agent's status and appended to
+        // its blackboard result, so the lead (and the user) can
+        // see exactly what the agent's branch carries. The
+        // harness never merges or pushes it.
+        let work_summary = {
+            let agents = self.agents.lock().unwrap();
+            agents.get(name).and_then(|r| {
+                match (&r.worktree_path, &r.branch, &r.base_commit) {
+                    (Some(p), Some(b), Some(base)) => {
+                        Some(crate::worktree::status(p, base).summary(b))
+                    }
+                    _ => None,
+                }
+            })
+        };
         // Ordering matters: everything this run produced (the
         // blackboard post, its trace + spend entries, the trace
         // event) is committed BEFORE `running` is cleared, and ask
@@ -736,6 +896,9 @@ impl Team {
                 }
             };
             r.state = state;
+            if work_summary.is_some() {
+                r.work_summary = work_summary.clone();
+            }
             r.detail = if r.stop_requested {
                 "stopped on request".to_string()
             } else {
@@ -746,7 +909,11 @@ impl Team {
         };
         // The agent's summary joins the shared context on its own.
         if !final_text.trim().is_empty() {
-            let _ = self.bb_write(name, &format!("result:{name}"), &preview(final_text, 4000));
+            let mut value = preview(final_text, 3500);
+            if let Some(ws) = &work_summary {
+                value.push_str(&format!("\n— worktree: {ws}"));
+            }
+            let _ = self.bb_write(name, &format!("result:{name}"), &value);
         }
         self.pending_traces
             .lock()
@@ -1473,6 +1640,15 @@ pub fn render_roster(session_id: &str, agents: &[AgentSnapshot]) -> String {
         if !a.last_result.is_empty() {
             out.push_str(&format!("\n  result: {}", preview(&a.last_result, 160)));
         }
+        if let Some(b) = &a.branch {
+            out.push_str(&format!("\n  branch: {b}"));
+        }
+        if let Some(ws) = &a.work_summary {
+            out.push_str(&format!("\n  work: {ws}"));
+        }
+        if !a.worktree_note.is_empty() {
+            out.push_str(&format!("\n  worktree: {}", a.worktree_note));
+        }
     }
     out
 }
@@ -1545,6 +1721,103 @@ pub fn load_team_files(dir: &Path) -> Result<TeamFiles> {
     })
 }
 
+/// Remove finished agents' worktrees for the team persisted in
+/// `dir` (the `oah agents --clean` operation). Rules:
+/// - an agent that is still running keeps its worktree;
+/// - a worktree with uncommitted changes is REFUSED and its
+///   changes are reported, never silently discarded;
+/// - a clean worktree is removed; its branch is deleted only
+///   when it carries no commits beyond its base — a branch with
+///   commits is kept (and reported) for the user to merge.
+/// Returns one report line per agent considered (plus change
+/// lines for refusals). The roster file is rewritten with the
+/// removed worktrees cleared.
+pub fn clean_worktrees(dir: &Path) -> Result<Vec<String>> {
+    let mut files = load_team_files(dir)?;
+    let mut report: Vec<String> = Vec::new();
+    let mut changed = false;
+    for a in &mut files.agents {
+        let Some(wt) = a.worktree_path.clone() else {
+            continue;
+        };
+        if a.state == AgentState::Running || a.state == AgentState::Starting {
+            report.push(format!(
+                "{}: skipped — agent is still {}",
+                a.name,
+                a.state.as_str()
+            ));
+            continue;
+        }
+        let wt_path = PathBuf::from(&wt);
+        let Some(repo) = crate::worktree::main_root(&wt_path) else {
+            report.push(format!(
+                "{}: skipped — {wt} is not a git worktree",
+                a.name
+            ));
+            continue;
+        };
+        let base = a.base_commit.clone().unwrap_or_default();
+        let st = crate::worktree::status(&wt_path, &base);
+        if st.dirty() {
+            report.push(format!(
+                "{}: REFUSED — worktree {wt} has uncommitted changes (commit or discard them first):",
+                a.name
+            ));
+            for c in st.changes.iter().take(20) {
+                report.push(format!("    {c}"));
+            }
+            continue;
+        }
+        match crate::worktree::remove(&repo, &wt_path) {
+            Ok(()) => {
+                changed = true;
+                let branch = a.branch.clone().unwrap_or_default();
+                let ahead = if branch.is_empty() || base.is_empty() {
+                    0
+                } else {
+                    crate::worktree::commits_ahead(&repo, &branch, &base)
+                };
+                if !branch.is_empty() && ahead == 0 {
+                    match crate::worktree::delete_branch(&repo, &branch) {
+                        Ok(()) => report.push(format!(
+                            "{}: worktree removed; branch {branch} deleted (no commits beyond its base)",
+                            a.name
+                        )),
+                        Err(e) => report.push(format!(
+                            "{}: worktree removed; branch {branch} kept (delete failed: {e})",
+                            a.name
+                        )),
+                    }
+                } else if !branch.is_empty() {
+                    report.push(format!(
+                        "{}: worktree removed; branch {branch} kept ({ahead} commit(s) beyond its base — merge it with git when ready)",
+                        a.name
+                    ));
+                } else {
+                    report.push(format!("{}: worktree removed", a.name));
+                }
+                a.worktree_path = None;
+                a.worktree_note = "worktree removed by cleanup".to_string();
+            }
+            Err(e) => report.push(format!("{}: removal failed: {e}", a.name)),
+        }
+    }
+    if report.is_empty() {
+        report.push("no agent worktrees to clean".to_string());
+    }
+    if changed {
+        let v = json!({
+            "session_id": files.session_id,
+            "created_at": now_ts(),
+            "agents": files.agents,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&v) {
+            std::fs::write(dir.join("team.json"), text)?;
+        }
+    }
+    Ok(report)
+}
+
 // ---------------- chat command parsing ----------------
 
 /// A team-related chat REPL command. Parsing lives here (not in
@@ -1607,9 +1880,30 @@ mod tests {
                 enabled: true,
                 max_agents,
                 default_agent_budget_tokens: None,
+                worktrees: true,
             },
             0,
             None,
+            dir.to_path_buf(),
+        )
+        .unwrap()
+    }
+
+    /// A team whose working directory is `cwd` (the team dir is
+    /// separate) — for worktree tests, where `cwd` is a git repo.
+    fn team_with_cwd(team_dir: &Path, cwd: &Path) -> Arc<Team> {
+        Team::create(
+            "test-session",
+            team_dir.to_path_buf(),
+            TeamSettings {
+                enabled: true,
+                max_agents: 4,
+                default_agent_budget_tokens: None,
+                worktrees: true,
+            },
+            0,
+            None,
+            cwd.to_path_buf(),
         )
         .unwrap()
     }
@@ -1811,6 +2105,191 @@ mod tests {
         team.stop_all("user");
         assert_eq!(team.snapshot("bob").unwrap().state, AgentState::Stopped);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------------- worktrees ----------------
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn make_repo(tag: &str) -> PathBuf {
+        let dir = temp_dir(tag);
+        git_in(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("shared.txt"), "base\n").unwrap();
+        git_in(&dir, &["add", "."]);
+        git_in(
+            &dir,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        dir
+    }
+
+    fn finish_quick(team: &Team, name: &str, text: &str) {
+        let trace = crate::trace::TraceBuilder::new("t", "fake-1")
+            .finish("completed", json!("x"), false);
+        team.finish_run(
+            name,
+            &crate::agent::AgentStop::Completed,
+            1,
+            &Usage::default(),
+            Some(0.0),
+            text,
+            Vec::new(),
+            Vec::new(),
+            trace,
+        );
+    }
+
+    #[test]
+    fn worktree_prepare_in_repo_isolates_and_records() {
+        if !crate::worktree::git_available() {
+            return;
+        }
+        let repo = make_repo("wt-repo");
+        let tdir = temp_dir("wt-team");
+        let team = team_with_cwd(&tdir, &repo);
+        team.register("alice", "r", "fake", "fake-1", None, "task")
+            .unwrap();
+        let path = team.prepare_worktree("alice").expect("worktree created");
+        assert!(path.join("shared.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(path.join("shared.txt")).unwrap(),
+            "base\n"
+        );
+        let snap = team.snapshot("alice").unwrap();
+        assert_eq!(snap.branch.as_deref(), Some("oah-team/alice"));
+        assert!(snap.worktree_path.is_some());
+        assert!(snap.base_commit.is_some());
+        assert!(snap.worktree_note.is_empty());
+        let span = team.collect_span().expect("events recorded");
+        assert!(
+            span.children.iter().any(|s| s.name == "team_worktree"),
+            "worktree event must be in the trace"
+        );
+        std::fs::remove_dir_all(&repo).ok();
+        std::fs::remove_dir_all(&tdir).ok();
+    }
+
+    #[test]
+    fn worktree_prepare_outside_repo_warns_and_shares() {
+        if !crate::worktree::git_available() {
+            return;
+        }
+        let dir = temp_dir("wt-norepo");
+        let team = team_in(&dir, 4);
+        team.register("bob", "r", "fake", "fake-1", None, "task")
+            .unwrap();
+        assert!(team.prepare_worktree("bob").is_none());
+        let snap = team.snapshot("bob").unwrap();
+        assert!(snap.branch.is_none());
+        assert!(
+            snap.worktree_note.contains("not inside a git repository"),
+            "the fallback must be visible in the agent's status: {}",
+            snap.worktree_note
+        );
+        let span = team.collect_span().expect("events recorded");
+        assert!(
+            span.children.iter().any(|s| s.name == "team_worktree"),
+            "the fallback warning must be in the trace"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn worktree_finish_summary_and_clean_rules() {
+        if !crate::worktree::git_available() {
+            return;
+        }
+        let repo = make_repo("wt-clean");
+        let tdir = temp_dir("wt-team-clean");
+        let team = team_with_cwd(&tdir, &repo);
+        for name in ["alice", "bob"] {
+            team.register(name, "r", "fake", "fake-1", None, "task")
+                .unwrap();
+            team.prepare_worktree(name).unwrap();
+        }
+        // Alice leaves an uncommitted change; bob finishes clean.
+        let alice_wt = team.worktree_path("alice").unwrap();
+        std::fs::write(alice_wt.join("shared.txt"), "alice\n").unwrap();
+        finish_quick(&team, "alice", "alice report");
+        finish_quick(&team, "bob", "bob report");
+        // The finish recorded the worktree summary on her status
+        // and in her blackboard result.
+        let snap = team.snapshot("alice").unwrap();
+        let ws = snap.work_summary.clone().unwrap();
+        assert!(ws.contains("oah-team/alice"), "{ws}");
+        assert!(ws.contains("uncommitted"), "{ws}");
+        let e = team.bb_read("result:alice").unwrap();
+        assert!(e.value.contains("worktree:"), "{}", e.value);
+        // Clean #1: alice REFUSED (dirty), bob removed and his
+        // empty branch deleted.
+        let report = clean_worktrees(&tdir).unwrap().join("\n");
+        assert!(report.contains("alice: REFUSED"), "{report}");
+        assert!(report.contains("shared.txt"), "{report}");
+        assert!(alice_wt.exists(), "a dirty worktree is never removed");
+        assert!(
+            report.contains("bob: worktree removed; branch oah-team/bob deleted"),
+            "{report}"
+        );
+        // Commit alice's change: clean #2 removes the worktree
+        // and KEEPS her branch with its commit.
+        git_in(&alice_wt, &["add", "."]);
+        git_in(
+            &alice_wt,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "alice change",
+            ],
+        );
+        let report = clean_worktrees(&tdir).unwrap().join("\n");
+        assert!(
+            report.contains("alice: worktree removed; branch oah-team/alice kept (1 commit(s)"),
+            "{report}"
+        );
+        assert!(!alice_wt.exists());
+        // The branch really survived with her content; bob's is gone.
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["show", "oah-team/alice:shared.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "alice\n");
+        let bob_branch = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--verify", "refs/heads/oah-team/bob"])
+            .output()
+            .unwrap();
+        assert!(!bob_branch.status.success());
+        std::fs::remove_dir_all(&repo).ok();
+        std::fs::remove_dir_all(&tdir).ok();
     }
 
     #[test]

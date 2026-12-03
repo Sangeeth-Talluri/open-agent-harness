@@ -1541,17 +1541,23 @@ async fn drain_team_inbox(link: &TeamLink) -> (Vec<TeamMessage>, bool) {
 /// The system prompt for a team member: its role, the team rules,
 /// and the current blackboard digest (bounded — keys + first
 /// lines, never the whole store).
-fn member_system_prompt(name: &str, role: &str, digest: &str) -> String {
+fn member_system_prompt(name: &str, role: &str, digest: &str, branch: Option<&str>) -> String {
     let role = if role.trim().is_empty() {
         "team agent"
     } else {
         role
     };
+    let worktree_line = match branch {
+        Some(b) => format!(
+            " You are working in your own git worktree on branch '{b}' — your files and bash start there, isolated from your teammates' worktrees. Commit finished work on your branch; the lead reviews and merges branches, you do not merge or push.\n"
+        ),
+        None => String::new(),
+    };
     format!(
         "You are '{name}', a member of an agent team led by the lead agent. Your role: {role}.\n\
          You share a blackboard with the team: use the `context` tool to read what teammates found and to publish what you learn. \
          Use the `team` tool to message teammates (verbs: message, ask, board, context, status) and to claim board tasks. \
-         You cannot spawn new team agents — only the lead can.\n\
+         You cannot spawn new team agents — only the lead can.\n{worktree_line}\
          When you finish, your final reply is posted to the blackboard as result:{name} automatically.\n\n\
          Team blackboard so far:\n{digest}"
     )
@@ -1740,12 +1746,28 @@ impl Agent {
         cfg.tool_allowlist = None;
         cfg.spec = None;
         cfg.require_spec = false;
-        cfg.system_prompt = Some(member_system_prompt(name, role, &team.bb_digest(20)));
+        // Worktree isolation: the member's file tools and bash
+        // root in its own worktree when it has one, and its
+        // system prompt says which branch it owns. Its own `task`
+        // delegations inherit that root (they share its tool_ctx),
+        // so sub-work stays inside the member's worktree too.
+        let worktree = team.worktree_path(name);
+        let branch = team.snapshot(name).and_then(|s| s.branch);
+        cfg.system_prompt = Some(member_system_prompt(
+            name,
+            role,
+            &team.bb_digest(20),
+            branch.as_deref(),
+        ));
+        let mut tool_ctx = self.tool_ctx.clone();
+        if let Some(wt) = &worktree {
+            tool_ctx.cwd = wt.clone();
+        }
         Agent {
             provider,
             model,
             tools: self.tools.clone(),
-            tool_ctx: self.tool_ctx.clone(),
+            tool_ctx,
             config: cfg,
             critic: None,
             depth: team.lead_depth + 1,
@@ -1871,6 +1893,10 @@ impl Agent {
                 .or(self.config.token_budget),
             task,
         )?;
+        // Git worktree isolation: create the agent's worktree
+        // (or record why it shares the run's directory) before
+        // its agent is built, so the member's tools root there.
+        team.prepare_worktree(&name);
         self.launch_member_agent(team, &name, provider, model.clone(), decision)?;
         Ok(format!(
             "spawned team agent '{name}' on {provider_id}/{model} (role: {}). It is running its task now. Message it with team verb=message, ask it a question with verb=ask (blocks for the reply), or check verb=status.",
@@ -3370,7 +3396,15 @@ mod tests {
     ) -> (Arc<Team>, std::path::PathBuf) {
         let dir = std::env::temp_dir()
             .join(format!("oah-agent-team-{tag}-{}", uuid::Uuid::new_v4()));
-        let team = Team::create("test-session", dir.clone(), settings, 0, None).unwrap();
+        let team = Team::create(
+            "test-session",
+            dir.clone(),
+            settings,
+            0,
+            None,
+            dir.clone(),
+        )
+        .unwrap();
         (team, dir)
     }
 
@@ -3379,6 +3413,7 @@ mod tests {
             enabled: true,
             max_agents: 8,
             default_agent_budget_tokens: None,
+            worktrees: true,
         }
     }
 
@@ -3722,6 +3757,7 @@ mod tests {
                 enabled: true,
                 max_agents: 8,
                 default_agent_budget_tokens: Some(10),
+                worktrees: true,
             },
         );
         // The member's single step blows its 10-token budget.
@@ -3763,6 +3799,7 @@ mod tests {
                 enabled: true,
                 max_agents: 1,
                 default_agent_budget_tokens: None,
+                worktrees: true,
             },
         );
         let provider: Arc<dyn Provider> =
@@ -3821,5 +3858,134 @@ mod tests {
             .await;
         assert!(out.is_error && out.content.contains("human-only action blocked"), "{}", out.content);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn team_agents_edit_the_same_file_in_their_own_worktrees() {
+        if !crate::worktree::git_available() {
+            return;
+        }
+        // A git repo with one committed file both agents will edit.
+        let repo = std::env::temp_dir()
+            .join(format!("oah-agent-wt-repo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "base"],
+        );
+        // The team lives in its own dir; its working directory is
+        // the repo.
+        let team_dir = std::env::temp_dir()
+            .join(format!("oah-agent-wt-team-{}", uuid::Uuid::new_v4()));
+        let team = Team::create(
+            "test-session",
+            team_dir.clone(),
+            team_settings(),
+            0,
+            None,
+            repo.clone(),
+        )
+        .unwrap();
+        // Each member: edit shared.txt in its (worktree-rooted)
+        // bash and commit, then report. The lead's asks synchronize
+        // each member's completion.
+        let work_step = |who: &str| {
+            tool_step(
+                "bash",
+                json!({"command": format!(
+                    "echo {who} > shared.txt && git add shared.txt && git -c user.email=a@a -c user.name=a commit -q -m {who}-change"
+                )}),
+            )
+        };
+        let alice: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![
+            work_step("alice"),
+            text_step("alice done"),
+        ]));
+        let bob: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![
+            work_step("bob"),
+            text_step("bob done"),
+        ]));
+        let lead_provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![
+            tool_step(
+                "team",
+                json!({"verb": "spawn", "name": "alice", "task": "edit shared.txt", "model": "fake:alice-m"}),
+            ),
+            tool_step(
+                "team",
+                json!({"verb": "ask", "to": "alice", "text": "done?", "timeout_secs": 30}),
+            ),
+            tool_step(
+                "team",
+                json!({"verb": "spawn", "name": "bob", "task": "edit shared.txt", "model": "fake:bob-m"}),
+            ),
+            tool_step(
+                "team",
+                json!({"verb": "ask", "to": "bob", "text": "done?", "timeout_secs": 30}),
+            ),
+            text_step("lead done"),
+        ]));
+        let mut lead = Agent::new(
+            lead_provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        lead.router = Some(pool_of(vec![
+            ("fake", "alice-m", alice),
+            ("fake", "bob-m", bob),
+        ]));
+        lead.team = Some(team.clone());
+        lead.config.model_decision = Some(crate::router::manual_decision(
+            "fake",
+            "fake-1",
+            crate::router::classify("coordinate the team", 0).class,
+        ));
+        lead.run(
+            "team-lead",
+            vec![Message::user_text("coordinate the team")],
+            None,
+            &mut NullEvents,
+        )
+        .await
+        .unwrap();
+        team.wait_all_idle().await;
+        // The main tree was never touched.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
+            "base\n"
+        );
+        // Each branch carries exactly its own agent's change.
+        assert_eq!(
+            git(&repo, &["show", "oah-team/alice:shared.txt"]),
+            "alice"
+        );
+        assert_eq!(git(&repo, &["show", "oah-team/bob:shared.txt"]), "bob");
+        // Status + blackboard result record the branch and commit.
+        let snap = team.snapshot("alice").unwrap();
+        assert_eq!(snap.branch.as_deref(), Some("oah-team/alice"));
+        let ws = snap.work_summary.clone().unwrap();
+        assert!(ws.contains("1 commit(s)"), "{ws}");
+        assert!(ws.contains("alice-change"), "{ws}");
+        let e = team.bb_read("result:alice").unwrap();
+        assert!(e.value.contains("worktree: branch oah-team/alice"), "{}", e.value);
+        std::fs::remove_dir_all(&repo).ok();
+        std::fs::remove_dir_all(&team_dir).ok();
     }
 }

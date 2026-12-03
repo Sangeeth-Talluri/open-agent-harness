@@ -109,11 +109,16 @@ enum Command {
     },
     /// Inspect a session's agent team (roster, task board,
     /// blackboard) from its persisted files. Read-only; no model
-    /// calls.
+    /// calls. With `--clean`, remove finished agents' git
+    /// worktrees instead (dirty worktrees are refused and their
+    /// changes reported; branches with commits are kept).
     Agents {
         /// Session file (default: the most recent session).
         #[arg(long)]
         session: Option<PathBuf>,
+        /// Remove finished agents' worktrees for the session.
+        #[arg(long)]
+        clean: bool,
     },
 }
 
@@ -965,10 +970,9 @@ fn prepare_chat_turn(
     }
 }
 
-/// `oah agents [--session <file>]`: inspect a session's agent
-/// team from its persisted files (roster, task board, blackboard).
-/// Read-only — no model calls, nothing is resumed or mutated.
-fn cmd_agents(session: Option<PathBuf>) -> Result<i32> {
+/// Resolve the session file for `oah agents`: the one given, or
+/// the most recently modified session in the sessions dir.
+fn resolve_session_path(session: Option<PathBuf>) -> Result<PathBuf> {
     let session_path = match session {
         Some(p) => p,
         None => {
@@ -996,12 +1000,28 @@ fn cmd_agents(session: Option<PathBuf>) -> Result<i32> {
             session_path.display()
         ));
     }
+    Ok(session_path)
+}
+
+/// `oah agents [--session <file>]`: inspect a session's agent
+/// team from its persisted files (roster, task board, blackboard).
+/// Read-only — no model calls, nothing is resumed or mutated.
+/// With `--clean`: remove finished agents' git worktrees
+/// (see `team::clean_worktrees` for the refusal/branch rules).
+fn cmd_agents(session: Option<PathBuf>, clean: bool) -> Result<i32> {
+    let session_path = resolve_session_path(session)?;
     let team_dir = open_agent_harness::team::team_dir_for_session(&session_path);
     if !team_dir.join("team.json").exists() {
         println!(
             "no agent team was recorded for session {}",
             session_path.display()
         );
+        return Ok(0);
+    }
+    if clean {
+        for line in open_agent_harness::team::clean_worktrees(&team_dir)? {
+            println!("{line}");
+        }
         return Ok(0);
     }
     let files = open_agent_harness::team::load_team_files(&team_dir)?;
@@ -1115,6 +1135,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                 settings.clone(),
                 agent.depth,
                 graph_dir,
+                agent.tool_ctx.cwd.clone(),
             )?;
             eprintln!("[oah] teams: team dir {}", t.dir.display());
             Some(t)
@@ -2479,6 +2500,7 @@ human_only = [
 # enabled = true
 # max_agents = 8
 # default_agent_budget_tokens = 50000
+# worktrees = true   # per-agent git worktree isolation (default on in a git repo)
 
 # Lifecycle hooks: shell commands fired on loop events (run_started,
 # run_finished, pre_tool, post_tool, pre_compaction, budget_warning,
@@ -3122,7 +3144,7 @@ async fn main() {
         Command::Skills { action } => match action {
             SkillsAction::List => cmd_skills_list(),
         },
-        Command::Agents { session } => cmd_agents(session),
+        Command::Agents { session, clean } => cmd_agents(session, clean),
     };
     match result {
         Ok(code) => std::process::exit(code),
