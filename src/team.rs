@@ -289,6 +289,235 @@ pub struct AgentSnapshot {
     /// agent's worktree (see `worktree::WorktreeStatus::summary`).
     #[serde(default)]
     pub work_summary: Option<String>,
+    /// The three-pillars provisioning record assembled at spawn
+    /// (access / knowledge / tools). `None` for agents registered
+    /// before provisioning existed.
+    #[serde(default)]
+    pub provisioning: Option<Provisioning>,
+}
+
+/// One recalled memory handed to an agent at spawn: the record
+/// id plus a one-line title (the summary's first line).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRef {
+    pub id: String,
+    pub title: String,
+}
+
+/// Three-pillars provisioning, ACCESS section: what the agent is
+/// allowed to touch — its effective tool allowlist, the
+/// human-only subjects in force for it, where its tools root
+/// (its own worktree, or the shared directory), and its budgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessProvision {
+    /// The tool names the agent is actually offered (after
+    /// role/config/team rules) — its allowlist.
+    pub tools_allowed: Vec<String>,
+    /// The human-only patterns in force for this agent. Actions
+    /// matching these are never executed for it autonomously.
+    pub human_only: Vec<String>,
+    /// The directory the agent's tools root in: its worktree when
+    /// isolated, otherwise the run's shared working directory.
+    pub workspace: String,
+    /// True when `workspace` is the agent's own git worktree.
+    pub isolated: bool,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Cumulative token budget across the agent's runs, when one
+    /// binds it.
+    #[serde(default)]
+    pub token_budget: Option<u64>,
+    /// Per-run step cap.
+    pub max_steps: usize,
+}
+
+/// Three-pillars provisioning, KNOWLEDGE section: what the agent
+/// was handed to know — the memory recall results for its spawn
+/// task, the blackboard keys visible at spawn, and the skills
+/// available to it. An empty recall is recorded as an explicit
+/// empty list; the section is never omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeProvision {
+    pub memories: Vec<MemoryRef>,
+    pub blackboard_keys: Vec<String>,
+    pub skills: Vec<String>,
+}
+
+/// Three-pillars provisioning, TOOLS section: the agent's final
+/// tool list by name, split by origin (built-in / MCP / harness
+/// loop tools), with counts. `skill_tool` records whether the
+/// on-demand `skill` tool is among them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolsProvision {
+    pub names: Vec<String>,
+    pub builtin_count: usize,
+    pub mcp_count: usize,
+    pub harness_count: usize,
+    pub skill_tool: bool,
+}
+
+/// The three-pillars provisioning record assembled when a team
+/// agent spawns (the Anthropic-talk rule made explicit: an agent
+/// needs access, knowledge, and tools — so the harness writes
+/// down exactly what each agent got). Stored on the agent's
+/// persisted record, emitted as a `team_provision` trace event,
+/// and rendered compactly into the agent's own system prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provisioning {
+    pub access: AccessProvision,
+    pub knowledge: KnowledgeProvision,
+    pub tools: ToolsProvision,
+}
+
+impl Provisioning {
+    /// The compact rendering injected into the member's system
+    /// prompt at spawn: bounded (truncation is marked, via
+    /// [`preview`]), so the agent can see its own scope, branch,
+    /// and handed knowledge without the record eating its context.
+    pub fn render_compact(&self, max_chars: usize) -> String {
+        let a = &self.access;
+        let workspace = if a.isolated {
+            match &a.branch {
+                Some(b) => format!("own git worktree {} (branch {b})", a.workspace),
+                None => format!("own git worktree {}", a.workspace),
+            }
+        } else {
+            format!("shared directory {}", a.workspace)
+        };
+        let budget = match a.token_budget {
+            Some(b) => format!("{b} tokens cumulative"),
+            None => "no cumulative token cap".to_string(),
+        };
+        let memories = if self.knowledge.memories.is_empty() {
+            "none recalled for this task".to_string()
+        } else {
+            self.knowledge
+                .memories
+                .iter()
+                .map(|m| format!("[{}] {}", m.id, m.title))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let bb = if self.knowledge.blackboard_keys.is_empty() {
+            "empty".to_string()
+        } else {
+            self.knowledge.blackboard_keys.join(", ")
+        };
+        let skills = if self.knowledge.skills.is_empty() {
+            "none".to_string()
+        } else {
+            self.knowledge.skills.join(", ")
+        };
+        let full = format!(
+            "[provisioning — what you were given at spawn]\n\
+             access: tools you may use: {} ({} total). Human-only actions (never yours to run; they need a human): {}. Workspace: {workspace}. Budgets: {budget}, {} steps per run.\n\
+             knowledge: recalled memories: {memories}. Blackboard keys at spawn: {bb}. Skills available to load: {skills}.\n\
+             tools: {} total — {} built-in, {} MCP, {} harness (task/team/context){}.",
+            a.tools_allowed.join(", "),
+            a.tools_allowed.len(),
+            if a.human_only.is_empty() {
+                "none configured".to_string()
+            } else {
+                a.human_only.join(", ")
+            },
+            a.max_steps,
+            self.tools.names.len(),
+            self.tools.builtin_count,
+            self.tools.mcp_count,
+            self.tools.harness_count,
+            if self.tools.skill_tool {
+                ", plus the skill tool"
+            } else {
+                ""
+            },
+        );
+        preview(&full, max_chars)
+    }
+
+    /// The full rendering for inspection surfaces (`oah agents
+    /// --provision <name>`, chat `/agents <name>`): every list in
+    /// full, under its pillar heading.
+    pub fn render_full(&self) -> String {
+        let a = &self.access;
+        let mut out = String::from("ACCESS\n");
+        out.push_str(&format!(
+            "  tools allowed ({}): {}\n",
+            a.tools_allowed.len(),
+            a.tools_allowed.join(", ")
+        ));
+        out.push_str(&format!(
+            "  human-only in force ({}): {}\n",
+            a.human_only.len(),
+            if a.human_only.is_empty() {
+                "none configured".to_string()
+            } else {
+                a.human_only.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "  workspace: {} ({})\n",
+            a.workspace,
+            if a.isolated {
+                match &a.branch {
+                    Some(b) => format!("own worktree, branch {b}"),
+                    None => "own worktree".to_string(),
+                }
+            } else {
+                "shared directory".to_string()
+            }
+        ));
+        out.push_str(&format!(
+            "  budgets: {}, {} steps per run\n",
+            match a.token_budget {
+                Some(b) => format!("{b} tokens cumulative"),
+                None => "no cumulative token cap".to_string(),
+            },
+            a.max_steps
+        ));
+        out.push_str("KNOWLEDGE\n");
+        if self.knowledge.memories.is_empty() {
+            out.push_str("  recalled memories: none (recall returned nothing for the spawn task)\n");
+        } else {
+            out.push_str("  recalled memories:\n");
+            for m in &self.knowledge.memories {
+                out.push_str(&format!("    - [{}] {}\n", m.id, m.title));
+            }
+        }
+        out.push_str(&format!(
+            "  blackboard keys at spawn ({}): {}\n",
+            self.knowledge.blackboard_keys.len(),
+            if self.knowledge.blackboard_keys.is_empty() {
+                "none".to_string()
+            } else {
+                self.knowledge.blackboard_keys.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "  skills available ({}): {}\n",
+            self.knowledge.skills.len(),
+            if self.knowledge.skills.is_empty() {
+                "none".to_string()
+            } else {
+                self.knowledge.skills.join(", ")
+            }
+        ));
+        out.push_str("TOOLS\n");
+        out.push_str(&format!(
+            "  final tool list ({}): {}\n",
+            self.tools.names.len(),
+            self.tools.names.join(", ")
+        ));
+        out.push_str(&format!(
+            "  counts: {} built-in, {} MCP, {} harness; skill tool: {}",
+            self.tools.builtin_count,
+            self.tools.mcp_count,
+            self.tools.harness_count,
+            if self.tools.skill_tool { "yes" } else { "no" }
+        ));
+        out
+    }
 }
 
 /// What `oah agents` loads from a team dir.
@@ -344,6 +573,9 @@ struct AgentRecord {
     base_commit: Option<String>,
     worktree_note: String,
     work_summary: Option<String>,
+    /// Three-pillars provisioning, assembled once at spawn (see
+    /// `Provisioning`). Resumed runs reuse the spawn-time record.
+    provisioning: Option<Provisioning>,
 }
 
 impl AgentRecord {
@@ -371,6 +603,7 @@ impl AgentRecord {
             base_commit: self.base_commit.clone(),
             worktree_note: self.worktree_note.clone(),
             work_summary: self.work_summary.clone(),
+            provisioning: self.provisioning.clone(),
         }
     }
 }
@@ -696,6 +929,7 @@ impl Team {
                     base_commit: None,
                     worktree_note: String::new(),
                     work_summary: None,
+                    provisioning: None,
                 },
             );
         }
@@ -801,6 +1035,40 @@ impl Team {
     pub fn worktree_path(&self, name: &str) -> Option<PathBuf> {
         let agents = self.agents.lock().unwrap();
         agents.get(name).and_then(|r| r.worktree_path.clone())
+    }
+
+    /// The agent's spawn task, while it is still unconsumed
+    /// (provisioning assembly reads it before the first
+    /// `begin_run` takes it). `None` afterwards, and for unknown
+    /// agents.
+    pub fn spawn_task(&self, name: &str) -> Option<String> {
+        let agents = self.agents.lock().unwrap();
+        agents.get(name).and_then(|r| r.first_task.clone())
+    }
+
+    /// The agent's stored provisioning record, when one was
+    /// assembled at spawn.
+    pub fn provisioning(&self, name: &str) -> Option<Provisioning> {
+        let agents = self.agents.lock().unwrap();
+        agents.get(name).and_then(|r| r.provisioning.clone())
+    }
+
+    /// Store the provisioning record assembled at spawn, emit it
+    /// as a `team_provision` trace event (so the team's span in
+    /// the lead's trace carries it), and persist the roster.
+    pub fn set_provisioning(&self, name: &str, prov: Provisioning) {
+        {
+            let mut agents = self.agents.lock().unwrap();
+            if let Some(r) = agents.get_mut(name) {
+                r.provisioning = Some(prov.clone());
+            }
+        }
+        self.record_event(
+            "team_provision",
+            json!({"agent": name}),
+            serde_json::to_value(&prov).unwrap_or(Value::Null),
+        );
+        self.persist_roster();
     }
 
     /// Atomically claim the agent for a new run: creates its live
@@ -1824,7 +2092,9 @@ pub fn clean_worktrees(dir: &Path) -> Result<Vec<String>> {
 /// `main.rs`) so it is unit-testable; the REPL only executes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatCommand {
-    Agents,
+    /// `/agents` (roster) or `/agents <name>` (that agent's
+    /// provisioning record).
+    Agents(Option<String>),
     Board,
     Focus(String),
     Ask { name: String, question: String },
@@ -1836,7 +2106,13 @@ pub enum ChatCommand {
 pub fn parse_chat_command(line: &str) -> ChatCommand {
     let line = line.trim();
     if line == "/agents" {
-        return ChatCommand::Agents;
+        return ChatCommand::Agents(None);
+    }
+    if let Some(rest) = line.strip_prefix("/agents ") {
+        let name = rest.trim();
+        if !name.is_empty() {
+            return ChatCommand::Agents(Some(name.to_string()));
+        }
     }
     if line == "/board" {
         return ChatCommand::Board;
@@ -1931,6 +2207,100 @@ mod tests {
         assert!(team.register("lead", "x", "fake", "fake-1", None, "t").is_err());
         assert!(team.register("a/b", "x", "fake", "fake-1", None, "t").is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn sample_provisioning() -> Provisioning {
+        Provisioning {
+            access: AccessProvision {
+                tools_allowed: vec!["bash".into(), "read".into(), "team".into()],
+                human_only: vec!["git push".into(), "rm -rf".into()],
+                workspace: "/tmp/worktrees/alice".into(),
+                isolated: true,
+                worktree_path: Some("/tmp/worktrees/alice".into()),
+                branch: Some("oah-team/alice".into()),
+                token_budget: Some(50_000),
+                max_steps: 20,
+            },
+            knowledge: KnowledgeProvision {
+                memories: vec![MemoryRef {
+                    id: "mem-1".into(),
+                    title: "parser rewrite failed on empty input".into(),
+                }],
+                blackboard_keys: vec!["finding".into()],
+                skills: vec!["release-check".into()],
+            },
+            tools: ToolsProvision {
+                names: vec!["bash".into(), "read".into(), "team".into()],
+                builtin_count: 2,
+                mcp_count: 0,
+                harness_count: 1,
+                skill_tool: false,
+            },
+        }
+    }
+
+    #[test]
+    fn provisioning_is_stored_persisted_and_rendered() {
+        let dir = temp_dir("prov");
+        let team = team_in(&dir, 4);
+        team.register("alice", "research", "fake", "fake-1", None, "task a")
+            .unwrap();
+        // Nothing stored yet: the record is absent, not empty.
+        assert!(team.provisioning("alice").is_none());
+        assert!(team.snapshot("alice").unwrap().provisioning.is_none());
+
+        team.set_provisioning("alice", sample_provisioning());
+        let stored = team.provisioning("alice").expect("stored at spawn");
+        assert_eq!(stored.access.branch.as_deref(), Some("oah-team/alice"));
+        assert_eq!(stored.knowledge.memories.len(), 1);
+        // Persisted on the roster: a fresh load carries the record.
+        let files = load_team_files(&dir).unwrap();
+        let alice = files
+            .agents
+            .iter()
+            .find(|a| a.name == "alice")
+            .expect("alice persisted");
+        let prov = alice.provisioning.as_ref().expect("provisioning persisted");
+        assert_eq!(prov.tools.names.len(), 3);
+        assert_eq!(prov.access.token_budget, Some(50_000));
+
+        // The full rendering shows all three pillars in full.
+        let full = prov.render_full();
+        for needle in [
+            "ACCESS",
+            "KNOWLEDGE",
+            "TOOLS",
+            "git push",
+            "mem-1",
+            "parser rewrite failed on empty input",
+            "release-check",
+            "oah-team/alice",
+        ] {
+            assert!(full.contains(needle), "render_full missing {needle}:\n{full}");
+        }
+        // The compact rendering is bounded and marked when cut.
+        let compact = prov.render_compact(120);
+        assert!(compact.chars().count() <= 121, "{}", compact.chars().count());
+        assert!(compact.contains('…'), "truncation must be marked: {compact}");
+        let roomy = prov.render_compact(10_000);
+        assert!(roomy.contains("[provisioning"));
+        assert!(roomy.contains("branch oah-team/alice"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn provisioning_empty_recall_is_an_explicit_empty_list() {
+        // The KNOWLEDGE section is never omitted: an agent whose
+        // recall found nothing records an empty memories list, and
+        // both renderings say so in words.
+        let mut prov = sample_provisioning();
+        prov.knowledge.memories = Vec::new();
+        let text = serde_json::to_string(&prov).unwrap();
+        let back: Provisioning = serde_json::from_str(&text).unwrap();
+        assert!(back.knowledge.memories.is_empty());
+        assert!(text.contains("\"memories\":[]"), "{text}");
+        assert!(prov.render_full().contains("recall returned nothing"));
+        assert!(prov.render_compact(10_000).contains("none recalled for this task"));
     }
 
     #[test]
@@ -2040,7 +2410,11 @@ mod tests {
 
     #[test]
     fn chat_command_parsing() {
-        assert_eq!(parse_chat_command("/agents"), ChatCommand::Agents);
+        assert_eq!(parse_chat_command("/agents"), ChatCommand::Agents(None));
+        assert_eq!(
+            parse_chat_command("/agents alice"),
+            ChatCommand::Agents(Some("alice".into()))
+        );
         assert_eq!(parse_chat_command("/board"), ChatCommand::Board);
         assert_eq!(
             parse_chat_command("/focus alice"),

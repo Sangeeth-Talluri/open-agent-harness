@@ -365,6 +365,143 @@ fn agents_clean_removes_finished_worktree_and_keeps_branch() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn provisioning_recorded_at_spawn_and_shown_by_agents_cli() {
+    // Needs git for worktree isolation; skip honestly where it
+    // is unavailable.
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = temp_dir("provision");
+    git_in(&dir, &["init", "-q"]);
+    std::fs::write(dir.join("README.md"), "# repo\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(
+        &dir,
+        &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "base"],
+    );
+    std::fs::write(dir.join("oah.toml"), TEAM_TOML).unwrap();
+    // Seed the memory store under the child's HOME: one record
+    // whose summary shares tokens with alice's task only.
+    let mem_dir = dir.join(".local").join("share").join("oah");
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    std::fs::write(
+        mem_dir.join("memory.jsonl"),
+        "{\"id\":\"mem-seed-1\",\"source_session\":\"s0\",\"source_run\":\"r0\",\"summary\":\"quixotic zebra juggling lessons for beginners\",\"verdict\":null,\"files\":[],\"failure_signature\":null,\"created_at\":1700000000.0}\n",
+    )
+    .unwrap();
+    // Lead spawns alice (task overlaps the seeded memory) and bob
+    // (task shares no tokens with it). The three text steps are
+    // consumed by alice, bob, and the lead in some order — all
+    // plain text, so the outcome is deterministic.
+    let script = dir.join("script.json");
+    std::fs::write(
+        &script,
+        r#"[
+          {"tool_calls": [{"name": "team", "input": {"verb": "spawn", "name": "alice", "task": "teach quixotic zebra juggling"}}], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
+          {"tool_calls": [{"name": "team", "input": {"verb": "spawn", "name": "bob", "task": "write parser documentation"}}], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
+          {"text": "member done", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
+          {"text": "member done", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
+          {"text": "lead done", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001}
+        ]"#,
+    )
+    .unwrap();
+    let session = dir.join("sess.jsonl");
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .arg("run")
+        .arg("coordinate the provisioning test")
+        .args(["--provider", "fake", "--script"])
+        .arg(&script)
+        .arg("--session")
+        .arg(&session)
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(out.status.success(), "run should succeed:\n{text}");
+
+    // The persisted roster carries both provisioning records.
+    let team_json = std::fs::read_to_string(dir.join("sess.team").join("team.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&team_json).unwrap();
+    let agents = v["agents"].as_array().unwrap();
+    let get = |name: &str| {
+        agents
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in roster"))
+    };
+    let alice = &get("alice")["provisioning"];
+    assert_eq!(alice["knowledge"]["memories"][0]["id"], "mem-seed-1", "{alice}");
+    assert!(
+        alice["knowledge"]["memories"][0]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("quixotic zebra juggling"),
+        "{alice}"
+    );
+    assert_eq!(alice["access"]["branch"], "oah-team/alice", "{alice}");
+    assert_eq!(alice["access"]["isolated"], true, "{alice}");
+    assert!(
+        alice["tools"]["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "context"),
+        "{alice}"
+    );
+    // Bob's recall found nothing: the section is present with an
+    // explicit empty list, never omitted.
+    let bob = &get("bob")["provisioning"];
+    assert_eq!(bob["knowledge"]["memories"], serde_json::json!([]), "{bob}");
+
+    // `oah agents --provision <name>` renders all three pillars.
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .arg("agents")
+        .arg("--provision")
+        .arg("alice")
+        .arg("--session")
+        .arg(&session)
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(out.status.success(), "agents --provision should succeed:\n{text}");
+    for needle in ["ACCESS", "KNOWLEDGE", "TOOLS", "mem-seed-1", "oah-team/alice"] {
+        assert!(text.contains(needle), "missing {needle}:\n{text}");
+    }
+    // Bob's rendering states the empty recall in words; an
+    // unknown name is reported, not an error.
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .arg("agents")
+        .arg("--provision")
+        .arg("bob")
+        .arg("--session")
+        .arg(&session)
+        .output()
+        .unwrap();
+    assert!(combined(&out).contains("recall returned nothing"), "{}", combined(&out));
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .arg("agents")
+        .arg("--provision")
+        .arg("carol")
+        .arg("--session")
+        .arg(&session)
+        .output()
+        .unwrap();
+    assert!(combined(&out).contains("no team agent named 'carol'"), "{}", combined(&out));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The stub `oae` from tests/eval.rs: prints `$STUB_OUTPUT` and
 /// copies the `--traces` file to `$STUB_TRACE_COPY`.
 fn write_stub_oae(dir: &Path) -> PathBuf {

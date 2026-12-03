@@ -92,6 +92,11 @@ pub struct AgentConfig {
     /// the system prompt. Full skill bodies are NOT here — the
     /// model loads them on demand with the `skill` tool.
     pub skills_prompt: Option<String>,
+    /// The names of the skills available to this agent (the same
+    /// set the listing above describes). Kept separately so
+    /// records that must name the skills (team provisioning) do
+    /// not have to parse the rendered listing.
+    pub skills_available: Vec<String>,
     /// When set, only these tool names are offered to the model
     /// (phase tool policy, orchestrator slice). None = all tools.
     pub tool_allowlist: Option<Vec<String>>,
@@ -138,6 +143,7 @@ impl Default for AgentConfig {
             max_tokens: 4096,
             system_prompt: None,
             skills_prompt: None,
+            skills_available: Vec::new(),
             tool_allowlist: None,
             spec: None,
             require_spec: false,
@@ -448,6 +454,14 @@ impl Agent {
             team: None,
             team_link: None,
         }
+    }
+
+    /// The names of the tools this agent is actually offered —
+    /// its effective allowlist (registry tools + loop-added tools,
+    /// after any allowlist filtering). Used by records that must
+    /// state the agent's scope (team provisioning).
+    pub fn offered_tool_names(&self) -> Vec<String> {
+        self.tool_defs().into_iter().map(|d| d.name).collect()
     }
 
     fn tool_defs(&self) -> Vec<ToolDef> {
@@ -1538,6 +1552,96 @@ async fn drain_team_inbox(link: &TeamLink) -> (Vec<TeamMessage>, bool) {
     (msgs, stop)
 }
 
+/// Character bound for the provisioning rendering injected into
+/// a member's system prompt (see `Provisioning::render_compact`).
+const PROVISIONING_RENDER_MAX: usize = 1_500;
+
+/// The memory recall for a spawn task, as provisioning refs (id +
+/// one-line title) — the same recall `Agent::run` performs before
+/// planning (`recall_for_task`, top 5). Recall is advisory: a
+/// missing or unreadable store yields an empty list, which the
+/// provisioning record then states explicitly.
+fn recall_memory_refs(task: &str) -> Vec<crate::team::MemoryRef> {
+    if task.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(store) = MemoryStore::open() else {
+        return Vec::new();
+    };
+    recall_for_task(&store, task, 5)
+        .iter()
+        .map(|h| crate::team::MemoryRef {
+            id: h.record.id.clone(),
+            title: crate::team::preview(
+                h.record.summary.lines().next().unwrap_or("").trim(),
+                120,
+            ),
+        })
+        .collect()
+}
+
+/// Assemble a team member's three-pillars provisioning from the
+/// member agent exactly as built (see `Provisioning` in
+/// `team.rs`): ACCESS from its effective tool list, the registry's
+/// human-only list, its workspace (worktree or shared directory)
+/// and its budgets; KNOWLEDGE from the spawn-task recall passed
+/// in, the blackboard keys visible now, and its available skills;
+/// TOOLS from its final tool list, split by origin — registry
+/// built-ins vs externally registered (MCP, plus the `skill`
+/// tool) vs the loop-added `task`/`team`/`context` tools.
+fn assemble_provisioning(
+    member: &Agent,
+    team: &Arc<Team>,
+    name: &str,
+    memories: Vec<crate::team::MemoryRef>,
+) -> crate::team::Provisioning {
+    use crate::team::{AccessProvision, KnowledgeProvision, Provisioning, ToolsProvision};
+    let names = member.offered_tool_names();
+    let registry_names: Vec<String> = member.tools.defs().into_iter().map(|d| d.name).collect();
+    let external: Vec<String> = member.tools.external_names().to_vec();
+    let is_registry = |n: &String| registry_names.contains(n);
+    let is_external = |n: &String| external.contains(n);
+    let builtin_count = names
+        .iter()
+        .filter(|n| is_registry(n) && !is_external(n))
+        .count();
+    let mcp_count = names
+        .iter()
+        .filter(|n| is_external(n) && n.as_str() != crate::skills::SKILL_TOOL_NAME)
+        .count();
+    let harness_count = names.iter().filter(|n| !is_registry(n)).count();
+    let skill_tool = names.iter().any(|n| n == crate::skills::SKILL_TOOL_NAME);
+    let snap = team.snapshot(name);
+    let worktree = team.worktree_path(name);
+    let mut blackboard_keys: Vec<String> =
+        team.bb_list().into_iter().map(|(k, _)| k).collect();
+    blackboard_keys.sort();
+    Provisioning {
+        access: AccessProvision {
+            tools_allowed: names.clone(),
+            human_only: member.tools.human_only.clone(),
+            workspace: member.tool_ctx.cwd.display().to_string(),
+            isolated: worktree.is_some(),
+            worktree_path: worktree.as_ref().map(|p| p.display().to_string()),
+            branch: snap.as_ref().and_then(|s| s.branch.clone()),
+            token_budget: member.config.token_budget,
+            max_steps: member.config.max_steps,
+        },
+        knowledge: KnowledgeProvision {
+            memories,
+            blackboard_keys,
+            skills: member.config.skills_available.clone(),
+        },
+        tools: ToolsProvision {
+            names,
+            builtin_count,
+            mcp_count,
+            harness_count,
+            skill_tool,
+        },
+    }
+}
+
 /// The system prompt for a team member: its role, the team rules,
 /// and the current blackboard digest (bounded — keys + first
 /// lines, never the whole store).
@@ -1712,6 +1816,10 @@ impl Agent {
     /// Build the `Agent` for a team member from this (lead or
     /// member) agent as the template: subagent caps, the member's
     /// own budget, no spec gate, no critic, team tools on.
+    /// The member's three-pillars provisioning is assembled here
+    /// on its first build (spawn) and stored on the team record;
+    /// every build (spawn and resume alike) renders it compactly
+    /// into the member's system prompt.
     fn build_member_agent(
         &self,
         team: &Arc<Team>,
@@ -1763,7 +1871,7 @@ impl Agent {
         if let Some(wt) = &worktree {
             tool_ctx.cwd = wt.clone();
         }
-        Agent {
+        let mut agent = Agent {
             provider,
             model,
             tools: self.tools.clone(),
@@ -1780,7 +1888,29 @@ impl Agent {
             hooks: self.hooks.clone(),
             team: Some(team.clone()),
             team_link: None,
+        };
+        // Three-pillars provisioning (access / knowledge / tools):
+        // assembled once, at spawn, from the member exactly as
+        // built — its real tool list, its real workspace, the
+        // recall for its spawn task — stored on the team record
+        // and rendered compactly into its system prompt, so the
+        // agent itself can see its scope, its branch, and what
+        // knowledge it was handed. A resume reuses the spawn-time
+        // record (it describes what the agent was given when it
+        // joined the team).
+        if team.provisioning(name).is_none() {
+            let task = team.spawn_task(name).unwrap_or_default();
+            let memories = recall_memory_refs(&task);
+            let prov = assemble_provisioning(&agent, team, name, memories);
+            team.set_provisioning(name, prov);
         }
+        if let Some(prov) = team.provisioning(name) {
+            if let Some(sp) = &mut agent.config.system_prompt {
+                sp.push_str("\n\n");
+                sp.push_str(&prov.render_compact(PROVISIONING_RENDER_MAX));
+            }
+        }
+        agent
     }
 
     /// Launch a run for a registered agent on the given provider:
@@ -3788,6 +3918,137 @@ mod tests {
             err.to_string().contains("exhausted its token budget"),
             "{err}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn provisioning_assembled_at_spawn_with_all_three_pillars() {
+        let (team, dir) = team_in_temp("prov", team_settings());
+        team.bb_write("lead", "seed-finding", "context that exists before spawn")
+            .unwrap();
+        // One shared queue: the lead never runs here (team_spawn is
+        // called directly), so the single step is alice's whole run.
+        let fake = Arc::new(FakeProvider::new(vec![text_step("alice done")]));
+        let provider: Arc<dyn Provider> = fake.clone();
+        let mut lead = Agent::new(
+            provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        lead.config.skills_available = vec!["release-check".to_string()];
+        lead.tool_ctx = crate::tools::ToolContext {
+            cwd: dir.clone(),
+            bash_timeout_secs: 120,
+        };
+        lead.team = Some(team.clone());
+        // A task with no token overlap with any plausible memory
+        // record: recall deterministically returns nothing, so the
+        // record must carry an explicit empty memories list.
+        lead.team_spawn(
+            &team,
+            Some("alice".into()),
+            "researcher",
+            "zqx jkv wuzzle",
+            None,
+        )
+        .unwrap();
+        let snap = team.wait_idle("alice").await.unwrap();
+        let prov = snap
+            .provisioning
+            .expect("provisioning assembled at spawn and persisted on the snapshot");
+        // ACCESS: real allowlist, the registry's human-only list,
+        // the shared workspace (temp dir is not a git repo), and
+        // the member's budgets.
+        assert!(prov.access.tools_allowed.iter().any(|t| t == "bash"), "{prov:?}");
+        assert!(prov.access.tools_allowed.iter().any(|t| t == "team"), "{prov:?}");
+        assert!(prov.access.tools_allowed.iter().any(|t| t == "context"), "{prov:?}");
+        assert!(prov.access.human_only.iter().any(|p| p == "git push"), "{prov:?}");
+        assert!(!prov.access.isolated, "{prov:?}");
+        assert_eq!(prov.access.workspace, dir.display().to_string(), "{prov:?}");
+        assert_eq!(prov.access.token_budget, None, "{prov:?}");
+        assert_eq!(
+            prov.access.max_steps,
+            AgentConfig::default().subagent_max_steps,
+            "{prov:?}"
+        );
+        // KNOWLEDGE: empty recall is an explicit empty list; the
+        // pre-seeded blackboard key and the configured skills are
+        // recorded.
+        assert!(prov.knowledge.memories.is_empty(), "{prov:?}");
+        assert_eq!(
+            prov.knowledge.blackboard_keys,
+            vec!["seed-finding".to_string()],
+            "{prov:?}"
+        );
+        assert_eq!(prov.knowledge.skills, vec!["release-check".to_string()], "{prov:?}");
+        // TOOLS: 7 built-ins + team/context harness tools, no MCP,
+        // no skill tool in this registry.
+        assert_eq!(prov.tools.builtin_count, 7, "{prov:?}");
+        assert_eq!(prov.tools.mcp_count, 0, "{prov:?}");
+        assert_eq!(prov.tools.harness_count, 2, "{prov:?}");
+        assert!(!prov.tools.skill_tool, "{prov:?}");
+        assert_eq!(prov.tools.names.len(), 9, "{prov:?}");
+        // The spawn emitted a team_provision trace event.
+        let span = team.collect_span().expect("team span collected");
+        let span_json = serde_json::to_string(&span).unwrap();
+        assert!(span_json.contains("team_provision"), "{span_json}");
+        assert!(span_json.contains("seed-finding"), "{span_json}");
+        // Prompt injection: alice's first (only) request carries
+        // the compact rendering, bounded by the render cap.
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let system = calls[0].system.clone().unwrap_or_default();
+        let idx = system
+            .find("[provisioning")
+            .expect("provisioning rendering injected into the member's system prompt");
+        assert!(system.contains("none recalled for this task"), "{system}");
+        assert!(system.contains("shared directory"), "{system}");
+        assert!(
+            system.len() - idx <= PROVISIONING_RENDER_MAX + 8,
+            "rendering must stay bounded: {} chars",
+            system.len() - idx
+        );
+        drop(calls);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn assemble_provisioning_records_the_recall_it_is_given() {
+        let (team, dir) = team_in_temp("prov2", team_settings());
+        team.register("carol", "researcher", "fake", "fake-1", None, "some task")
+            .unwrap();
+        let member = Agent::new(
+            Arc::new(FakeProvider::new(vec![])) as Arc<dyn Provider>,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        let prov = assemble_provisioning(
+            &member,
+            &team,
+            "carol",
+            vec![crate::team::MemoryRef {
+                id: "mem-42".into(),
+                title: "the parser failed on empty input".into(),
+            }],
+        );
+        assert_eq!(prov.knowledge.memories.len(), 1);
+        assert_eq!(prov.knowledge.memories[0].id, "mem-42");
+        assert_eq!(
+            prov.knowledge.memories[0].title,
+            "the parser failed on empty input"
+        );
+        // A plain agent (no team attached) offers the 7 built-ins
+        // plus the `task` delegation tool (subagents on by
+        // default): no MCP, no skill tool.
+        assert_eq!(prov.tools.builtin_count, 7);
+        assert_eq!(prov.tools.harness_count, 1);
+        assert!(prov.tools.names.iter().any(|n| n == "task"));
+        assert_eq!(prov.tools.mcp_count, 0);
+        // And the empty case stays an explicit empty list.
+        let prov = assemble_provisioning(&member, &team, "carol", Vec::new());
+        assert!(prov.knowledge.memories.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

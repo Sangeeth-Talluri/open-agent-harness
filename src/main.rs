@@ -119,6 +119,10 @@ enum Command {
         /// Remove finished agents' worktrees for the session.
         #[arg(long)]
         clean: bool,
+        /// Show one agent's three-pillars provisioning record
+        /// (access / knowledge / tools) instead of the roster.
+        #[arg(long)]
+        provision: Option<String>,
     },
 }
 
@@ -488,6 +492,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     // warns and is skipped; discovery never fails the run.
     let skills_settings = cfg.skills_settings();
     let mut skills_prompt: Option<String> = None;
+    let mut skills_available: Vec<String> = Vec::new();
     if skills_settings.enabled {
         let project_root = args
             .cwd
@@ -512,6 +517,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
                     .join(", ")
             );
             skills_prompt = Some(SkillCatalog::listing(&effective));
+            skills_available = effective.iter().map(|s| s.name.clone()).collect();
             registry.register_external(Box::new(SkillTool::new(effective)));
         }
     }
@@ -597,6 +603,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         agent_config.require_spec = true;
     }
     agent_config.skills_prompt = skills_prompt;
+    agent_config.skills_available = skills_available;
     if let Some(m) = &cfg.models {
         agent_config.escalate_after_failures = m.escalate_after_failures.unwrap_or(0);
     }
@@ -1008,7 +1015,11 @@ fn resolve_session_path(session: Option<PathBuf>) -> Result<PathBuf> {
 /// Read-only — no model calls, nothing is resumed or mutated.
 /// With `--clean`: remove finished agents' git worktrees
 /// (see `team::clean_worktrees` for the refusal/branch rules).
-fn cmd_agents(session: Option<PathBuf>, clean: bool) -> Result<i32> {
+fn cmd_agents(
+    session: Option<PathBuf>,
+    clean: bool,
+    provision: Option<String>,
+) -> Result<i32> {
     let session_path = resolve_session_path(session)?;
     let team_dir = open_agent_harness::team::team_dir_for_session(&session_path);
     if !team_dir.join("team.json").exists() {
@@ -1025,6 +1036,23 @@ fn cmd_agents(session: Option<PathBuf>, clean: bool) -> Result<i32> {
         return Ok(0);
     }
     let files = open_agent_harness::team::load_team_files(&team_dir)?;
+    if let Some(name) = &provision {
+        let Some(agent) = files.agents.iter().find(|a| &a.name == name) else {
+            println!("no team agent named '{name}' in session {}", files.session_id);
+            return Ok(0);
+        };
+        match &agent.provisioning {
+            Some(p) => {
+                println!("provisioning for '{name}' (session {}):", files.session_id);
+                print!("{}", p.render_full());
+                println!();
+            }
+            None => println!(
+                "no provisioning recorded for '{name}' (the agent was registered before provisioning existed, or its record is incomplete)"
+            ),
+        }
+        return Ok(0);
+    }
     println!("session: {}", session_path.display());
     println!(
         "{}",
@@ -1233,8 +1261,24 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                         continue;
                     };
                     match cmd {
-                        open_agent_harness::team::ChatCommand::Agents => {
-                            eprintln!("[oah] {}", team.roster_text());
+                        open_agent_harness::team::ChatCommand::Agents(name) => {
+                            match name {
+                                None => eprintln!("[oah] {}", team.roster_text()),
+                                Some(n) => match team.snapshot(&n) {
+                                    Some(snap) => match &snap.provisioning {
+                                        Some(p) => eprintln!(
+                                            "[oah] provisioning for {n}:\n{}",
+                                            p.render_full()
+                                        ),
+                                        None => eprintln!(
+                                            "[oah] {n}: no provisioning recorded for this agent"
+                                        ),
+                                    },
+                                    None => eprintln!(
+                                        "[oah] /agents: no team agent named '{n}' (see /agents)"
+                                    ),
+                                },
+                            }
                         }
                         open_agent_harness::team::ChatCommand::Board => {
                             eprintln!("[oah] {}", team.board_text());
@@ -1410,23 +1454,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     // written or graded, so the exported trace and the eval see
     // the whole team's work.
     if let Some(team) = &team {
-        team.wait_all_idle().await;
-        if let Some(span) = team.collect_span() {
-            outcome.trace.spans.push(span);
-        }
-        let entries = team.collect_entries();
-        if !entries.is_empty() {
-            for e in entries {
-                outcome.spend_ledger.record(e);
-            }
-            let (u, c) = outcome.spend_ledger.totals();
-            outcome.usage = u;
-            outcome.cost_usd = c;
-            if c.is_none() {
-                outcome.trace.meta["cost_unknown"] = json!(true);
-            }
-        }
-        outcome.trace.meta["team"] = team.meta_json();
+        rollup_team_outcome(team, &mut outcome).await;
     }
     let tp = trace_path(&args)?;
     std::fs::write(&tp, outcome.trace.to_json())?;
@@ -1493,6 +1521,33 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             _ => 2,
         }
     })
+}
+
+/// Agent teams: wait for a run's team to go idle, then roll the
+/// members' traces and spend into the run's outcome (shared by
+/// `oah run` and each `oah loop` cycle — a cycle is a normal run,
+/// and its team behaves exactly as a normal run's does).
+async fn rollup_team_outcome(
+    team: &Arc<open_agent_harness::team::Team>,
+    outcome: &mut open_agent_harness::agent::RunOutcome,
+) {
+    team.wait_all_idle().await;
+    if let Some(span) = team.collect_span() {
+        outcome.trace.spans.push(span);
+    }
+    let entries = team.collect_entries();
+    if !entries.is_empty() {
+        for e in entries {
+            outcome.spend_ledger.record(e);
+        }
+        let (u, c) = outcome.spend_ledger.totals();
+        outcome.usage = u;
+        outcome.cost_usd = c;
+        if c.is_none() {
+            outcome.trace.meta["cost_unknown"] = json!(true);
+        }
+    }
+    outcome.trace.meta["team"] = team.meta_json();
 }
 
 // ---------------- orchestrate ----------------
@@ -3146,7 +3201,11 @@ async fn main() {
         Command::Skills { action } => match action {
             SkillsAction::List => cmd_skills_list(),
         },
-        Command::Agents { session, clean } => cmd_agents(session, clean),
+        Command::Agents {
+            session,
+            clean,
+            provision,
+        } => cmd_agents(session, clean, provision),
     };
     match result {
         Ok(code) => std::process::exit(code),

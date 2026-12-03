@@ -667,6 +667,12 @@ pub struct ToolRegistry {
     pub human_only: Vec<String>,
     pub gate: Arc<dyn ApprovalGate>,
     pub result_max_chars: usize,
+    /// Names of tools added via `register_external` (MCP tools and
+    /// the `skill` tool, in registration order). Kept so surfaces
+    /// that must describe the registry's composition (e.g. team
+    /// provisioning) can tell built-ins from external tools without
+    /// guessing from names.
+    external_names: Vec<String>,
 }
 
 impl ToolRegistry {
@@ -684,6 +690,7 @@ impl ToolRegistry {
             human_only: default_human_only(),
             gate,
             result_max_chars: 12_000,
+            external_names: Vec::new(),
         }
     }
 
@@ -703,7 +710,15 @@ impl ToolRegistry {
     /// built-in (`execute` finds the first match), so a remote tool
     /// can never override a local one.
     pub fn register_external(&mut self, tool: Box<dyn Tool>) {
+        self.external_names.push(tool.def().name);
         self.tools.push(tool);
+    }
+
+    /// Names of the externally registered tools (MCP + `skill`),
+    /// in registration order. Everything in `defs()` that is not
+    /// listed here is a built-in.
+    pub fn external_names(&self) -> &[String] {
+        &self.external_names
     }
 
     /// Is this call on the human-only list?
