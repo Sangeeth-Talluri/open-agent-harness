@@ -158,6 +158,10 @@ enum Command {
 enum SkillsAction {
     /// List discovered skills (name, description, source path).
     List,
+    /// Lint discovered skills' documents: trigger branches in the
+    /// description, completion criteria in the body, and no
+    /// listing/body duplication (see skills.rs `lint_skill`).
+    Lint,
 }
 
 /// Subcommands for `oah memory`.
@@ -3791,18 +3795,22 @@ fn cmd_learn(show_candidates: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_skills_list() -> Result<i32> {
-    let cfg = open_agent_harness::config::load()?;
-    let settings = cfg.skills_settings();
+fn discover_skill_catalog() -> SkillCatalog {
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let user_skills = open_agent_harness::auth::config_dir()
         .map(|d| d.join("skills"))
         .ok();
-    let catalog = SkillCatalog::discover_all(
+    SkillCatalog::discover_all(
         &project_root,
         user_skills.as_deref(),
         dirs::home_dir().as_deref(),
-    );
+    )
+}
+
+fn cmd_skills_list() -> Result<i32> {
+    let cfg = open_agent_harness::config::load()?;
+    let settings = cfg.skills_settings();
+    let catalog = discover_skill_catalog();
     for w in &catalog.warnings {
         eprintln!("[oah] skills: {w}");
     }
@@ -3818,12 +3826,47 @@ fn cmd_skills_list() -> Result<i32> {
             " (skills disabled in oah.toml)"
         } else if !loadable.iter().any(|l| l.name == s.name) {
             " (not in [skills] allowlist)"
+        } else if s.disable_model_invocation {
+            " (user-invoked: not in the prompt listing; loads when named)"
         } else {
             ""
         };
         println!("{:<24} {}{}", s.name, s.description, marker);
         println!("{:<24} {} [{}]", "", s.path.display(), s.origin.label());
     }
+    Ok(0)
+}
+
+/// `oah skills lint`: the document checks from skills.rs, over
+/// every discovered skill. Advisory only — findings print, the
+/// exit code is 0 unless a skill is malformed (already a
+/// discovery warning, printed above the findings).
+fn cmd_skills_lint() -> Result<i32> {
+    let catalog = discover_skill_catalog();
+    for w in &catalog.warnings {
+        eprintln!("[oah] skills: {w}");
+    }
+    if catalog.skills.is_empty() {
+        println!("no skills discovered — nothing to lint.");
+        return Ok(0);
+    }
+    let mut total = 0usize;
+    for lint in open_agent_harness::skills::lint_catalog(&catalog) {
+        if lint.findings.is_empty() {
+            println!("{}: ok", lint.skill);
+        } else {
+            total += lint.findings.len();
+            println!("{}:", lint.skill);
+            for f in &lint.findings {
+                println!("  - {f}");
+            }
+        }
+    }
+    println!(
+        "skills lint: {} skill(s), {} finding(s) (advisory — lint never blocks a run)",
+        catalog.skills.len(),
+        total
+    );
     Ok(0)
 }
 
@@ -4041,6 +4084,7 @@ async fn main() {
         },
         Command::Skills { action } => match action {
             SkillsAction::List => cmd_skills_list(),
+            SkillsAction::Lint => cmd_skills_lint(),
         },
         Command::Discover { import } => cmd_discover(import),
         Command::Learn { candidates } => cmd_learn(candidates),

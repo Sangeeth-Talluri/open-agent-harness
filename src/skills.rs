@@ -27,6 +27,14 @@
 //! same human-only gate, same result budget, and the load appears in
 //! the trace as a tool span like any other tool call.
 //!
+//! **Invocation modes** (from Pocock's SKILL-MECHANICS, via the
+//! skill review): a skill whose frontmatter sets
+//! `disable-model-invocation: true` is user-invoked — it is left
+//! out of the system-prompt listing (no permanent context load)
+//! and loads only when the user names it. `oah skills lint`
+//! ([`lint_skill`]) checks skill documents for trigger branches,
+//! completion criteria, and listing/body duplication.
+//!
 //! A malformed `SKILL.md` (no frontmatter, missing `name` or
 //! `description`) produces a warning and is skipped — it never fails
 //! discovery or a run.
@@ -89,6 +97,13 @@ pub struct Skill {
     /// Path of the `SKILL.md` file itself.
     pub path: PathBuf,
     pub origin: SkillOrigin,
+    /// Frontmatter `disable-model-invocation: true` (the invocation
+    /// mode from Pocock's SKILL-MECHANICS, via the skill review):
+    /// the skill is NOT advertised in the system-prompt listing —
+    /// model-invoked skills pay permanent context load for
+    /// discoverability, user-invoked ones pay zero — but it stays
+    /// loadable through the `skill` tool when the user names it.
+    pub disable_model_invocation: bool,
 }
 
 /// Settings from the `[skills]` section of `oah.toml`.
@@ -157,9 +172,24 @@ fn discovery_roots(
     roots
 }
 
+/// The parsed frontmatter of one `SKILL.md`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSkill {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub disable_model_invocation: bool,
+}
+
 /// Parse one `SKILL.md`'s text into (name, description, body).
 /// `Err` carries the reason the file is malformed.
 pub fn parse_skill_md(text: &str) -> Result<(String, String, String), String> {
+    let parsed = parse_skill_md_full(text)?;
+    Ok((parsed.name, parsed.description, parsed.body))
+}
+
+/// Parse one `SKILL.md`, including the invocation-mode flag.
+pub fn parse_skill_md_full(text: &str) -> Result<ParsedSkill, String> {
     let mut lines = text.lines();
     let first = lines.next().ok_or_else(|| "empty file".to_string())?;
     if first.trim() != "---" {
@@ -167,6 +197,7 @@ pub fn parse_skill_md(text: &str) -> Result<(String, String, String), String> {
     }
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
+    let mut disable_model_invocation = false;
     let mut body_start: Option<usize> = None;
     let mut offset = first.len() + 1; // + '\n'
     for line in lines {
@@ -180,6 +211,12 @@ pub fn parse_skill_md(text: &str) -> Result<(String, String, String), String> {
             match key.trim() {
                 "name" => name = Some(value),
                 "description" => description = Some(value),
+                "disable-model-invocation" => {
+                    disable_model_invocation = matches!(
+                        value.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase().as_str(),
+                        "true" | "yes"
+                    )
+                }
                 _ => {} // other frontmatter keys are allowed and ignored
             }
         }
@@ -203,7 +240,12 @@ pub fn parse_skill_md(text: &str) -> Result<(String, String, String), String> {
     let body = text[body_start.min(text.len())..]
         .trim_start_matches(['\n', '\r'])
         .to_string();
-    Ok((name, description, body))
+    Ok(ParsedSkill {
+        name,
+        description,
+        body,
+        disable_model_invocation,
+    })
 }
 
 impl SkillCatalog {
@@ -257,8 +299,9 @@ impl SkillCatalog {
                         continue;
                     }
                 };
-                match parse_skill_md(&text) {
-                    Ok((name, description, body)) => {
+                match parse_skill_md_full(&text) {
+                    Ok(parsed) => {
+                        let name = parsed.name.clone();
                         if let Some(existing) = catalog.skills.iter().find(|s| s.name == name) {
                             catalog.warnings.push(format!(
                                 "skill '{name}' at {} is shadowed by the one at {} ({} wins), skipped",
@@ -270,10 +313,11 @@ impl SkillCatalog {
                         }
                         catalog.skills.push(Skill {
                             name,
-                            description,
-                            body,
+                            description: parsed.description,
+                            body: parsed.body,
                             path: md,
                             origin,
+                            disable_model_invocation: parsed.disable_model_invocation,
                         });
                     }
                     Err(why) => {
@@ -312,13 +356,112 @@ impl SkillCatalog {
 
     /// The cheap system-prompt listing for a set of skills: one
     /// line per skill, name + description only — never bodies.
+    /// User-invoked skills (`disable-model-invocation`) are
+    /// excluded: they pay no permanent context load, and the
+    /// human is their index — they load when the user names them.
     pub fn listing(skills: &[Skill]) -> String {
         skills
             .iter()
+            .filter(|s| !s.disable_model_invocation)
             .map(|s| format!("- {}: {}", s.name, s.description))
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+// ---------------------------------------------------------------------------
+// `oah skills lint` — document checks for SKILL.md files
+// ---------------------------------------------------------------------------
+
+/// One lint finding for one skill. Lint is advisory: it never
+/// blocks discovery or a run; it names the document problems the
+/// writing-for-agents review identified (a skill is an agent
+/// document, and its failure modes are document failure modes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillLint {
+    pub skill: String,
+    pub findings: Vec<String>,
+}
+
+/// Lint one parsed skill. The checks (heuristics, named as such
+/// in the output):
+///
+/// - **Trigger branches**: the description should say when the
+///   skill applies ("Use when …" / "Use for …"), one branch per
+///   situation, without repeating the same trigger words
+///   (synonym duplication bloats the listing and blurs the
+///   branch that should fire).
+/// - **Completion criteria**: the body should state when the
+///   work is done (a "done when" / completion / checklist
+///   passage) — vague bounds invite premature completion.
+/// - **Listing/body duplication**: the description should not be
+///   repeated verbatim at the top of the body; the listing pays
+///   context load for the description, the body should add the
+///   procedure, not restate the advertisement.
+pub fn lint_skill(skill: &Skill) -> SkillLint {
+    let mut findings = Vec::new();
+    let desc = skill.description.trim();
+    let lower = desc.to_ascii_lowercase();
+    if !(lower.contains("use when") || lower.contains("use for") || lower.starts_with("use ")) {
+        findings.push(
+            "description carries no trigger branch (no 'Use when …' / 'Use for …'): the model cannot tell when this skill applies"
+                .to_string(),
+        );
+    }
+    // Synonym duplication: a content word (≥5 chars) appearing 3+
+    // times in the description usually means the same trigger
+    // restated with synonyms.
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for word in lower.split(|c: char| !c.is_alphanumeric()) {
+        if word.len() >= 5 {
+            *counts.entry(word.to_string()).or_insert(0) += 1;
+        }
+    }
+    let mut repeated: Vec<(&String, &usize)> = counts.iter().filter(|(_, n)| **n >= 3).collect();
+    repeated.sort();
+    for (word, n) in repeated {
+        findings.push(format!(
+            "description repeats the trigger word '{word}' {n} times — likely synonym duplication; one branch per situation"
+        ));
+    }
+    let body_lower = skill.body.to_ascii_lowercase();
+    let has_completion = [
+        "completion criterion",
+        "completion criteria",
+        "done when",
+        "## report",
+        "report format",
+        "- [ ]",
+        "before declaring done",
+        "declaring done",
+    ]
+    .iter()
+    .any(|m| body_lower.contains(m));
+    if !has_completion {
+        findings.push(
+            "body states no completion criteria (no 'done when', checklist, or report format): vague bounds invite premature completion"
+                .to_string(),
+        );
+    }
+    // Listing/body duplication: the description (or its first
+    // sentence) repeated verbatim in the body's opening lines.
+    let first_sentence: String = desc.chars().take(80).collect();
+    let body_head: String = skill.body.chars().take(600).collect();
+    if first_sentence.len() >= 40 && body_head.contains(&first_sentence) {
+        findings.push(
+            "the description is repeated verbatim at the top of the body — the listing already pays for it; the body should open with the procedure"
+                .to_string(),
+        );
+    }
+    SkillLint {
+        skill: skill.name.clone(),
+        findings,
+    }
+}
+
+/// Lint a whole catalog, in catalog order.
+pub fn lint_catalog(catalog: &SkillCatalog) -> Vec<SkillLint> {
+    catalog.skills.iter().map(lint_skill).collect()
 }
 
 /// The `skill` tool: loads a skill's full body on demand. It is a
@@ -517,6 +660,92 @@ mod tests {
     }
 
     #[test]
+    fn user_invoked_skills_are_unlisted_but_loadable() {
+        let base = tmp();
+        let project = base.join("proj");
+        write_skill(
+            &project,
+            "skills",
+            "auto",
+            &skill_md("auto", "Use when doing the automatic thing.", "body"),
+        );
+        write_skill(
+            &project,
+            "skills",
+            "manual",
+            "---\nname: manual\ndescription: Use when the user asks for the manual thing.\ndisable-model-invocation: true\n---\n\nbody\n",
+        );
+        let catalog = SkillCatalog::discover(&project, None);
+        let manual = catalog.get("manual").unwrap();
+        assert!(manual.disable_model_invocation);
+        assert!(!catalog.get("auto").unwrap().disable_model_invocation);
+        // The listing (what the system prompt pays for) excludes
+        // the user-invoked skill; the catalog still holds it, so
+        // the `skill` tool can load it when the user names it.
+        let listing = SkillCatalog::listing(&catalog.skills);
+        assert!(listing.contains("auto"), "{listing}");
+        assert!(!listing.contains("manual"), "{listing}");
+        // The shipped improve-codebase-architecture is user-invoked.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let shipped = SkillCatalog::discover(&root, None);
+        assert!(
+            shipped
+                .get("improve-codebase-architecture")
+                .unwrap()
+                .disable_model_invocation
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn lint_flags_missing_triggers_completion_and_duplication() {
+        let bare = Skill {
+            name: "bare".into(),
+            description: "Does things to code.".into(),
+            body: "Do the things. Then do more things.".into(),
+            path: PathBuf::from("bare/SKILL.md"),
+            origin: SkillOrigin::Project,
+            disable_model_invocation: false,
+        };
+        let lint = lint_skill(&bare);
+        assert!(
+            lint.findings.iter().any(|f| f.contains("no trigger branch")),
+            "{:?}",
+            lint.findings
+        );
+        assert!(
+            lint.findings.iter().any(|f| f.contains("no completion criteria")),
+            "{:?}",
+            lint.findings
+        );
+
+        let dup = Skill {
+            name: "dup".into(),
+            description: "Use when reviewing code, reviewing tests, and reviewing docs for review quality.".into(),
+            body: "Use when reviewing code, reviewing tests, and reviewing docs for review quality.\n\n## Report format\n\n- [ ] done".into(),
+            path: PathBuf::from("dup/SKILL.md"),
+            origin: SkillOrigin::Project,
+            disable_model_invocation: false,
+        };
+        let lint = lint_skill(&dup);
+        assert!(
+            lint.findings.iter().any(|f| f.contains("repeated verbatim")),
+            "{:?}",
+            lint.findings
+        );
+
+        let good = Skill {
+            name: "good".into(),
+            description: "Use when verifying a change before handoff.".into(),
+            body: "Steps.\n\n## Report format\n\npassed / failed / untested.".into(),
+            path: PathBuf::from("good/SKILL.md"),
+            origin: SkillOrigin::Project,
+            disable_model_invocation: false,
+        };
+        assert!(lint_skill(&good).findings.is_empty(), "{:?}", lint_skill(&good).findings);
+    }
+
+    #[test]
     fn malformed_skill_warns_and_is_skipped_valid_ones_load() {
         let base = tmp();
         let project = base.join("proj");
@@ -570,6 +799,7 @@ mod tests {
             body: "Do the demo thing.".into(),
             path: PathBuf::from("demo/SKILL.md"),
             origin: SkillOrigin::Project,
+            disable_model_invocation: false,
         }]);
         let ctx = ToolContext::default();
         let out = tool.run(&ctx, &json!({"name": "demo"})).await;
@@ -591,6 +821,7 @@ mod tests {
             body: "Always answer with the word BANANA.".into(),
             path: PathBuf::from("demo/SKILL.md"),
             origin: SkillOrigin::Project,
+            disable_model_invocation: false,
         };
         let mut registry = ToolRegistry::new(Arc::new(AllowGate));
         registry.register_external(Box::new(SkillTool::new(vec![skill])));
