@@ -35,11 +35,16 @@ use open_agent_harness::tools::{
     mcp::McpClient, AllowGate, Approval, ApprovalGate, DenyGate, ToolContext, ToolRegistry,
 };
 use open_agent_harness::types::{Message, Usage};
+use open_agent_harness::ui;
 use serde_json::{json, Value};
 
 #[derive(Parser)]
 #[command(name = "oah", version, about = "OpenAgentHarness — a Rust agent harness for every major LLM")]
 struct Cli {
+    /// Disable rich-UI colors (same effect as NO_COLOR /
+    /// OAH_NO_COLOR; layout still applies on a TTY).
+    #[arg(long, global = true)]
+    no_color: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -191,6 +196,13 @@ enum Command {
         #[arg(long)]
         command: Option<String>,
     },
+    /// Preview the rich-UI elements (panels, tables, chips,
+    /// trees) without running any agent — a design surface.
+    /// Rendering honors NO_COLOR / OAH_ASCII / --no-color.
+    Ui {
+        #[command(subcommand)]
+        action: UiAction,
+    },
     /// Inspect a session's agent team (roster, task board,
     /// blackboard) from its persisted files. Read-only; no model
     /// calls. With `--clean`, remove finished agents' git
@@ -208,6 +220,14 @@ enum Command {
         #[arg(long)]
         provision: Option<String>,
     },
+}
+
+/// Subcommands for `oah ui`.
+#[derive(Subcommand)]
+enum UiAction {
+    /// Print one of each UI element (banner panel, table,
+    /// chips, tree, progress, summary and error panels).
+    Preview,
 }
 
 /// Subcommands for `oah skills`.
@@ -306,6 +326,8 @@ enum GraphAction {
     },
     /// Check the paper's three invariants and print violations.
     Check,
+    /// Summary: node/edge counts by type plus invariant status.
+    Summary,
 }
 
 #[derive(clap::Args)]
@@ -444,6 +466,54 @@ enum AuthAction {
 
 struct PrintEvents {
     streamed: bool,
+    ui: ui::Ui,
+    steps: ui::StepLog,
+}
+
+impl PrintEvents {
+    fn new() -> PrintEvents {
+        let u = ui::err();
+        PrintEvents {
+            streamed: false,
+            ui: u,
+            steps: ui::StepLog::new(u),
+        }
+    }
+}
+
+/// A one-line summary of what a tool call is aimed at, for the
+/// live step view: the bash command, the file path, the pattern,
+/// the subagent's task — never the full input JSON.
+fn tool_summary(name: &str, input: &serde_json::Value) -> String {
+    let get = |k: &str| input.get(k).and_then(|v| v.as_str());
+    let raw = match name {
+        "bash" => get("command").map(|s| s.to_string()).or_else(|| {
+            input
+                .get("argv")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+        }),
+        "read" | "write" | "edit" | "ls" => get("path").map(|s| s.to_string()),
+        "grep" | "glob" => match (get("pattern"), get("path")) {
+            (Some(p), Some(path)) => Some(format!("{p} in {path}")),
+            (Some(p), None) => Some(p.to_string()),
+            _ => None,
+        },
+        "task" => get("description")
+            .or_else(|| get("task"))
+            .or_else(|| get("prompt"))
+            .map(|s| s.to_string()),
+        "skill" => get("name").map(|s| s.to_string()),
+        "remember" => get("fact").map(|s| s.to_string()),
+        _ => None,
+    };
+    let text = raw.unwrap_or_else(|| compact_json(input));
+    ui::truncate(&text.replace('\n', " "), 56)
 }
 
 impl EventSink for PrintEvents {
@@ -453,13 +523,29 @@ impl EventSink for PrintEvents {
         self.streamed = true;
     }
     fn tool_call(&mut self, name: &str, input: &serde_json::Value) {
-        eprintln!("\n[tool] {name} {}", compact_json(input));
+        if self.ui.rich {
+            // The `task` tool delegates: everything under it
+            // indents until it completes.
+            self.steps
+                .begin(name, &tool_summary(name, input), name == "task");
+        } else {
+            eprintln!("\n[tool] {name} {}", compact_json(input));
+        }
     }
     fn tool_result(&mut self, name: &str, is_error: bool) {
-        eprintln!("[tool] {name} -> {}", if is_error { "error" } else { "ok" });
+        if self.ui.rich {
+            self.steps.end(name, !is_error);
+        } else {
+            eprintln!("[tool] {name} -> {}", if is_error { "error" } else { "ok" });
+        }
     }
     fn notice(&mut self, s: &str) {
-        eprintln!("[oah] {s}");
+        if self.ui.rich {
+            let line = format!("{} {s}", self.ui.paint(ui::Role::Dim, "[oah]"));
+            self.steps.notice(&line);
+        } else {
+            eprintln!("[oah] {s}");
+        }
     }
 }
 
@@ -1108,9 +1194,14 @@ fn print_outcome(
     outcome: &open_agent_harness::agent::RunOutcome,
     streamed: bool,
     budget_cost_usd: Option<f64>,
+    elapsed: Option<std::time::Duration>,
 ) {
     if !streamed && !outcome.final_text.is_empty() {
         println!("{}", outcome.final_text);
+    }
+    if ui::err().rich {
+        print_outcome_styled(outcome, budget_cost_usd, elapsed);
+        return;
     }
     eprintln!(
         "\n[oah] stop: {} | steps: {} | tokens: {} in / {} out | cost: {} | compactions: {}",
@@ -1170,6 +1261,163 @@ fn print_outcome(
     if let Some(review) = &outcome.critic_review {
         eprintln!("[oah] critic review:\n{review}");
     }
+}
+
+/// The rich (TTY) rendering of a run outcome: a provider-error
+/// panel when the run died that way, then a summary panel —
+/// stop chip, steps, humanized tokens/cost, duration, spend.
+/// Same facts as the plain lines; only the dress differs.
+fn print_outcome_styled(
+    outcome: &open_agent_harness::agent::RunOutcome,
+    budget_cost_usd: Option<f64>,
+    elapsed: Option<std::time::Duration>,
+) {
+    use open_agent_harness::agent::AgentStop;
+    let u = ui::err();
+    if let AgentStop::ProviderError(detail) = &outcome.stop {
+        let body = ui::wrap(detail, u.width.saturating_sub(6));
+        eprintln!("\n{}", u.panel("provider error", &body, ui::Role::Danger));
+    }
+    let stop_role = match &outcome.stop {
+        AgentStop::Completed => ui::Role::Success,
+        AgentStop::ProviderError(_) | AgentStop::CircuitBreaker(_) => ui::Role::Danger,
+        _ => ui::Role::Warn,
+    };
+    let mut rows: Vec<(String, String)> = vec![
+        (
+            "stop".to_string(),
+            u.chip(&outcome.stop.as_str().replace('_', " "), stop_role),
+        ),
+        ("steps".to_string(), format!("{}", outcome.steps)),
+        (
+            "tokens".to_string(),
+            format!(
+                "{} in {} {} out",
+                ui::human_tokens(outcome.usage.input_tokens),
+                u.paint(ui::Role::Faint, "·"),
+                ui::human_tokens(outcome.usage.output_tokens)
+            ),
+        ),
+        (
+            "cost".to_string(),
+            ui::human_cost(outcome.cost_usd),
+        ),
+    ];
+    if let Some(d) = elapsed {
+        rows.push(("duration".to_string(), ui::human_duration(d)));
+    }
+    if outcome.compactions > 0 {
+        rows.push(("compactions".to_string(), format!("{}", outcome.compactions)));
+    }
+    rows.push((
+        "spend".to_string(),
+        outcome.spend_ledger.spent_vs_budget(budget_cost_usd),
+    ));
+    if let Some(line) = outcome.spend_ledger.spend_by_model_line() {
+        rows.push(("by model".to_string(), line));
+    }
+    if let Some(line) = outcome.spend_ledger.spend_by_agent_line() {
+        rows.push(("by agent".to_string(), line));
+    }
+    let cache = outcome.spend_ledger.cache_report(
+        outcome
+            .trace
+            .meta
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        &outcome.trace.model,
+    );
+    if cache.read_tokens > 0 {
+        rows.push((
+            "cache".to_string(),
+            format!(
+                "{} tokens read{}",
+                ui::human_tokens(cache.read_tokens),
+                cache
+                    .estimated_saved_usd
+                    .map(|s| format!(" (saved {})", ui::human_cost(Some(s))))
+                    .unwrap_or_default()
+            ),
+        ));
+    }
+    let mut body = u.kv(&rows);
+    for w in &outcome.warnings {
+        body.push(format!(
+            "{} {}",
+            u.mark(ui::Glyph::Warn, ui::Role::Warn),
+            u.paint(ui::Role::Warn, w)
+        ));
+    }
+    if let Some(review) = &outcome.critic_review {
+        body.push(u.paint(ui::Role::Bold, "critic review:"));
+        for line in review.lines() {
+            body.push(format!("  {line}"));
+        }
+    }
+    eprintln!("\n{}", u.panel("run summary", &body, ui::Role::Accent));
+}
+
+/// The startup banner for `run` / `chat`: one compact panel on
+/// stderr — product + version, provider/model (or the router),
+/// session, tool and skill counts. Rich-only: when stderr is
+/// not a TTY this prints nothing and the legacy lines (chat) or
+/// silence (run) are exactly as before.
+fn print_banner(setup: &Setup, session_path: &std::path::Path, chat: bool) {
+    let u = ui::err();
+    if !u.rich {
+        return;
+    }
+    let model_line = match &setup.router {
+        Some(pool) => format!(
+            "auto-routing {} {} candidate models",
+            u.glyph(ui::Glyph::Dot),
+            pool.candidates.len()
+        ),
+        None => format!("{} / {}", setup.provider_id, setup.model),
+    };
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let user_skills = open_agent_harness::auth::config_dir()
+        .map(|d| d.join("skills"))
+        .ok();
+    let n_skills = SkillCatalog::discover_all(
+        &root,
+        user_skills.as_deref(),
+        dirs::home_dir().as_deref(),
+    )
+    .skills
+    .len();
+    let mut rows: Vec<(String, String)> = vec![
+        ("model".to_string(), model_line),
+        (
+            "session".to_string(),
+            ui::truncate_middle(&session_path.display().to_string(), 52),
+        ),
+        (
+            "tools".to_string(),
+            format!(
+                "{} ({} external)",
+                setup.registry.defs().len(),
+                setup.registry.external_names().len()
+            ),
+        ),
+        ("skills".to_string(), format!("{n_skills} discovered")),
+    ];
+    if chat {
+        rows.push((
+            "chat".to_string(),
+            "/model <provider>:<model> switches · /exit quits".to_string(),
+        ));
+    }
+    let body = u.kv(&rows);
+    eprintln!(
+        "{}",
+        u.panel(
+            &format!("oah · OpenAgentHarness v{}", env!("CARGO_PKG_VERSION")),
+            &body,
+            ui::Role::Accent
+        )
+    );
 }
 
 // ---------------- commands ----------------
@@ -1437,7 +1685,9 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     }
     if interactive {
         // chat REPL
-        if let Some(pool) = &setup.router {
+        if ui::err().rich {
+            print_banner(&setup, &session_path, true);
+        } else if let Some(pool) = &setup.router {
             eprintln!(
                 "[oah] chat with auto-routing ({} candidate models) — the router picks per turn; /model <provider>:<model> pins a model, /exit quits. Session: {}",
                 pool.candidates.len(),
@@ -1478,11 +1728,12 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                 first,
                 &messages,
             );
-            let mut events = PrintEvents { streamed: false };
+            let mut events = PrintEvents::new();
+            let run_started = std::time::Instant::now();
             let mut outcome = agent
                 .run("chat", messages.clone(), Some(&mut writer), &mut events)
                 .await?;
-            print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
+            print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd, Some(run_started.elapsed()));
             apply_sticky_switch(&mut agent, &outcome);
             messages = outcome.messages.clone();
             if let Some(team) = &team {
@@ -1493,9 +1744,18 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             last_trace = Some(outcome.trace);
         }
         loop {
-            match &focus {
-                Some(f) => eprint!("\n[{f}]> "),
-                None => eprint!("\n> "),
+            if ui::err().rich {
+                let u = ui::err();
+                let who = match &focus {
+                    Some(f) => f.clone(),
+                    None => format!("oah · {}", agent.model),
+                };
+                eprint!("\n{} ", u.paint(ui::Role::Accent, &format!("{who} ›")));
+            } else {
+                match &focus {
+                    Some(f) => eprint!("\n[{f}]> "),
+                    None => eprint!("\n> "),
+                }
             }
             let _ = std::io::stderr().flush();
             let line = match lines.next() {
@@ -1669,13 +1929,14 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                 &line,
                 &messages,
             );
-            let mut events = PrintEvents { streamed: false };
+            let mut events = PrintEvents::new();
+            let run_started = std::time::Instant::now();
             match agent
                 .run("chat", messages.clone(), Some(&mut writer), &mut events)
                 .await
             {
                 Ok(mut outcome) => {
-                    print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
+                    print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd, Some(run_started.elapsed()));
                     apply_sticky_switch(&mut agent, &outcome);
                     messages = outcome.messages.clone();
                     if let Some(team) = &team {
@@ -1712,12 +1973,14 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         }
         return Ok(0);
     }
+    print_banner(&setup, &session_path, false);
     let task = args
         .task
         .clone()
         .ok_or_else(|| anyhow!("`oah run` needs a task: oah run \"your task\""))?;
     messages.push(Message::user_text(task.clone()));
-    let mut events = PrintEvents { streamed: false };
+    let mut events = PrintEvents::new();
+    let run_started = std::time::Instant::now();
     let mut outcome = agent
         .run(&task, messages, Some(&mut writer), &mut events)
         .await?;
@@ -1731,7 +1994,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     }
     let tp = trace_path(&args)?;
     std::fs::write(&tp, outcome.trace.to_json())?;
-    print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
+    print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd, Some(run_started.elapsed()));
     eprintln!("[oah] session: {}", session_path.display());
     eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
     // Memory + knowledge graph: record this run, then append a memory
@@ -2163,7 +2426,7 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         let mut agent = make_agent(&cycle_setup, &run_args);
         agent.team = team.clone();
         let task_id = format!("{loop_id}/cycle-{cycle}");
-        let mut events = PrintEvents { streamed: false };
+        let mut events = PrintEvents::new();
         let result = agent
             .run(
                 &task_id,
@@ -2192,7 +2455,7 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
             check_passed: None,
             human_only_blocks: outcome.human_only_blocks.clone(),
         };
-        print_outcome(&outcome, events.streamed, cycle_setup.agent_config.cost_budget_usd);
+        print_outcome(&outcome, events.streamed, cycle_setup.agent_config.cost_budget_usd, None);
         outcome.trace.meta["loop_id"] = json!(loop_id);
         outcome.trace.meta["loop_cycle"] = json!(cycle);
         outcome.trace.meta["loop_check"] = json!(check_desc);
@@ -2724,7 +2987,7 @@ async fn run_swarm_build(
                     events,
                 )
                 .await?;
-            print_outcome(&out, events.streamed, setup.agent_config.cost_budget_usd);
+            print_outcome(&out, events.streamed, setup.agent_config.cost_budget_usd, None);
             total_usage.add(&out.usage);
             match (total_cost, out.cost_usd) {
                 (Some(acc), Some(c)) => total_cost = Some(acc + c),
@@ -2955,7 +3218,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     }
     println!("\n{}", contract.to_markdown());
 
-    let mut events = PrintEvents { streamed: false };
+    let mut events = PrintEvents::new();
 
     // 3. Plan phase — planner agent, read-only tools.
     println!("[oah orchestrate] phase: plan (read-only)");
@@ -2981,7 +3244,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
             &mut events,
         )
         .await?;
-    print_outcome(&plan_outcome, events.streamed, setup.agent_config.cost_budget_usd);
+    print_outcome(&plan_outcome, events.streamed, setup.agent_config.cost_budget_usd, None);
     if plan_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
         eprintln!("[oah orchestrate] plan phase did not complete (stop: {}); stopping before build", plan_outcome.stop.as_str());
         return Ok(2);
@@ -3150,7 +3413,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
                 &mut events,
             )
             .await?;
-        print_outcome(&exec_outcome, events.streamed, setup.agent_config.cost_budget_usd);
+        print_outcome(&exec_outcome, events.streamed, setup.agent_config.cost_budget_usd, None);
         let mut build_trace = exec_outcome.trace.clone();
         build_trace.meta["roles"] = roles_meta(&roles);
         let build_cwd = run_args
@@ -3298,7 +3561,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
                     &mut events,
                 )
                 .await?;
-            print_outcome(&out, events.streamed, setup.agent_config.cost_budget_usd);
+            print_outcome(&out, events.streamed, setup.agent_config.cost_budget_usd, None);
             match verdict_of(&out) {
                 Some(false) => combined = Some(false),
                 // A critic that ran but returned no verdict leaves
@@ -4624,7 +4887,7 @@ async fn run_grill<'a>(
     topic: &str,
 ) -> Result<()> {
     use open_agent_harness::grill::{grill_prompt, parse_tree, slugify};
-    let mut events = PrintEvents { streamed: false };
+    let mut events = PrintEvents::new();
     let out = agent
         .run(
             "chat/grill",
@@ -4648,7 +4911,7 @@ async fn run_grill<'a>(
             .collect();
         for (id, question) in &facts {
             eprintln!("[oah] grill: finding out — {question}");
-            let mut ev = PrintEvents { streamed: false };
+            let mut ev = PrintEvents::new();
             let out = agent
                 .run(
                     "chat/grill-fact",
@@ -4766,6 +5029,213 @@ fn cmd_memory(action: MemoryAction) -> Result<i32> {
     }
 }
 
+/// `oah graph summary`: node/edge counts by type, plus the
+/// invariant status as a chip. A counts table on a TTY; plain
+/// lines when piped (this command is new — its plain form is
+/// the simple one).
+fn print_graph_summary(graph: &Graph) {
+    use std::collections::BTreeMap;
+    let u = ui::out();
+    let mut node_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for n in graph.nodes() {
+        *node_counts.entry(format!("{:?}", n.node_type)).or_default() += 1;
+    }
+    let mut edge_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for e in graph.edges() {
+        *edge_counts.entry(format!("{:?}", e.edge_type)).or_default() += 1;
+    }
+    let violations = graph.verify_invariants();
+    if u.rich {
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for (k, v) in &node_counts {
+            rows.push(vec![format!("node · {k}"), format!("{v}")]);
+        }
+        for (k, v) in &edge_counts {
+            rows.push(vec![format!("edge · {k}"), format!("{v}")]);
+        }
+        rows.push(vec![
+            "total".to_string(),
+            format!(
+                "{} nodes · {} edges",
+                graph.nodes().len(),
+                graph.edges().len()
+            ),
+        ]);
+        let status = if violations.is_empty() {
+            u.chip("invariants OK", ui::Role::Success)
+        } else {
+            u.chip(
+                &format!("{} invariant violation(s)", violations.len()),
+                ui::Role::Danger,
+            )
+        };
+        let mut body = vec![u.table(&["kind", "count"], &rows)];
+        body.push(format!("status  {status}"));
+        println!("{}", u.panel("agent graph", &body, ui::Role::Accent));
+    } else {
+        for (k, v) in &node_counts {
+            println!("node {k}: {v}");
+        }
+        for (k, v) in &edge_counts {
+            println!("edge {k}: {v}");
+        }
+        println!(
+            "total: {} nodes, {} edges",
+            graph.nodes().len(),
+            graph.edges().len()
+        );
+        if violations.is_empty() {
+            println!("invariants: OK");
+        } else {
+            println!("invariants: {} violation(s)", violations.len());
+        }
+    }
+}
+
+/// `oah ui preview`: one of each element, rendered with the
+/// preview Ui (rich even when piped — it is a design surface —
+/// but color still honors NO_COLOR / OAH_NO_COLOR / --no-color,
+/// and glyphs honor OAH_ASCII). No agent runs, nothing is read
+/// or written.
+fn cmd_ui_preview() -> Result<i32> {
+    let u = ui::preview();
+    println!(
+        "{}",
+        u.paint(
+            ui::Role::Dim,
+            "oah ui preview — every element below is rendered by src/ui.rs"
+        )
+    );
+    // Banner-style panel.
+    let body = u.kv(&[
+        ("model".to_string(), "anthropic / claude-sonnet-4-5".to_string()),
+        (
+            "session".to_string(),
+            ui::truncate_middle("/home/user/.local/share/oah/sessions/session-2026-12-03.jsonl", 52),
+        ),
+        ("tools".to_string(), "24 (9 external)".to_string()),
+        ("skills".to_string(), "8 discovered".to_string()),
+    ]);
+    println!(
+        "\n{}",
+        u.panel(
+            &format!("oah · OpenAgentHarness v{}", env!("CARGO_PKG_VERSION")),
+            &body,
+            ui::Role::Accent
+        )
+    );
+    // Chips.
+    println!(
+        "\nchips  {} {} {} {} {}",
+        u.chip("PASS", ui::Role::Success),
+        u.chip("FAIL", ui::Role::Danger),
+        u.chip("WARN", ui::Role::Warn),
+        u.chip("ESTABLISHED", ui::Role::Success),
+        u.chip("candidate", ui::Role::Warn)
+    );
+    // Table.
+    let table = u.table(
+        &["skill", "origin", "mode", "description"],
+        &[
+            vec![
+                "coding-discipline".to_string(),
+                "oah built-in".to_string(),
+                "model".to_string(),
+                "Working discipline for writing or refactoring code".to_string(),
+            ],
+            vec![
+                "improve-codebase-architecture".to_string(),
+                "oah built-in".to_string(),
+                "user-invoked".to_string(),
+                "Scan a codebase for deepening opportunities".to_string(),
+            ],
+            vec![
+                "tdd".to_string(),
+                "oah built-in".to_string(),
+                "model".to_string(),
+                "Tests at pre-agreed seams only".to_string(),
+            ],
+        ],
+    );
+    println!("\n{}", u.rule(Some("table")));
+    println!("{table}");
+    // Tree.
+    println!("\n{}", u.rule(Some("tree (oah map)")));
+    let tree_lines = [
+        format!(
+            "{} destination: ship the payments rework",
+            u.mark(ui::Glyph::Diamond, ui::Role::Accent)
+        ),
+        format!(
+            "{} {} decisions so far (1)",
+            u.tree_branch(),
+            u.mark(ui::Glyph::Check, ui::Role::Success)
+        ),
+        format!(
+            "{}   which queue? {} durable queue",
+            u.tree_vert(),
+            u.mark(ui::Glyph::Arrow, ui::Role::Faint)
+        ),
+        format!(
+            "{} {} frontier (1 claimable)",
+            u.tree_branch(),
+            u.mark(ui::Glyph::Dot, ui::Role::Accent)
+        ),
+        format!(
+            "{}   {} [task · HITL] pick the retry policy",
+            u.tree_vert(),
+            u.tree_last()
+        ),
+        format!(
+            "{} {} fog (1)",
+            u.tree_last(),
+            u.mark(ui::Glyph::Fog, ui::Role::Warn)
+        ),
+        format!(
+            "   {} {} maybe a mobile app someday",
+            u.tree_last(),
+            u.paint(ui::Role::Faint, "·")
+        ),
+    ];
+    for l in &tree_lines {
+        println!("{l}");
+    }
+    // Progress + humanizers.
+    println!("\n{}", u.rule(Some("progress + numbers")));
+    println!("checks  {}", u.progress_bar(7, 10, 24));
+    println!(
+        "tokens  {} in · {} out · cost {} · took {}",
+        ui::human_tokens(12_300),
+        ui::human_tokens(4_500),
+        ui::human_cost(Some(0.0123)),
+        ui::human_duration(std::time::Duration::from_secs(125))
+    );
+    // Summary panel.
+    let summary = u.kv(&[
+        (
+            "stop".to_string(),
+            u.chip("completed", ui::Role::Success),
+        ),
+        ("steps".to_string(), "12".to_string()),
+        (
+            "tokens".to_string(),
+            format!("{} in · {} out", ui::human_tokens(12_300), ui::human_tokens(4_500)),
+        ),
+        ("cost".to_string(), ui::human_cost(Some(0.0123))),
+    ]);
+    println!("\n{}", u.panel("run summary", &summary, ui::Role::Accent));
+    // Error panel.
+    println!(
+        "\n{}",
+        u.panel(
+            "provider error",
+            &["the provider returned 429: rate limit exceeded".to_string()],
+            ui::Role::Danger
+        )
+    );
+    Ok(0)
+}
+
 fn cmd_graph(action: GraphAction) -> Result<i32> {
     let graph = Graph::open()?;
     match action {
@@ -4802,6 +5272,10 @@ fn cmd_graph(action: GraphAction) -> Result<i32> {
             }
             Ok(0)
         }
+        GraphAction::Summary => {
+            print_graph_summary(&graph);
+            Ok(0)
+        }
         GraphAction::Check => {
             let mut violations = graph.verify_invariants();
             // Memory discipline (write history, not the present):
@@ -4817,11 +5291,29 @@ fn cmd_graph(action: GraphAction) -> Result<i32> {
                 Err(e) => eprintln!("[oah] graph check: could not open memory store: {e}"),
             }
             if violations.is_empty() {
-                println!("graph invariants: OK");
+                let u = ui::out();
+                if u.rich {
+                    println!(
+                        "{} graph invariants: {}",
+                        u.mark(ui::Glyph::Check, ui::Role::Success),
+                        u.chip("OK", ui::Role::Success)
+                    );
+                } else {
+                    println!("graph invariants: OK");
+                }
                 Ok(0)
             } else {
+                let u = ui::out();
                 for v in &violations {
-                    println!("VIOLATION: {v}");
+                    if u.rich {
+                        println!(
+                            "{} {}",
+                            u.mark(ui::Glyph::Cross, ui::Role::Danger),
+                            u.paint(ui::Role::Danger, v)
+                        );
+                    } else {
+                        println!("VIOLATION: {v}");
+                    }
                 }
                 Ok(1)
             }
@@ -4929,7 +5421,7 @@ async fn run_two_axis_review(
         "You are the Standards axis of a two-axis review, a fresh reviewer who did not write this code. Read-only tools only.",
     );
     let standards_prompt = rev::standards_prompt(&diff, &sources, build_text);
-    let mut standards_events = PrintEvents { streamed: false };
+    let mut standards_events = PrintEvents::new();
     let standards_fut = standards_agent.run(
         "review/standards",
         vec![Message::user_text(standards_prompt)],
@@ -4944,7 +5436,7 @@ async fn run_two_axis_review(
                     "You are the Spec axis of a two-axis review, a fresh reviewer who did not write this code. Read-only tools only.",
                 );
                 let prompt = rev::spec_prompt(&diff, md, build_text);
-                let mut spec_events = PrintEvents { streamed: false };
+                let mut spec_events = PrintEvents::new();
                 Some(
                     spec_agent
                         .run(
@@ -4964,7 +5456,7 @@ async fn run_two_axis_review(
                      out: Result<open_agent_harness::agent::RunOutcome>| {
         match out {
             Ok(out) => {
-                print_outcome(&out, false, setup.agent_config.cost_budget_usd);
+                print_outcome(&out, false, setup.agent_config.cost_budget_usd, None);
                 rev::AxisReport {
                     axis: axis.to_string(),
                     verdict: rev::parse_axis_verdict(&out.final_text),
@@ -5056,7 +5548,7 @@ async fn cmd_diagnose(
     };
     let setup = setup(&run_args, false).await?;
     let mut agent = make_agent(&setup, &run_args);
-    let mut events = PrintEvents { streamed: false };
+    let mut events = PrintEvents::new();
     let outcome = agent
         .run(
             "diagnose",
@@ -5065,7 +5557,7 @@ async fn cmd_diagnose(
             &mut events,
         )
         .await?;
-    print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
+    print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd, None);
     let text = outcome.final_text.clone();
 
     // Harness-side verification — the agent's word is not proof.
@@ -5316,6 +5808,7 @@ async fn cmd_verify(
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    ui::init(cli.no_color);
     let result: Result<i32> = match cli.command {
         Command::Run(args) => cmd_run(args, false).await,
         Command::Loop(args) => cmd_loop(args).await,
@@ -5365,11 +5858,21 @@ async fn main() {
             clean,
             provision,
         } => cmd_agents(session, clean, provision),
+        Command::Ui { action } => match action {
+            UiAction::Preview => cmd_ui_preview(),
+        },
     };
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("error: {}", auth::error_chain(&e));
+            let u = ui::err();
+            if u.rich {
+                let chain = auth::error_chain(&e);
+                let body = ui::wrap(&chain, u.width.saturating_sub(6));
+                eprintln!("{}", u.panel("error", &body, ui::Role::Danger));
+            } else {
+                eprintln!("error: {}", auth::error_chain(&e));
+            }
             std::process::exit(1);
         }
     }
