@@ -97,6 +97,17 @@ pub struct AgentConfig {
     /// records that must name the skills (team provisioning) do
     /// not have to parse the rendered listing.
     pub skills_available: Vec<String>,
+    /// The rendered project-instructions section (AGENTS.md /
+    /// CLAUDE.md / GEMINI.md, from `discover::instructions_section`),
+    /// appended to the system prompt after the skills listing.
+    pub instructions_prompt: Option<String>,
+    /// The instruction file's name (`AGENTS.md`, …), recorded in
+    /// the trace meta as `instructions_file`.
+    pub instructions_source: Option<String>,
+    /// The rendered "Lessons from past runs" section (established
+    /// lessons only, from `lessons::LessonStore`), appended to the
+    /// system prompt after the project instructions.
+    pub lessons_prompt: Option<String>,
     /// When set, only these tool names are offered to the model
     /// (phase tool policy, orchestrator slice). None = all tools.
     pub tool_allowlist: Option<Vec<String>>,
@@ -144,6 +155,9 @@ impl Default for AgentConfig {
             system_prompt: None,
             skills_prompt: None,
             skills_available: Vec::new(),
+            instructions_prompt: None,
+            instructions_source: None,
+            lessons_prompt: None,
             tool_allowlist: None,
             spec: None,
             require_spec: false,
@@ -521,6 +535,12 @@ impl Agent {
                 "Available skills. Each skill is a set of instructions for a kind of task. When a skill matches the task, load its full instructions with the `skill` tool before following it.\n\n{listing}"
             ));
         }
+        if let Some(instructions) = &self.config.instructions_prompt {
+            parts.push(instructions.clone());
+        }
+        if let Some(lessons) = &self.config.lessons_prompt {
+            parts.push(lessons.clone());
+        }
         if parts.is_empty() {
             None
         } else {
@@ -596,6 +616,12 @@ impl Agent {
         builder.trace.meta["single_model"] = json!(self.config.single_model);
         if !model_decisions.is_empty() {
             builder.trace.meta["model_decisions"] = json!(model_decisions);
+        }
+        // Which project instruction file (if any) was loaded into
+        // this run's system prompt — recorded so a graded trace
+        // shows the run's instruction provenance.
+        if let Some(src) = &self.config.instructions_source {
+            builder.trace.meta["instructions_file"] = json!(src);
         }
         let mut total_usage = Usage::default();
         let mut total_cost: Option<f64> = Some(0.0);
