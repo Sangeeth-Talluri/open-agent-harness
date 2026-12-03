@@ -67,6 +67,14 @@ The command prints an authorize URL, you approve in the browser, and
 paste back the code (or the full redirect URL). The harness runs the
 PKCE exchange, stores `access_token` + `refresh_token` + expiry in the
 credential store, and refreshes automatically when a token is expired.
+
+For Anthropic, paste the code exactly as the callback page shows it —
+including the part after the `#`. That second half is the login
+`state`: Anthropic's token endpoint requires it echoed in the
+exchange (which is a JSON POST — the endpoint rejects form-encoded
+bodies), and oah splits and sends it for you. A code copied from an
+earlier login attempt is rejected by oah with an explanation before
+anything is sent, so run the login again and paste the fresh code.
 No client secret is needed for Anthropic/Codex: the client IDs are the
 providers' public first-party CLI client IDs (the same ones their own
 CLIs use), which is exactly what PKCE is designed for.
