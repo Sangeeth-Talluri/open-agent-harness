@@ -114,6 +114,41 @@ fn default_timeout_secs() -> u64 {
     DEFAULT_TIMEOUT_SECS
 }
 
+/// Expand `${VAR}` references in an env value from this process's
+/// environment. Unknown variables expand to the empty string (the
+/// conventional shell behaviour). A `$` not followed by `{`, and an
+/// unterminated `${`, pass through literally. This is what lets
+/// `oah discover --import` write secret values as references:
+/// the literal never lands in `oah.toml`, and the server still
+/// receives the real value at spawn.
+pub fn expand_env_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find('}') {
+            Some(end) => {
+                let name = &after[..end];
+                if name.is_empty() {
+                    out.push_str("${}");
+                } else {
+                    out.push_str(&std::env::var(name).unwrap_or_default());
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                // Unterminated: keep the rest literal.
+                out.push_str("${");
+                rest = after;
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// One MCP server from `oah.toml`. Exactly one transport must be
 /// configured — `command` (stdio) or `url` (streamable HTTP):
 ///
@@ -456,8 +491,20 @@ impl McpClient {
         let server = self.config.name.clone();
         let command = self.config.command.clone().unwrap_or_default();
         let mut cmd = tokio::process::Command::new(&command);
+        // Env values may reference other variables as `${VAR}` —
+        // the shape `oah discover --import` writes for values that
+        // must not be copied literally (secrets stay in the
+        // environment, never in oah.toml). Expand at spawn time
+        // from this process's environment; an unknown variable
+        // expands to empty, the conventional shell behaviour.
+        let expanded_env: std::collections::HashMap<String, String> = self
+            .config
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), expand_env_value(v)))
+            .collect();
         cmd.args(&self.config.args)
-            .envs(&self.config.env)
+            .envs(&expanded_env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1093,6 +1140,23 @@ mod tests {
             bearer_env: None,
             timeout_secs: 30,
         }
+    }
+
+    #[test]
+    fn env_value_expansion() {
+        std::env::set_var("OAH_TEST_EXPAND_ME", "expanded!");
+        assert_eq!(expand_env_value("${OAH_TEST_EXPAND_ME}"), "expanded!");
+        assert_eq!(
+            expand_env_value("pre-${OAH_TEST_EXPAND_ME}-post"),
+            "pre-expanded!-post"
+        );
+        // Unknown variables expand to empty, shell-style.
+        assert_eq!(expand_env_value("${OAH_TEST_NO_SUCH_VAR_XYZ}"), "");
+        // Plain values, bare dollars, and unterminated refs pass through.
+        assert_eq!(expand_env_value("/plain/path"), "/plain/path");
+        assert_eq!(expand_env_value("costs $5"), "costs $5");
+        assert_eq!(expand_env_value("${UNTERMINATED"), "${UNTERMINATED");
+        std::env::remove_var("OAH_TEST_EXPAND_ME");
     }
 
     #[test]
