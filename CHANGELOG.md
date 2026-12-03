@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.2.0 — 2026-12-03
+
+- **Agent Teams** (`[team]`, off by default): named agents with their own
+  model, budgets, and transcripts; a mailbox (note / ask / follow-up /
+  stop) delivered at step boundaries; a shared blackboard and task board;
+  per-agent git worktree isolation on `oah-team/<name>` branches; chat
+  surfaces (`/agents`, `/focus`, `/ask`, `/board`, `/teamstop`) and a
+  read-only `oah agents` CLI.
+- **Three-pillars provisioning**: every team agent spawns with a recorded
+  ACCESS / KNOWLEDGE / TOOLS record, rendered into its own system prompt;
+  inspect with `oah agents --provision <name>`.
+- **`oah loop`**: run → check → fix cycles until a check passes, with
+  max-cycle and total-budget stops and a `--watch-pr` recipe for CI.
+  A cycle blocked on a human-only action stops the loop and says so.
+- **Skills**: general SKILL.md discovery with an on-demand `skill` tool
+  and `oah skills list`.
+- **Model routing + auto-decision router**: `[models]` primary/fallback
+  with failure-triggered switching, and `mode = "router"` — a
+  deterministic task classifier scores catalogue models by fit, price,
+  and context window; `oah route "<task>"` dry-runs the decision.
+- **Orchestrator**: real swarm fan-out (workers + verifiers, verifier
+  BLOCK stops the Ship gate), per-role model pins, optional
+  model-written compaction summaries.
+- **MCP**: streamable-HTTP transport alongside stdio (bearer token from
+  an env var); Playwright MCP wiring documented and verified.
+- **Streaming**: Bedrock Converse (event-stream codec) and OpenAI
+  Responses now stream like the other formats.
+- **Events/hooks**: 10 lifecycle events in every trace; `[[hooks]]`
+  shell commands, with `pre_tool` exit 2 denying the call.
+- **TLS trust**: the shared HTTP client trusts webpki roots ∪ the OS
+  native root store, so SSO / corporate-proxy machines can log in;
+  auth errors print the full cause chain.
+- **Distribution**: release workflow builds Linux, macOS (Apple
+  Silicon + Intel), and Windows binaries on every `v*` tag.
+
 ## 0.1.0 — 2026-11-30
 
 First release.
