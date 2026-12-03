@@ -81,12 +81,38 @@ impl RoleConfig {
     }
 }
 
+/// Per-role model pins from `[orchestrator]` in `oah.toml`. Every
+/// field is optional; an unset role uses the run's default
+/// provider/model, exactly as before pins existed.
+///
+/// Precedence, highest first: **explicit pin > router pick >
+/// primary/default**. (The router does not route `oah orchestrate`
+/// phase agents today — a stated limit — so for orchestrate the
+/// effective order is pin > default; for `oah run` / `oah chat`
+/// there are no role pins and the order is router > primary.)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePins {
+    #[serde(default)]
+    pub planner: Option<RoleConfig>,
+    #[serde(default)]
+    pub executor: Option<RoleConfig>,
+    #[serde(default)]
+    pub verifier: Option<RoleConfig>,
+    #[serde(default)]
+    pub critic: Option<RoleConfig>,
+}
+
 /// The resolved role assignment for one orchestrated run.
 #[derive(Debug, Clone)]
 pub struct ResolvedRoles {
     pub planner: RoleConfig,
     pub executor: RoleConfig,
     pub verifier: RoleConfig,
+    /// The pinned critic, when `[orchestrator] critic` is set. It
+    /// reviews the executor's output (attached to the build-phase
+    /// agent as a blocking critic by the CLI). `None` = no critic
+    /// role configured; behaviour is then exactly as before.
+    pub critic: Option<RoleConfig>,
     /// Non-fatal notes, e.g. that single-model mode downgraded the
     /// verifier to advisory-only.
     pub warnings: Vec<String>,
@@ -131,6 +157,89 @@ pub fn resolve_roles(
         planner: builder.clone(),
         executor: builder,
         verifier: verifier_cfg,
+        critic: None,
+        warnings,
+    })
+}
+
+/// Resolve roles with `[orchestrator]` pins applied.
+///
+/// Each pinned role uses its pin; unpinned roles fall back to the
+/// default provider/model. The cross-family rules are checked
+/// against the *resolved* roles, not the defaults:
+///
+/// - the verifier must differ in family from the **executor**
+///   (the builder whose work it reviews);
+/// - a pinned critic must differ in family from **both** the
+///   executor and the planner.
+///
+/// Violations are errors unless `single_model` explicitly
+/// overrides them, in which case the affected check is
+/// advisory-only and the downgrade is recorded in
+/// [`ResolvedRoles::warnings`]. With no pins at all this reduces
+/// to [`resolve_roles`] with no verifier argument.
+pub fn resolve_roles_pinned(
+    default_provider: &str,
+    default_model: &str,
+    pins: &RolePins,
+    single_model: bool,
+) -> Result<ResolvedRoles> {
+    let default = RoleConfig::new(default_provider, default_model);
+    let planner = pins.planner.clone().unwrap_or_else(|| default.clone());
+    let executor = pins.executor.clone().unwrap_or_else(|| default.clone());
+    let verifier = pins
+        .verifier
+        .clone()
+        .unwrap_or_else(|| default.clone());
+    crate::agent::validate_critic(
+        &executor.provider,
+        &executor.model,
+        &verifier.provider,
+        &verifier.model,
+        single_model,
+    )
+    .map_err(|e| anyhow!("orchestrator verifier: {e}"))?;
+    if let Some(critic) = &pins.critic {
+        crate::agent::validate_critic(
+            &executor.provider,
+            &executor.model,
+            &critic.provider,
+            &critic.model,
+            single_model,
+        )
+        .map_err(|e| anyhow!("orchestrator critic (vs executor): {e}"))?;
+        crate::agent::validate_critic(
+            &planner.provider,
+            &planner.model,
+            &critic.provider,
+            &critic.model,
+            single_model,
+        )
+        .map_err(|e| anyhow!("orchestrator critic (vs planner): {e}"))?;
+    }
+    let mut warnings = Vec::new();
+    if single_model {
+        let fam = |r: &RoleConfig| crate::spec::model_family(&r.provider, &r.model);
+        if fam(&executor) == fam(&verifier) {
+            warnings.push(
+                "single-model mode: verifier shares the executor's model family, so verification is advisory-only, not an independent check."
+                    .to_string(),
+            );
+        }
+        if let Some(critic) = &pins.critic {
+            if fam(critic) == fam(&executor) || fam(critic) == fam(&planner) {
+                warnings.push(
+                    "single-model mode: critic shares a model family with the planner or executor, so the critic is advisory-only, not an independent check."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(ResolvedRoles {
+        planner,
+        executor,
+        verifier,
+        critic: pins.critic.clone(),
         warnings,
     })
 }
@@ -818,6 +927,91 @@ mod tests {
         let roles = resolve_roles("anthropic", "claude-sonnet-4-5", None, true).unwrap();
         assert_eq!(roles.verifier, roles.planner);
         assert!(!roles.warnings.is_empty());
+    }
+
+    #[test]
+    fn pinned_roles_override_defaults() {
+        let pins = RolePins {
+            planner: Some(RoleConfig::new("anthropic", "claude-opus-4-5")),
+            executor: Some(RoleConfig::new("anthropic", "claude-sonnet-4-5")),
+            verifier: Some(RoleConfig::new("openai", "gpt-5")),
+            critic: None,
+        };
+        let roles =
+            resolve_roles_pinned("openai", "gpt-5-mini", &pins, false).unwrap();
+        assert_eq!(roles.planner.model, "claude-opus-4-5");
+        assert_eq!(roles.executor.model, "claude-sonnet-4-5");
+        assert_eq!(roles.verifier.model, "gpt-5");
+        assert!(roles.critic.is_none());
+        assert!(roles.warnings.is_empty());
+
+        // No pins: exactly the old resolve_roles behaviour —
+        // verifier defaults to the builder and is refused without
+        // the single-model override.
+        let pins = RolePins::default();
+        assert!(resolve_roles_pinned("anthropic", "claude-sonnet-4-5", &pins, false).is_err());
+        let roles =
+            resolve_roles_pinned("anthropic", "claude-sonnet-4-5", &pins, true).unwrap();
+        assert_eq!(roles.verifier, roles.executor);
+        assert_eq!(roles.warnings.len(), 1);
+    }
+
+    #[test]
+    fn pinned_verifier_is_checked_against_the_pinned_executor() {
+        // Default is anthropic, but the executor is pinned to
+        // openai — an openai verifier must be refused even though
+        // it differs from the *default* family.
+        let pins = RolePins {
+            planner: None,
+            executor: Some(RoleConfig::new("openai", "gpt-5")),
+            verifier: Some(RoleConfig::new("openai", "gpt-5-mini")),
+            critic: None,
+        };
+        let err = resolve_roles_pinned("anthropic", "claude-sonnet-4-5", &pins, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("verifier"), "{err}");
+        // Under the explicit override it resolves, advisory-only.
+        let roles = resolve_roles_pinned("anthropic", "claude-sonnet-4-5", &pins, true).unwrap();
+        assert!(roles.warnings[0].contains("advisory-only"));
+    }
+
+    #[test]
+    fn pinned_critic_must_differ_from_executor_and_planner() {
+        // Critic matches the PLANNER family (executor differs):
+        // refused — the critic must be independent of both.
+        let pins = RolePins {
+            planner: Some(RoleConfig::new("anthropic", "claude-opus-4-5")),
+            executor: Some(RoleConfig::new("openai", "gpt-5")),
+            verifier: Some(RoleConfig::new("google", "gemini-2.5-pro")),
+            critic: Some(RoleConfig::new("anthropic", "claude-sonnet-4-5")),
+        };
+        let err = resolve_roles_pinned("anthropic", "claude-haiku-4-5", &pins, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("critic"), "{err}");
+        assert!(err.to_string().contains("planner"), "{err}");
+
+        // Critic matches the EXECUTOR family (planner differs):
+        // refused too.
+        let pins = RolePins {
+            critic: Some(RoleConfig::new("openai", "gpt-5-mini")),
+            ..pins.clone()
+        };
+        let err = resolve_roles_pinned("anthropic", "claude-haiku-4-5", &pins, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("critic"), "{err}");
+        assert!(err.to_string().contains("executor"), "{err}");
+
+        // A critic from a third family resolves cleanly and is
+        // carried on the resolved roles.
+        let pins = RolePins {
+            critic: Some(RoleConfig::new("google", "gemini-2.5-pro")),
+            ..pins.clone()
+        };
+        // Verifier must also differ from the executor (openai):
+        // google works for both slots.
+        let roles = resolve_roles_pinned("anthropic", "claude-haiku-4-5", &pins, false).unwrap();
+        assert_eq!(roles.critic.unwrap().model, "gemini-2.5-pro");
+        assert!(roles.warnings.is_empty());
     }
 
     #[test]

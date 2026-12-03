@@ -17,7 +17,7 @@ use open_agent_harness::eval::{eval_span, EvalRunner};
 use open_agent_harness::graph::{extract_from_trace, Edge, EdgeType, Graph, Node, NodeType};
 use open_agent_harness::memory::{MemoryRecord, MemoryStore};
 use open_agent_harness::orchestrator::{
-    can_advance, resolve_roles, BuildContract, Checkpoint, Phase, PhaseEvidence, ToolPolicy,
+    can_advance, BuildContract, Checkpoint, Phase, PhaseEvidence, ToolPolicy,
     ALL_TOOLS, DEMO_SCRIPT_JSON,
 };
 use open_agent_harness::trace::{Span, Trace, TraceBuilder};
@@ -1243,11 +1243,13 @@ fn phase_registry(setup: &Setup, phase: Phase) -> Arc<ToolRegistry> {
     Arc::new(reg)
 }
 
-/// One phase's agent: the shared provider/model, the phase's registry,
-/// and a role system prompt. Read-only phases get no subagents, so the
-/// `task` tool is not offered to them at all. The phase's tool policy
-/// is also applied as a definition allowlist, so the model is only
-/// offered the tools the phase allows.
+/// One phase's agent: the role's provider/model (the shared setup
+/// provider unless a per-role pin overrode it), the phase's
+/// registry, and a role system prompt. Read-only phases get no
+/// subagents, so the `task` tool is not offered to them at all.
+/// The phase's tool policy is also applied as a definition
+/// allowlist, so the model is only offered the tools the phase
+/// allows.
 fn phase_agent(
     setup: &Setup,
     args: &RunArgs,
@@ -1256,6 +1258,8 @@ fn phase_agent(
     system_prompt: String,
     single_model: bool,
     allow_subagents: bool,
+    provider: Arc<dyn Provider>,
+    model: String,
 ) -> Agent {
     let mut cfg = setup.agent_config.clone();
     cfg.system_prompt = Some(system_prompt);
@@ -1267,12 +1271,7 @@ fn phase_agent(
             .map(|s| s.to_string())
             .collect(),
     );
-    let mut agent = Agent::new(
-        setup.provider.clone(),
-        setup.model.clone(),
-        registry,
-        cfg,
-    );
+    let mut agent = Agent::new(provider, model, registry, cfg);
     if let Some(cwd) = &args.cwd {
         agent.tool_ctx = ToolContext {
             cwd: cwd.clone(),
@@ -1281,6 +1280,49 @@ fn phase_agent(
     }
     agent.hooks = setup.hooks.clone();
     agent
+}
+
+/// The resolved roles as trace-meta JSON: which provider/model
+/// served each role, recorded on the build trace so a graded run
+/// shows the assignment it actually ran under.
+fn roles_meta(roles: &open_agent_harness::orchestrator::ResolvedRoles) -> serde_json::Value {
+    let rc = |r: &open_agent_harness::orchestrator::RoleConfig| {
+        serde_json::json!({"provider": r.provider, "model": r.model})
+    };
+    serde_json::json!({
+        "planner": rc(&roles.planner),
+        "executor": rc(&roles.executor),
+        "verifier": rc(&roles.verifier),
+        "critic": roles.critic.as_ref().map(rc),
+    })
+}
+
+/// Build (or fetch from the cache) the provider serving one
+/// orchestrator role. A build failure is a hard error naming the
+/// role — a pinned model that cannot be built must never silently
+/// fall back to the default model.
+async fn build_role_provider(
+    cache: &mut std::collections::HashMap<(String, String), Arc<dyn Provider>>,
+    role: &str,
+    rc: &open_agent_harness::orchestrator::RoleConfig,
+    script: &Option<PathBuf>,
+    cfg_api_key: Option<&str>,
+) -> Result<Arc<dyn Provider>> {
+    let key = (rc.provider.clone(), rc.model.clone());
+    if let Some(p) = cache.get(&key) {
+        return Ok(p.clone());
+    }
+    let built = build_named_provider(&rc.provider, script, cfg_api_key)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "orchestrator role '{role}': could not build provider for {}/{}: {e}",
+                rc.provider,
+                rc.model
+            )
+        })?;
+    cache.insert(key, built.clone());
+    Ok(built)
 }
 
 async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
@@ -1322,16 +1364,84 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     if setup.provider_id == "fake" && !args.single_model {
         eprintln!("[oah orchestrate] note: the scripted fake provider is a single-model demo — the verifier is advisory-only, not independent.");
     }
-    let roles = match resolve_roles(&setup.provider_id, &setup.model, None, single_model) {
+    // Per-role model pins ([orchestrator] in oah.toml). A malformed
+    // pin is a hard config error; a pin whose provider cannot be
+    // built fails startup naming the role (below). Precedence:
+    // explicit pin > router pick > primary/default — the router
+    // does not route orchestrate phase agents today, so a pin is
+    // the only override here.
+    let cfg = open_agent_harness::config::load()?;
+    let pins = match &cfg.orchestrator {
+        Some(section) => section.role_pins()?,
+        None => open_agent_harness::orchestrator::RolePins::default(),
+    };
+    let roles = match open_agent_harness::orchestrator::resolve_roles_pinned(
+        &setup.provider_id,
+        &setup.model,
+        &pins,
+        single_model,
+    ) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[oah orchestrate] WARNING: {e}; proceeding with a same-family verifier (advisory-only)");
-            resolve_roles(&setup.provider_id, &setup.model, None, true)?
+            open_agent_harness::orchestrator::resolve_roles_pinned(
+                &setup.provider_id,
+                &setup.model,
+                &pins,
+                true,
+            )?
         }
     };
     for w in &roles.warnings {
         eprintln!("[oah orchestrate] warning: {w}");
     }
+    // Build each role's provider. Roles on the run's default
+    // provider/model reuse the setup provider; any other pin goes
+    // through the same builder as routing fallbacks, and a build
+    // failure is a hard error naming the role.
+    let mut role_providers: std::collections::HashMap<(String, String), Arc<dyn Provider>> =
+        std::collections::HashMap::new();
+    role_providers.insert(
+        (setup.provider_id.clone(), setup.model.clone()),
+        setup.provider.clone(),
+    );
+    let planner_provider = build_role_provider(
+        &mut role_providers,
+        "planner",
+        &roles.planner,
+        &args.script,
+        cfg.api_key.as_deref(),
+    )
+    .await?;
+    let executor_provider = build_role_provider(
+        &mut role_providers,
+        "executor",
+        &roles.executor,
+        &args.script,
+        cfg.api_key.as_deref(),
+    )
+    .await?;
+    let verifier_provider = build_role_provider(
+        &mut role_providers,
+        "verifier",
+        &roles.verifier,
+        &args.script,
+        cfg.api_key.as_deref(),
+    )
+    .await?;
+    let critic_provider = match &roles.critic {
+        Some(rc) => Some(
+            build_role_provider(
+                &mut role_providers,
+                "critic",
+                rc,
+                &args.script,
+                cfg.api_key.as_deref(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
 
     // Phase plan.
     println!("\n[oah orchestrate] phase plan for: {task}");
@@ -1339,6 +1449,9 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         roles.planner.provider, roles.planner.model,
         roles.executor.provider, roles.executor.model,
         roles.verifier.provider, roles.verifier.model);
+    if let Some(c) = &roles.critic {
+        println!("  critic: {}/{} (reviews the build; a BLOCK stops the run)", c.provider, c.model);
+    }
     for phase in [Phase::Spec, Phase::Plan, Phase::Build, Phase::Test, Phase::Review, Phase::Ship] {
         println!("  {:<6} tools: {}", phase.as_str(), ToolPolicy::allowed_tools(phase).join(", "));
     }
@@ -1356,6 +1469,8 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         "You are the Planner. Read the task and the build contract, inspect the workspace with read-only tools (read, grep, glob, ls), and produce the plan. Do not write or edit files and do not run commands.".to_string(),
         single_model,
         false,
+        planner_provider,
+        roles.planner.model.clone(),
     );
     let plan_outcome = planner
         .run(
@@ -1376,7 +1491,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
 
     // 4. Build phase — executor agent, full tools.
     println!("[oah orchestrate] phase: build");
-    let executor = phase_agent(
+    let mut executor = phase_agent(
         &setup,
         &run_args,
         setup.registry.clone(),
@@ -1384,7 +1499,19 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         "You are the Executor. Carry out the build contract: implement the change, using write/edit/bash as needed. Own the files listed in the contract.".to_string(),
         single_model,
         true,
+        executor_provider,
+        roles.executor.model.clone(),
     );
+    // A pinned critic reviews the executor's output at the end of
+    // the build run; a BLOCK verdict stops the run (CriticBlocked)
+    // before the test phase, like any blocking critic.
+    if let (Some(rc), Some(cp)) = (&roles.critic, &critic_provider) {
+        executor.critic = Some(CriticConfig {
+            provider: cp.clone(),
+            model: rc.model.clone(),
+            blocking: true,
+        });
+    }
     let exec_outcome = executor
         .run(
             "orchestrate/build",
@@ -1399,7 +1526,9 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         .await?;
     print_outcome(&exec_outcome, events.streamed, setup.agent_config.cost_budget_usd);
     let tp = trace_path(&run_args)?;
-    std::fs::write(&tp, exec_outcome.trace.to_json())?;
+    let mut build_trace = exec_outcome.trace.clone();
+    build_trace.meta["roles"] = roles_meta(&roles);
+    std::fs::write(&tp, build_trace.to_json())?;
     eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
     if exec_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
         eprintln!("[oah orchestrate] build phase did not complete (stop: {}); stopping before test", exec_outcome.stop.as_str());
@@ -1411,7 +1540,6 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     // (add [[checks]] to oah.toml to pass it) — except in the
     // scripted-demo mode, where there is nothing real to verify.
     println!("[oah orchestrate] phase: test");
-    let cfg = open_agent_harness::config::load()?;
     let cwd = run_args
         .cwd
         .clone()
@@ -1442,6 +1570,8 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         "You are the Verifier, a fresh reviewer who did not write this code. Read the change and the executor's result, check it against the build contract's proof, and end with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK' with the reason. Read-only tools only.".to_string(),
         single_model,
         false,
+        verifier_provider,
+        roles.verifier.model.clone(),
     );
     let ver_outcome = verifier
         .run(

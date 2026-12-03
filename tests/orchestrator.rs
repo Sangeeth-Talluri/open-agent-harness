@@ -231,3 +231,100 @@ fn single_model_flag_warns_and_runs() {
     assert!(text.contains("advisory-only"), "missing advisory note in:\n{text}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn orchestrate_per_role_pins_run_and_record_roles() {
+    let dir = temp_dir("role-pins");
+    std::fs::write(dir.join("README.md"), "# demo workspace\n").unwrap();
+    std::fs::write(dir.join("contract.md"), CONTRACT_MD).unwrap();
+    // Every pinned role gets a fresh fake provider over this
+    // one-step script, so each phase completes on its first step
+    // and the verifier's text carries the PASS verdict.
+    let script = dir.join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"text": "VERDICT: PASS — checked.", "tool_calls": [], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("oah.toml"),
+        "[orchestrator]\nplanner = \"fake:plan-model\"\nexecutor = \"fake:exec-model\"\nverifier = \"fake:ver-model\"\n",
+    )
+    .unwrap();
+    let trace_out = dir.join("trace.json");
+
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .args([
+            "orchestrate",
+            "Add a health endpoint",
+            "--contract",
+            "contract.md",
+            "--provider",
+            "fake",
+            "--script",
+        ])
+        .arg(&script)
+        .args(["--trace-out"])
+        .arg(&trace_out)
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(out.status.success(), "pinned orchestrate should ship; output:\n{text}");
+    assert!(text.contains("planner fake/plan-model"), "roles line:\n{text}");
+    assert!(text.contains("executor fake/exec-model"), "roles line:\n{text}");
+    assert!(text.contains("verifier fake/ver-model"), "roles line:\n{text}");
+
+    // The build trace names the executor's pinned model and
+    // records the whole role assignment in meta.
+    let trace_text = std::fs::read_to_string(&trace_out).unwrap();
+    let trace: serde_json::Value = serde_json::from_str(&trace_text).unwrap();
+    assert_eq!(trace["model"], "exec-model");
+    assert_eq!(trace["meta"]["roles"]["planner"]["model"], "plan-model");
+    assert_eq!(trace["meta"]["roles"]["executor"]["model"], "exec-model");
+    assert_eq!(trace["meta"]["roles"]["verifier"]["model"], "ver-model");
+    assert_eq!(trace["meta"]["roles"]["critic"], serde_json::Value::Null);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn orchestrate_unbuildable_role_model_fails_startup_naming_role() {
+    let dir = temp_dir("role-bad");
+    std::fs::write(dir.join("README.md"), "# demo workspace\n").unwrap();
+    std::fs::write(dir.join("contract.md"), CONTRACT_MD).unwrap();
+    let script = dir.join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"text": "VERDICT: PASS — checked.", "tool_calls": [], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("oah.toml"),
+        "[orchestrator]\nplanner = \"nope:plan-model\"\n",
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(oah_bin());
+    clean_env(&mut cmd, &dir);
+    let out = cmd
+        .current_dir(&dir)
+        .args([
+            "orchestrate",
+            "Add a health endpoint",
+            "--contract",
+            "contract.md",
+            "--provider",
+            "fake",
+            "--script",
+        ])
+        .arg(&script)
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(!out.status.success(), "unbuildable role must fail; output:\n{text}");
+    assert!(text.contains("planner"), "error must name the role:\n{text}");
+    assert!(text.contains("nope"), "error must name the provider:\n{text}");
+    std::fs::remove_dir_all(&dir).ok();
+}

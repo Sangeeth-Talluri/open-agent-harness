@@ -15,7 +15,7 @@ are mapped in their own rows below.
 
 | Antigravity / orchestrator-prompt concept | Harness implementation |
 |---|---|
-| Planner / Executor / Verifier roles (Opus planner-reviewer + Sonnet executor + different-family verifier in the Claude adaptation) | `src/orchestrator.rs`: `Role` (Planner / Executor / Verifier), `RoleConfig { provider, model }`, `resolve_roles()` mapping each role to a provider/model. `oah orchestrate` runs three agents in sequence: planner → executor → verifier. |
+| Planner / Executor / Verifier roles (Opus planner-reviewer + Sonnet executor + different-family verifier in the Claude adaptation) | `src/orchestrator.rs`: `Role` (Planner / Executor / Verifier), `RoleConfig { provider, model }`, `resolve_roles()` / `resolve_roles_pinned()` mapping each role to a provider/model. `oah orchestrate` runs three agents in sequence: planner → executor → verifier. **Per-role models are configurable** in `[orchestrator]` (`planner` / `executor` / `verifier` / `critic`, each `"<provider>:<model>"`): a pinned role runs on its own provider + model (recorded in the build trace's `meta.roles` and in each phase trace's model); unpinned roles use the run default, exactly as before. The critic pin attaches as a blocking critic to the build phase. Cross-family rules are checked against the *resolved* roles: verifier vs executor, critic vs executor **and** planner. A malformed pin is a hard config error; an unbuildable pin fails startup naming the role — never a silent fall back to the default. Precedence: explicit pin > router pick > primary/default (the router does not route orchestrate phase agents, so for orchestrate: pin > default). |
 | Cross-family verifier (never the same model that wrote the code) | `resolve_roles()` reuses `crate::agent::validate_critic`: verifier family must differ from builder family. Same-family is rejected unless `--single-model` is passed, in which case the verifier is advisory-only, the run prints a visible warning, and `trace.meta.single_model` records it (wired in `Agent::run`). |
 | Build contract (result, inputs, constraints, ownership, proof) | `src/orchestrator.rs`: `BuildContract` (serde). `parse()` reads JSON or short Markdown (`## Result` / `## Inputs` / `## Constraints` / `## Ownership` / `## Proof`); `validate()` fails naming every missing part; `to_markdown()` renders the shared plan file. `oah orchestrate --contract <file>` loads and validates it before any agent runs. |
 | `/swarm` — parallel workers, one verifier per 2–4 workers | `src/orchestrator.rs`: `SwarmPlan { tracks: Vec<Track> }`, `Track { name, task, owned_files, done_criteria }`. `verifier_count()` + `validate()` (error on 0 verifiers) + `ratio_warning()` (warn when workers-per-verifier is outside 2–4). Spawning one subagent per track is still open (see "Still open"): the plan shape and ratio are implemented; the fan-out rides the existing `task` subagent mechanism and is not yet wired into `oah orchestrate`. |
@@ -179,10 +179,6 @@ phase agents are not routed (they run on the configured primary).
   Fan-out (one executor per track, results posted to the shared
   plan) is the next step; file-scoping a track's tools needs a
   further `ToolRegistry` change.
-- **Per-role models in config.** There is no `[orchestrator]`
-  section in `oah.toml` yet; per-role models can only be set by a
-  future flag, not from config. Do not invent model names — the
-  user picks the Layer-1 model first.
 - **Keep-warm enforcement / cache-safe compaction.** `keep_warm` is
   a policy flag plus accounting (`CacheReport`); compaction still
   drops the middle of the message list, which can include cached

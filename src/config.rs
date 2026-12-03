@@ -32,6 +32,7 @@ pub struct Config {
     #[serde(default)]
     pub human_only_extra: Vec<String>,
     pub critic: Option<CriticSection>,
+    pub orchestrator: Option<OrchestratorSection>,
     pub compaction: Option<CompactionSection>,
     pub eval: Option<EvalSection>,
     pub skills: Option<SkillsSection>,
@@ -61,6 +62,60 @@ pub struct Config {
 pub struct McpSection {
     #[serde(default)]
     pub servers: Vec<crate::tools::mcp::McpServerConfig>,
+}
+
+/// Per-role models for `oah orchestrate` (`[orchestrator]`).
+///
+/// ```toml
+/// [orchestrator]
+/// planner  = "anthropic:claude-opus-4-5"
+/// executor = "anthropic:claude-sonnet-4-5"
+/// verifier = "openai:gpt-5"
+/// critic   = "google:gemini-2.5-pro"
+/// ```
+///
+/// Every field is optional and names a `"<provider>:<model>"`.
+/// Roles without a pin use the run's resolved provider/model —
+/// exactly the pre-existing behaviour. Precedence: explicit pin >
+/// router pick > primary/default (the router does not route
+/// orchestrate phase agents today, so for orchestrate the order
+/// is pin > default). A malformed spec is a hard error, and a pin
+/// whose provider cannot be built fails startup naming the role.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrchestratorSection {
+    #[serde(default)]
+    pub planner: Option<String>,
+    #[serde(default)]
+    pub executor: Option<String>,
+    #[serde(default)]
+    pub verifier: Option<String>,
+    #[serde(default)]
+    pub critic: Option<String>,
+}
+
+impl OrchestratorSection {
+    /// Parse the pins. A malformed `"<provider>:<model>"` spec is
+    /// a hard error naming the role — never a silent fall back to
+    /// the default model.
+    pub fn role_pins(&self) -> Result<crate::orchestrator::RolePins> {
+        let parse = |role: &str, spec: &Option<String>| -> Result<Option<crate::orchestrator::RoleConfig>> {
+            match spec {
+                None => Ok(None),
+                Some(s) => {
+                    let (p, m) = parse_model_spec(s).map_err(|e| {
+                        anyhow::anyhow!("[orchestrator] {role}: {e}")
+                    })?;
+                    Ok(Some(crate::orchestrator::RoleConfig::new(p, m)))
+                }
+            }
+        };
+        Ok(crate::orchestrator::RolePins {
+            planner: parse("planner", &self.planner)?,
+            executor: parse("executor", &self.executor)?,
+            verifier: parse("verifier", &self.verifier)?,
+            critic: parse("critic", &self.critic)?,
+        })
+    }
 }
 
 /// Context compaction (`[compaction]`).
@@ -501,6 +556,30 @@ timeout_secs = 5
         let cfg: Config =
             toml::from_str("[models]\nmode = \"router\"\ncandidates = [\"no-colon\"]\n").unwrap();
         assert!(cfg.models.unwrap().pool_specs().is_err());
+    }
+
+    #[test]
+    fn orchestrator_section_parses_role_pins() {
+        let cfg: Config = toml::from_str(
+            "[orchestrator]\nplanner = \"anthropic:claude-opus-4-5\"\nexecutor = \"anthropic:claude-sonnet-4-5\"\nverifier = \"openai:gpt-5\"\ncritic = \"google:gemini-2.5-pro\"\n",
+        )
+        .unwrap();
+        let pins = cfg.orchestrator.unwrap().role_pins().unwrap();
+        assert_eq!(pins.planner.unwrap().model, "claude-opus-4-5");
+        assert_eq!(pins.executor.unwrap().provider, "anthropic");
+        assert_eq!(pins.verifier.unwrap().provider, "openai");
+        assert_eq!(pins.critic.unwrap().model, "gemini-2.5-pro");
+        // Absent section / absent fields: no pins.
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.orchestrator.is_none());
+        let cfg: Config = toml::from_str("[orchestrator]\n").unwrap();
+        let pins = cfg.orchestrator.unwrap().role_pins().unwrap();
+        assert_eq!(pins, crate::orchestrator::RolePins::default());
+        // A malformed spec is a hard error naming the role.
+        let cfg: Config =
+            toml::from_str("[orchestrator]\nverifier = \"no-colon-here\"\n").unwrap();
+        let err = cfg.orchestrator.unwrap().role_pins().unwrap_err();
+        assert!(err.to_string().contains("verifier"), "{err}");
     }
 
     #[test]
