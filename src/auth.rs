@@ -196,6 +196,23 @@ pub struct OAuthConfig {
     pub scopes: &'static str,
     pub redirect_uri: &'static str,
     pub extra_auth_params: &'static [(&'static str, &'static str)],
+    /// Whether the token endpoint expects the authorize-request `state`
+    /// echoed back in the code exchange. Anthropic's does — its
+    /// callback page hands the user a combined `code#state` string and
+    /// the exchange is rejected as an invalid request without the
+    /// state half. Standard OAuth servers (Codex, Google) reject or
+    /// ignore unexpected fields, so they keep the plain RFC shape.
+    pub exchange_includes_state: bool,
+    /// Whether this provider's token endpoint expects a JSON body
+    /// instead of the RFC 6749 form encoding. Anthropic's does: it
+    /// sits behind the JSON-only API infrastructure and rejects a
+    /// form-encoded body with `400 {"error":{"type":
+    /// "invalid_request_error","message":"Invalid request format"}}`
+    /// (observed live, 2026-12-03). Applies to both the code
+    /// exchange and the refresh grant — same endpoint, same parser.
+    /// Codex and Google are standard form endpoints and keep the
+    /// form shape.
+    pub token_request_json: bool,
 }
 
 /// OAuth client configurations for the providers whose ecosystems use
@@ -213,6 +230,8 @@ pub fn oauth_config(provider: &str) -> Option<OAuthConfig> {
             scopes: "org:create_api_key user:profile user:inference",
             redirect_uri: "https://console.anthropic.com/oauth/code/callback",
             extra_auth_params: &[("code", "true")],
+            exchange_includes_state: true,
+            token_request_json: true,
         }),
         // Codex / ChatGPT subscription login.
         "openai-codex" => Some(OAuthConfig {
@@ -226,6 +245,8 @@ pub fn oauth_config(provider: &str) -> Option<OAuthConfig> {
                 ("id_token_add_organizations", "true"),
                 ("codex_cli_simplified_flow", "true"),
             ],
+            exchange_includes_state: false,
+            token_request_json: false,
         }),
         // Google: the user supplies their own OAuth client (Google
         // requires a per-app client), via OAH_GOOGLE_CLIENT_ID /
@@ -244,6 +265,8 @@ pub fn google_oauth_config(client_id: String, client_secret: String) -> OAuthCon
         scopes: "https://www.googleapis.com/auth/generative-language https://www.googleapis.com/auth/cloud-platform",
         redirect_uri: "http://localhost:1455/auth/callback",
         extra_auth_params: &[("access_type", "offline"), ("prompt", "consent")],
+        exchange_includes_state: false,
+        token_request_json: false,
     }
 }
 
@@ -330,10 +353,33 @@ pub fn error_chain(err: &anyhow::Error) -> String {
     out
 }
 
+/// Build a token-endpoint request in the body format the
+/// provider's endpoint parses: a JSON object for Anthropic (whose
+/// endpoint rejects form bodies as "Invalid request format"), the
+/// RFC 6749 form encoding for everyone else. The field set is
+/// identical either way — only the encoding differs.
+fn token_request(
+    client: &reqwest::Client,
+    cfg: &OAuthConfig,
+    fields: &[(&str, &str)],
+) -> reqwest::RequestBuilder {
+    let req = client.post(cfg.token_url);
+    if cfg.token_request_json {
+        let mut map = serde_json::Map::new();
+        for (k, v) in fields {
+            map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+        }
+        req.json(&serde_json::Value::Object(map))
+    } else {
+        req.form(&fields)
+    }
+}
+
 pub async fn exchange_code(
     client: &reqwest::Client,
     cfg: &OAuthConfig,
     code: &str,
+    state: Option<&str>,
     verifier: &str,
 ) -> Result<TokenResponse> {
     let mut form: Vec<(&str, &str)> = vec![
@@ -343,12 +389,19 @@ pub async fn exchange_code(
         ("client_id", cfg.client_id.as_str()),
         ("code_verifier", verifier),
     ];
+    // Anthropic's token endpoint requires the authorize request's
+    // state echoed here (the value after `#` in the pasted
+    // `code#state` string); without it the exchange is rejected as
+    // an invalid request. Other providers keep the RFC shape.
+    if cfg.exchange_includes_state {
+        if let Some(state) = state {
+            form.push(("state", state));
+        }
+    }
     if let Some(secret) = &cfg.client_secret {
         form.push(("client_secret", secret.as_str()));
     }
-    let resp = client
-        .post(cfg.token_url)
-        .form(&form)
+    let resp = token_request(client, cfg, &form)
         .send()
         .await
         .context("OAuth code exchange request failed")?;
@@ -368,9 +421,7 @@ pub async fn refresh_oauth(
     if let Some(secret) = &cfg.client_secret {
         form.push(("client_secret", secret.as_str()));
     }
-    let resp = client
-        .post(cfg.token_url)
-        .form(&form)
+    let resp = token_request(client, cfg, &form)
         .send()
         .await
         .context("OAuth refresh request failed")?;

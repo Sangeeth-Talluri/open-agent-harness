@@ -14,6 +14,7 @@ type Handler = Arc<dyn Fn(&str, &str, &str) -> (String, String) + Send + Sync>;
 struct MockServer {
     base_url: String,
     requests: Arc<Mutex<Vec<(String, String, String)>>>, // method, path, body
+    content_types: Arc<Mutex<Vec<String>>>,              // Content-Type per request
 }
 
 /// Start a mock server. The handler receives (method, path, body) and
@@ -23,6 +24,8 @@ async fn mock_server(handler: Handler) -> MockServer {
     let addr = listener.local_addr().unwrap();
     let requests: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let reqs = requests.clone();
+    let content_types: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ctypes = content_types.clone();
     tokio::spawn(async move {
         loop {
             let (mut socket, _) = match listener.accept().await {
@@ -31,6 +34,7 @@ async fn mock_server(handler: Handler) -> MockServer {
             };
             let handler = handler.clone();
             let reqs = reqs.clone();
+            let ctypes = ctypes.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -73,6 +77,18 @@ async fn mock_server(handler: Handler) -> MockServer {
                 body.truncate(content_length);
                 let body_text = String::from_utf8_lossy(&body).to_string();
                 reqs.lock().unwrap().push((method.clone(), path.clone(), body_text.clone()));
+                let req_content_type = header_text
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-type") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                ctypes.lock().unwrap().push(req_content_type);
                 let (content_type, resp_body) = handler(&method, &path, &body_text);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -87,6 +103,7 @@ async fn mock_server(handler: Handler) -> MockServer {
     MockServer {
         base_url: format!("http://{addr}"),
         requests,
+        content_types,
     }
 }
 
@@ -290,8 +307,13 @@ async fn responses_adapter_roundtrip() {
 #[tokio::test]
 async fn oauth_refresh_against_mock() {
     let handler: Handler = Arc::new(|_m, _p, body| {
-        assert!(body.contains("grant_type=refresh_token"), "body: {body}");
-        assert!(body.contains("refresh_token=RT123"), "body: {body}");
+        // The Anthropic config is used here, so the refresh grant
+        // goes to the same JSON token endpoint as the exchange.
+        let v: Value = serde_json::from_str(body)
+            .unwrap_or_else(|_| panic!("refresh body is not JSON: {body}"));
+        assert_eq!(v["grant_type"], "refresh_token");
+        assert_eq!(v["refresh_token"], "RT123");
+        assert_eq!(v["client_id"], "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
         (
             "application/json".to_string(),
             json!({"access_token": "AT-new", "refresh_token": "RT-new", "expires_in": 3600})
@@ -321,8 +343,22 @@ async fn oauth_exchange_through_shared_http_client() {
     // it proves the request path, not TLS trust — a corporate-proxy
     // CA chain can't be reproduced in a test.)
     let handler: Handler = Arc::new(|_m, _p, body| {
-        assert!(body.contains("grant_type=authorization_code"), "body: {body}");
-        assert!(body.contains("code=CODE42"), "body: {body}");
+        // Anthropic's token endpoint takes a JSON body (a form body
+        // is rejected live as "Invalid request format") — parse the
+        // body as JSON and assert the fields, including the state
+        // echoed from the pasted `code#state` string and the clean
+        // code with no `#` suffix.
+        let v: Value = serde_json::from_str(body)
+            .unwrap_or_else(|_| panic!("exchange body is not JSON: {body}"));
+        assert_eq!(v["grant_type"], "authorization_code");
+        assert_eq!(v["code"], "CODE42");
+        assert_eq!(v["state"], "STATE42");
+        assert_eq!(v["client_id"], "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
+        assert_eq!(
+            v["redirect_uri"],
+            "https://console.anthropic.com/oauth/code/callback"
+        );
+        assert_eq!(v["code_verifier"], "verifier");
         (
             "application/json".to_string(),
             json!({"access_token": "AT-shared", "refresh_token": "RT-shared", "expires_in": 3600})
@@ -333,12 +369,68 @@ async fn oauth_exchange_through_shared_http_client() {
     let mut cfg = auth::oauth_config("anthropic").unwrap();
     cfg.token_url = Box::leak(format!("{}/token", server.base_url).into_boxed_str());
     let client = open_agent_harness::http::client();
-    let tokens = auth::exchange_code(&client, &cfg, "CODE42", "verifier")
+    let tokens = auth::exchange_code(&client, &cfg, "CODE42", Some("STATE42"), "verifier")
         .await
         .unwrap();
     assert_eq!(tokens.access_token, "AT-shared");
+    let cts = server.content_types.lock().unwrap();
+    assert_eq!(cts.len(), 1);
+    assert!(
+        cts[0].contains("application/json"),
+        "content-type: {}",
+        cts[0]
+    );
+    drop(cts);
     // The native-roots loading path is wired into that same client.
     assert!(open_agent_harness::http::native_roots_added() > 0);
+}
+
+#[tokio::test]
+async fn oauth_exchange_omits_state_for_codex_and_google() {
+    // Only Anthropic's flow echoes the state in the exchange. Codex
+    // and Google keep the plain RFC request shape even when the
+    // caller has a state value at hand — no `state` field may leak
+    // into their requests.
+    let handler: Handler = Arc::new(|_m, _p, body| {
+        assert!(body.contains("grant_type=authorization_code"), "body: {body}");
+        assert!(body.contains("code=CODE42"), "body: {body}");
+        assert!(!body.contains("state="), "body: {body}");
+        (
+            "application/json".to_string(),
+            json!({"access_token": "AT-plain", "refresh_token": "RT-plain", "expires_in": 3600})
+                .to_string(),
+        )
+    });
+
+    let server = mock_server(handler.clone()).await;
+    let mut codex_cfg = auth::oauth_config("openai-codex").unwrap();
+    codex_cfg.token_url = Box::leak(format!("{}/token", server.base_url).into_boxed_str());
+    let client = reqwest::Client::new();
+    let tokens = auth::exchange_code(&client, &codex_cfg, "CODE42", Some("STATE42"), "verifier")
+        .await
+        .unwrap();
+    assert_eq!(tokens.access_token, "AT-plain");
+    let cts = server.content_types.lock().unwrap();
+    assert!(
+        cts[0].contains("application/x-www-form-urlencoded"),
+        "content-type: {}",
+        cts[0]
+    );
+    drop(cts);
+
+    let server = mock_server(handler).await;
+    let mut google_cfg = auth::google_oauth_config("cid".into(), "secret".into());
+    google_cfg.token_url = Box::leak(format!("{}/token", server.base_url).into_boxed_str());
+    let tokens = auth::exchange_code(&client, &google_cfg, "CODE42", Some("STATE42"), "verifier")
+        .await
+        .unwrap();
+    assert_eq!(tokens.access_token, "AT-plain");
+    let cts = server.content_types.lock().unwrap();
+    assert!(
+        cts[0].contains("application/x-www-form-urlencoded"),
+        "content-type: {}",
+        cts[0]
+    );
 }
 
 #[tokio::test]

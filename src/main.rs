@@ -3130,20 +3130,26 @@ async fn cmd_login(provider: &str, code_arg: Option<String>) -> Result<()> {
     let state = uuid::Uuid::new_v4().simple().to_string();
     let url = auth::build_authorize_url(&cfg, &challenge, &state);
     println!("Open this URL in your browser and approve access:\n\n{url}\n");
-    let code = if let Some(c) = code_arg {
+    let raw_code = if let Some(c) = code_arg {
         c
     } else {
         eprint!("Paste the authorization code (or the full redirect URL) here: ");
         let _ = std::io::stderr().flush();
         let mut line = String::new();
         std::io::stdin().lock().read_line(&mut line)?;
-        extract_code(line.trim())
+        line
     };
+    // Both the paste prompt and `--code` accept the combined
+    // `code#state` form Anthropic's callback page shows; split it
+    // the same way on either path (the `--code` value used to go to
+    // the exchange verbatim, `#state` and all).
+    let (code, pasted_state) = extract_code(raw_code.trim());
     if code.is_empty() {
         return Err(anyhow!("no code provided"));
     }
+    let exchange_state = resolve_exchange_state(&state, pasted_state.as_deref())?;
     let client = open_agent_harness::http::client();
-    let tokens = auth::exchange_code(&client, &cfg, &code, &verifier)
+    let tokens = auth::exchange_code(&client, &cfg, &code, Some(&exchange_state), &verifier)
         .await
         .map_err(|e| anyhow!("OAuth login failed:\n{}", auth::error_chain(&e)))?;
     let mut stored = tokens.clone().into_stored();
@@ -3166,18 +3172,62 @@ async fn cmd_login(provider: &str, code_arg: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Extract the code from a pasted code, a full redirect URL, or the
-/// `code#state` form Anthropic's callback page shows.
-fn extract_code(pasted: &str) -> String {
-    if let Some(idx) = pasted.find("code=") {
-        let rest = &pasted[idx + 5..];
-        let end = rest.find(|c| c == '&' || c == '#' || c == ' ' || c == '\n').unwrap_or(rest.len());
-        return rest[..end].to_string();
+/// Split a pasted login value into its authorization code and,
+/// when present, the `state` that came back with it. Accepts the
+/// combined `code#state` string Anthropic's callback page shows, a
+/// full redirect URL (`?code=…&state=…`), or a bare code. The state
+/// half is not decoration: Anthropic's token endpoint requires it
+/// echoed in the exchange, so it must survive extraction.
+fn extract_code(pasted: &str) -> (String, Option<String>) {
+    fn param_value(haystack: &str, key: &str) -> Option<String> {
+        let start = haystack.find(key)? + key.len();
+        let rest = &haystack[start..];
+        let end = rest
+            .find(|c| c == '&' || c == '#' || c == ' ' || c == '\n' || c == '\r')
+            .unwrap_or(rest.len());
+        let value = &rest[..end];
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    }
+    fn fragment(pasted: &str) -> Option<String> {
+        let rest = &pasted[pasted.find('#')? + 1..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let value = rest[..end].trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    }
+    if pasted.contains("code=") {
+        let code = param_value(pasted, "code=").unwrap_or_default();
+        let state = param_value(pasted, "state=").or_else(|| fragment(pasted));
+        return (code, state);
     }
     if let Some(idx) = pasted.find('#') {
-        return pasted[..idx].to_string();
+        return (pasted[..idx].to_string(), fragment(pasted));
     }
-    pasted.to_string()
+    (pasted.to_string(), None)
+}
+
+/// Decide which state goes to the token exchange. A state pasted
+/// back with the code must be the one this login attempt generated;
+/// a mismatch means the code came from an earlier attempt's browser
+/// page and the exchange would only fail at the server — reject it
+/// here, with the reason, before any request is made. A bare code
+/// (no pasted state) falls back to the generated state, which is
+/// what the authorize URL carried.
+fn resolve_exchange_state(generated: &str, pasted: Option<&str>) -> Result<String> {
+    match pasted {
+        None => Ok(generated.to_string()),
+        Some(s) if s == generated => Ok(generated.to_string()),
+        Some(_) => Err(anyhow!(
+            "the pasted code belongs to a different login attempt — run the login again and paste the fresh code from the new browser page"
+        )),
+    }
 }
 
 fn account_id_from_id_token(id_token: &str) -> Option<String> {
@@ -3624,5 +3674,66 @@ async fn main() {
             eprintln!("error: {}", auth::error_chain(&e));
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_code_splits_combined_code_state() {
+        // The form Anthropic's callback page shows — the state half
+        // must survive extraction; the exchange needs it.
+        let (code, state) = extract_code("ABC123#STATE42");
+        assert_eq!(code, "ABC123");
+        assert_eq!(state.as_deref(), Some("STATE42"));
+    }
+
+    #[test]
+    fn extract_code_bare_code_has_no_state() {
+        let (code, state) = extract_code("ABC123");
+        assert_eq!(code, "ABC123");
+        assert_eq!(state, None);
+    }
+
+    #[test]
+    fn extract_code_from_full_redirect_url() {
+        let (code, state) = extract_code(
+            "https://console.anthropic.com/oauth/code/callback?code=ABC123&state=STATE42",
+        );
+        assert_eq!(code, "ABC123");
+        assert_eq!(state.as_deref(), Some("STATE42"));
+    }
+
+    #[test]
+    fn extract_code_url_without_state_param() {
+        let (code, state) = extract_code("https://example.com/callback?code=ABC123");
+        assert_eq!(code, "ABC123");
+        assert_eq!(state, None);
+    }
+
+    #[test]
+    fn extract_code_empty_state_suffix_is_none() {
+        let (code, state) = extract_code("ABC123#");
+        assert_eq!(code, "ABC123");
+        assert_eq!(state, None);
+    }
+
+    #[test]
+    fn resolve_exchange_state_accepts_match_and_bare_code() {
+        assert_eq!(resolve_exchange_state("GEN", None).unwrap(), "GEN");
+        assert_eq!(resolve_exchange_state("GEN", Some("GEN")).unwrap(), "GEN");
+    }
+
+    #[test]
+    fn resolve_exchange_state_rejects_stale_code() {
+        // A code#state from an earlier attempt must fail here, with
+        // the explanation, before any exchange request is made.
+        let err = resolve_exchange_state("GEN", Some("OTHER")).unwrap_err();
+        assert!(
+            err.to_string().contains("different login attempt"),
+            "err: {err}"
+        );
     }
 }
