@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.2 — 2026-12-03
+
+- **Fix: Anthropic subscription (OAuth) chat calls.** Requests made
+  with a login token now follow the Claude Code contract the Messages
+  API enforces for subscription auth: the system prompt is sent as an
+  array whose first block is the Claude Code identity line (the
+  harness prompt follows as its own block), `anthropic-beta` carries
+  both `claude-code-20250219` and `oauth-2025-04-20`, the
+  `claude-cli` user-agent and `x-app: cli` headers are sent, and the
+  request URL carries `?beta=true`. API-key requests are unchanged.
+- **Diagnosability:** when a turn stops with `provider_error`, chat
+  and run now print the provider's own error detail under the stop
+  line; provider error bodies are capped at 2,000 characters.
+
 ## 0.2.1 — 2026-12-03
 
 - **Fix: Anthropic OAuth login exchange.** The token exchange now
