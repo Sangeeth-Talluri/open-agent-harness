@@ -189,6 +189,18 @@ impl AgentStop {
             _ => "incomplete",
         }
     }
+    /// The human-readable detail carried by stops that have one —
+    /// the provider's error text, the circuit-breaker trip reason, or
+    /// the critic's block reason. Callers surface this to the user so
+    /// a stop label is never the only explanation.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            AgentStop::CircuitBreaker(s)
+            | AgentStop::CriticBlocked(s)
+            | AgentStop::ProviderError(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 /// One mid-run model switch (routing). Recorded in the session
@@ -2856,6 +2868,24 @@ mod tests {
             "fake-2".to_string(),
         ));
         agent
+    }
+
+    #[tokio::test]
+    async fn provider_error_stop_carries_the_error_detail() {
+        // Routing off: the run stops with ProviderError, and the stop
+        // carries the provider's error text — print_outcome surfaces
+        // it to the user, so it must not be dropped on the way.
+        let agent = fallback_agent(0);
+        let out = agent
+            .run("route-err", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.stop,
+            AgentStop::ProviderError("simulated provider outage".to_string())
+        );
+        assert_eq!(out.stop.detail(), Some("simulated provider outage"));
+        assert_eq!(AgentStop::Completed.detail(), None);
     }
 
     #[tokio::test]

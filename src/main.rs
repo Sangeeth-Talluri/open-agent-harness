@@ -875,6 +875,12 @@ fn print_outcome(
             .unwrap_or_else(|| "unknown".to_string()),
         outcome.compactions,
     );
+    // A provider_error stop must say WHY — the bare label forces the
+    // user to guess. The detail is the provider's own error text
+    // (already body-capped by ensure_success).
+    if let open_agent_harness::agent::AgentStop::ProviderError(detail) = &outcome.stop {
+        eprintln!("[oah] provider error: {detail}");
+    }
     // Token economics: the spent-vs-budget line at the end of every run.
     eprintln!(
         "[oah] spend: {}",
