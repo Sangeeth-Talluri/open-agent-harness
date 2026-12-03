@@ -2,7 +2,7 @@
 //!
 //! Commands: run, chat, auth (login/status/list/logout/set-key),
 //! doctor, verify, models, orchestrate, init, memory, graph,
-//! skills list, mcp serve.
+//! skills list, mcp serve, discover, learn.
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
@@ -15,7 +15,9 @@ use open_agent_harness::agent::{
 };
 use open_agent_harness::eval::{eval_span, EvalRunner};
 use open_agent_harness::graph::{extract_from_trace, Edge, EdgeType, Graph, Node, NodeType};
-use open_agent_harness::memory::{MemoryRecord, MemoryStore};
+use open_agent_harness::discover;
+use open_agent_harness::lessons::LessonStore;
+use open_agent_harness::memory::{MemoryRecord, MemoryStore, RememberTool};
 use open_agent_harness::orchestrator::{
     can_advance, BuildContract, Checkpoint, Phase, PhaseEvidence, ToolPolicy,
     ALL_TOOLS, DEMO_SCRIPT_JSON,
@@ -110,6 +112,27 @@ enum Command {
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
+    },
+    /// Discover the ecosystem: MCP servers, skills, and instruction
+    /// files that other tools (Claude Code, VS Code / Copilot,
+    /// Codex, Cursor) already configured on this machine. Prints a
+    /// report; with --import, appends new MCP servers to
+    /// ./oah.toml. See docs/DISCOVERY.md.
+    Discover {
+        /// Append newly found MCP servers to ./oah.toml (never
+        /// duplicates a configured name, never overwrites; secret
+        /// env values are imported as env-var name references only).
+        #[arg(long)]
+        import: bool,
+    },
+    /// Print the self-improvement lessons learned from past runs
+    /// (established lessons are the ones injected into prompts).
+    Learn {
+        /// Also print candidate lessons — extracted from a run but
+        /// not yet confirmed by a later run. Candidates are never
+        /// injected into prompts.
+        #[arg(long)]
+        candidates: bool,
     },
     /// Inspect a session's agent team (roster, task board,
     /// blackboard) from its persisted files. Read-only; no model
@@ -490,11 +513,31 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     let mut registry = ToolRegistry::new(gate);
     registry.human_only = cfg.human_only_list();
 
+    let project_root = args
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    // Environment discoveries made during setup (configured MCP
+    // servers, discovered skills, the loaded instruction file) are
+    // recorded in the Agent Graph at the end of setup — see
+    // docs/DISCOVERY.md.
+    let mut discovery_records: Vec<discover::DiscoveryRecord> = Vec::new();
+
     // MCP servers (design doc §5): discover each configured server
     // and register its tools through the same registry — same gate,
     // same budgets. Fail closed per server: a broken server registers
     // zero tools and must not fail the whole run.
     for srv in &cfg.mcp.servers {
+        discovery_records.push(discover::DiscoveryRecord {
+            kind: "mcp_server".to_string(),
+            source: "oah-config".to_string(),
+            name: srv.name.clone(),
+            detail: format!(
+                "configured in oah.toml — {}",
+                if srv.url.is_some() { "http" } else { "stdio" }
+            ),
+            imported: false,
+        });
         match McpClient::spawn(srv.clone()).await {
             Ok(client) => match client.discover().await {
                 Ok(tools) => {
@@ -525,14 +568,25 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     let mut skills_prompt: Option<String> = None;
     let mut skills_available: Vec<String> = Vec::new();
     if skills_settings.enabled {
-        let project_root = args
-            .cwd
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let user_skills = open_agent_harness::auth::config_dir()
             .map(|d| d.join("skills"))
             .ok();
-        let catalog = SkillCatalog::discover(&project_root, user_skills.as_deref());
+        // Full ecosystem scan: oah's own roots plus the Claude Code
+        // and .agents roots, project and user level (skills.rs).
+        let catalog = SkillCatalog::discover_all(
+            &project_root,
+            user_skills.as_deref(),
+            dirs::home_dir().as_deref(),
+        );
+        for s in &catalog.skills {
+            discovery_records.push(discover::DiscoveryRecord {
+                kind: "skill".to_string(),
+                source: s.origin.slug().to_string(),
+                name: s.name.clone(),
+                detail: format!("{} — {}", s.origin.label(), s.path.display()),
+                imported: false,
+            });
+        }
         for w in &catalog.warnings {
             eprintln!("[oah] skills: {w}");
         }
@@ -635,6 +689,57 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     }
     agent_config.skills_prompt = skills_prompt;
     agent_config.skills_available = skills_available;
+
+    // The `remember` tool: the agent's memory write path (memory.rs).
+    // Registered like every other external tool — same gate review;
+    // its subject (`remember`) matches no human-only pattern, so
+    // remembering is never gated, by design.
+    match RememberTool::with_default_paths() {
+        Ok(tool) => registry.register_external(Box::new(tool)),
+        Err(e) => eprintln!("[oah] remember: tool unavailable, continuing without it: {e}"),
+    }
+
+    // Project instructions: ./AGENTS.md, falling back to
+    // ./CLAUDE.md, then ./GEMINI.md (discover.rs). The section is
+    // bounded with truncation marked; the loaded file's name is
+    // recorded in the trace meta by the agent.
+    if let Some(file) = discover::load_instructions(&project_root) {
+        eprintln!(
+            "[oah] instructions: loaded {} ({} chars)",
+            file.name,
+            file.text.chars().count()
+        );
+        discovery_records.push(discover::DiscoveryRecord {
+            kind: "instruction_file".to_string(),
+            source: "project".to_string(),
+            name: file.name.clone(),
+            detail: format!("loaded from {}", file.path.display()),
+            imported: false,
+        });
+        agent_config.instructions_prompt = Some(discover::instructions_section(&file));
+        agent_config.instructions_source = Some(file.name.clone());
+    }
+
+    // Established lessons from past runs (lessons.rs): injected
+    // into the system prompt; candidates never are.
+    match LessonStore::open() {
+        Ok(store) => {
+            let n = store.established().len();
+            agent_config.lessons_prompt = store.prompt_section(5, 1600);
+            if agent_config.lessons_prompt.is_some() {
+                eprintln!("[oah] lessons: injecting established lessons ({n} in store)");
+            }
+        }
+        Err(e) => eprintln!("[oah] lessons: store unavailable, continuing without: {e}"),
+    }
+
+    // Record setup's discoveries in the Agent Graph (best-effort:
+    // a graph failure must never fail a run).
+    if !discovery_records.is_empty() {
+        if let Err(e) = discover::record_discoveries(&discovery_records, "setup") {
+            eprintln!("[oah] discover: could not record discoveries in the graph: {e}");
+        }
+    }
     if let Some(m) = &cfg.models {
         agent_config.escalate_after_failures = m.escalate_after_failures.unwrap_or(0);
     }
@@ -1473,6 +1578,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             std::fs::write(&tp, trace.to_json())?;
             eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
             record_run_in_graph_and_memory(&trace, &session_path);
+            capture_lessons(&trace, None);
         }
         return Ok(0);
     }
@@ -1506,9 +1612,11 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     // the grade is visible in the exported file. The eval never grades
     // its own span: it is appended after grading.
     let mut eval_failed = false;
+    let mut eval_verdict: Option<open_agent_harness::eval::EvalVerdict> = None;
     if args.eval || setup.eval_config.auto_eval {
         let runner = EvalRunner::from_config(&setup.eval_config);
         let verdict = runner.run(&outcome.trace);
+        eval_verdict = Some(verdict.clone());
         eprintln!(
             "[oah] eval: {}/{} resolved{} — {}",
             verdict.resolved,
@@ -1549,6 +1657,9 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         outcome.trace.spans.push(event_span);
         std::fs::write(&tp, outcome.trace.to_json())?;
     }
+    // Lessons: capture candidates / promotions from this run's
+    // trace (and its eval verdict, when graded). Best-effort.
+    capture_lessons(&outcome.trace, eval_verdict.as_ref());
     Ok(if eval_failed {
         // A run that fails its eval is reported as failed, not completed.
         2
@@ -1944,6 +2055,7 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         std::fs::write(&tp, outcome.trace.to_json())?;
         eprintln!("[oah] loop cycle {cycle} trace: {}", tp.display());
         record_run_in_graph_and_memory(&outcome.trace, &session_path);
+        capture_lessons(&outcome.trace, None);
         let human_blocks = outcome.human_only_blocks.clone();
         cycles.push(record);
         if check.passed {
@@ -3303,6 +3415,30 @@ fn cmd_doctor() -> Result<()> {
         .count();
     println!("providers with a credential source: {ready} of {}", spec::PROVIDERS.len());
     println!("run `oah auth status` for the per-provider breakdown");
+    // Ecosystem discovery (read-only scan; see docs/DISCOVERY.md).
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match discover::load_instructions(&cwd) {
+        Some(f) => println!("instructions: {} ({})", f.name, f.path.display()),
+        None => println!(
+            "instructions: none (no AGENTS.md, CLAUDE.md, or GEMINI.md in {})",
+            cwd.display()
+        ),
+    }
+    if let Some(home) = dirs::home_dir() {
+        let report = discover::scan(&home, &cwd);
+        let user_skills = open_agent_harness::auth::config_dir()
+            .map(|d| d.join("skills"))
+            .ok();
+        let n_skills =
+            SkillCatalog::discover_all(&cwd, user_skills.as_deref(), Some(&home))
+                .skills
+                .len();
+        println!(
+            "ecosystem: {} MCP server(s) in other tools' configs, {} skill(s) across all roots — `oah discover` for the full report",
+            report.servers.len(),
+            n_skills
+        );
+    }
     Ok(())
 }
 
@@ -3446,6 +3582,213 @@ fn record_verify_in_graph(results: &[open_agent_harness::verify::CheckResult], l
         false,
     );
     record_run_in_graph_and_memory(&trace, std::path::Path::new("oah-verify"));
+    capture_lessons(&trace, None);
+}
+
+/// Capture self-improvement lessons from a finished run's trace
+/// (lessons.rs). Best-effort, like the graph/memory recording: a
+/// lessons failure is a warning, never a run failure.
+fn capture_lessons(trace: &Trace, eval: Option<&open_agent_harness::eval::EvalVerdict>) {
+    match LessonStore::open() {
+        Ok(mut store) => match store.capture(trace, eval) {
+            Ok(report) => {
+                for l in &report.new_lessons {
+                    eprintln!("[oah] lessons: new candidate — {l}");
+                }
+                for l in &report.promoted {
+                    eprintln!("[oah] lessons: established — {l}");
+                }
+            }
+            Err(e) => eprintln!("[oah] warning: lesson capture failed: {e}"),
+        },
+        Err(e) => eprintln!("[oah] warning: could not open lessons store: {e}"),
+    }
+}
+
+/// `oah discover [--import]`: report the MCP servers, skills, and
+/// instruction files other tools already configured on this
+/// machine; record them in the Agent Graph; optionally import the
+/// MCP servers into ./oah.toml. Env VALUES are never printed —
+/// names only (docs/DISCOVERY.md).
+fn cmd_discover(import: bool) -> Result<i32> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("no home directory"))?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let report = discover::scan(&home, &cwd);
+    for w in &report.warnings {
+        eprintln!("[oah] discover: {w}");
+    }
+
+    println!("MCP servers found in other tools' configs:");
+    if report.servers.is_empty() {
+        println!("  (none)");
+    }
+    let mut current_label: Option<&str> = None;
+    for s in &report.servers {
+        if current_label != Some(s.source_label.as_str()) {
+            println!("  {}:", s.source_label);
+            current_label = Some(s.source_label.as_str());
+        }
+        let transport = if let Some(u) = &s.url {
+            format!("http {u}")
+        } else {
+            let mut t = format!("stdio {}", s.command.as_deref().unwrap_or(""));
+            if !s.args.is_empty() {
+                t.push(' ');
+                t.push_str(&s.args.join(" "));
+            }
+            t
+        };
+        println!("    {} — {}", s.name, transport);
+        if !s.env.is_empty() {
+            let names: Vec<&str> = s.env.iter().map(|e| e.key.as_str()).collect();
+            println!("      env (names only): {}", names.join(", "));
+        }
+        if let Some(b) = &s.bearer_env {
+            println!("      bearer token from env: {b}");
+        }
+    }
+
+    let user_skills = open_agent_harness::auth::config_dir()
+        .map(|d| d.join("skills"))
+        .ok();
+    let catalog = SkillCatalog::discover_all(&cwd, user_skills.as_deref(), Some(&home));
+    for w in &catalog.warnings {
+        eprintln!("[oah] skills: {w}");
+    }
+    println!("\nSkills by source root:");
+    if catalog.skills.is_empty() {
+        println!("  (none)");
+    }
+    let mut current_origin: Option<&str> = None;
+    for s in &catalog.skills {
+        if current_origin != Some(s.origin.label()) {
+            println!("  {}:", s.origin.label());
+            current_origin = Some(s.origin.label());
+        }
+        println!("    {}", s.name);
+    }
+
+    println!("\nInstruction files (first present wins):");
+    let mut loaded: Option<String> = None;
+    for name in discover::INSTRUCTION_FILES {
+        let exists = cwd.join(name).exists();
+        if exists && loaded.is_none() {
+            loaded = Some(name.to_string());
+        }
+        println!(
+            "  {} — {}{}",
+            name,
+            if exists { "present" } else { "absent" },
+            if loaded.as_deref() == Some(name) { " (loaded)" } else { "" }
+        );
+    }
+
+    // Graph-recorded discoveries (idempotent upserts).
+    let mut records = discover::scan_records(&report);
+    for s in &catalog.skills {
+        records.push(discover::DiscoveryRecord {
+            kind: "skill".to_string(),
+            source: s.origin.slug().to_string(),
+            name: s.name.clone(),
+            detail: format!("{} — {}", s.origin.label(), s.path.display()),
+            imported: false,
+        });
+    }
+    if let Some(f) = discover::load_instructions(&cwd) {
+        records.push(discover::DiscoveryRecord {
+            kind: "instruction_file".to_string(),
+            source: "project".to_string(),
+            name: f.name.clone(),
+            detail: format!("loaded from {}", f.path.display()),
+            imported: false,
+        });
+    }
+    match discover::record_discoveries(&records, "discover") {
+        Ok(n) => println!("\nrecorded {n} discoveries in the Agent Graph"),
+        Err(e) => eprintln!("[oah] discover: could not record discoveries in the graph: {e}"),
+    }
+
+    if import {
+        let outcomes = discover::import_servers(&cwd, &report.servers)?;
+        println!("\nImport into ./oah.toml:");
+        if outcomes.is_empty() {
+            println!("  (nothing found to import)");
+        }
+        let mut imported_records = Vec::new();
+        for o in &outcomes {
+            let status = match o.status {
+                discover::ImportStatus::Imported => "imported",
+                discover::ImportStatus::SkippedDuplicate => "skipped (already configured)",
+            };
+            println!("  {} — {} [{}]", o.name, status, o.source_label);
+            for note in &o.notes {
+                println!("      {note}");
+            }
+            if o.status == discover::ImportStatus::Imported {
+                if let Some(s) = report.servers.iter().find(|s| s.name == o.name) {
+                    imported_records.push(discover::DiscoveryRecord {
+                        kind: "mcp_server".to_string(),
+                        source: s.source.clone(),
+                        name: s.name.clone(),
+                        detail: format!("imported into ./oah.toml from {}", s.source_label),
+                        imported: true,
+                    });
+                }
+            }
+        }
+        if !imported_records.is_empty() {
+            if let Err(e) = discover::record_discoveries(&imported_records, "discover") {
+                eprintln!("[oah] discover: could not record imports in the graph: {e}");
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// `oah learn [--candidates]`: print the lessons store.
+fn cmd_learn(show_candidates: bool) -> Result<i32> {
+    use open_agent_harness::lessons::{Lesson, LessonStatus};
+    fn print_lesson(l: &Lesson) {
+        println!("  [{}] {}", l.kind, l.text);
+        println!(
+            "      key: {} | evidence: {} | created: {:.0}",
+            l.key,
+            l.evidence.join(", "),
+            l.created
+        );
+        if let Some(c) = l.last_confirmed {
+            println!("      last confirmed: {c:.0}");
+        }
+    }
+    let store = LessonStore::open()?;
+    let established = store.established();
+    println!("Established lessons (injected into run prompts):");
+    if established.is_empty() {
+        println!("  (none yet — a lesson is established when a later run confirms it)");
+    }
+    for l in &established {
+        print_lesson(l);
+    }
+    let candidates: Vec<&Lesson> = store
+        .lessons()
+        .iter()
+        .filter(|l| l.status == LessonStatus::Candidate)
+        .collect();
+    if show_candidates {
+        println!("\nCandidate lessons (not yet confirmed; never injected):");
+        if candidates.is_empty() {
+            println!("  (none)");
+        }
+        for l in &candidates {
+            print_lesson(l);
+        }
+    } else if !candidates.is_empty() {
+        println!(
+            "\n({} candidate lesson(s) not shown — `oah learn --candidates`)",
+            candidates.len()
+        );
+    }
+    Ok(0)
 }
 
 fn cmd_skills_list() -> Result<i32> {
@@ -3455,13 +3798,17 @@ fn cmd_skills_list() -> Result<i32> {
     let user_skills = open_agent_harness::auth::config_dir()
         .map(|d| d.join("skills"))
         .ok();
-    let catalog = SkillCatalog::discover(&project_root, user_skills.as_deref());
+    let catalog = SkillCatalog::discover_all(
+        &project_root,
+        user_skills.as_deref(),
+        dirs::home_dir().as_deref(),
+    );
     for w in &catalog.warnings {
         eprintln!("[oah] skills: {w}");
     }
     if catalog.skills.is_empty() {
         println!(
-            "no skills discovered. Skills live in ./.oah/skills/, ./skills/, or ~/.config/oah/skills/ — one directory per skill, each with a SKILL.md (frontmatter: name + description)."
+            "no skills discovered. Skills live in ./.oah/skills/, ./skills/, ./.claude/skills/, ./.agents/skills/, ~/.config/oah/skills/, ~/.claude/skills/, or ~/.agents/skills/ — one directory per skill, each with a SKILL.md (frontmatter: name + description)."
         );
         return Ok(0);
     }
@@ -3695,6 +4042,8 @@ async fn main() {
         Command::Skills { action } => match action {
             SkillsAction::List => cmd_skills_list(),
         },
+        Command::Discover { import } => cmd_discover(import),
+        Command::Learn { candidates } => cmd_learn(candidates),
         Command::Agents {
             session,
             clean,
