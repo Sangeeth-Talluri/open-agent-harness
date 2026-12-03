@@ -11,7 +11,10 @@
 //! Check, Verdict, Failure, Memory, EvalCase; edge families causal,
 //! dependency, provenance, similarity. Each type below cites where
 //! it comes from. The three invariants in `verify_invariants` are
-//! the paper's three invariants, checked as graph queries.
+//! the paper's three invariants, checked as graph queries. One
+//! deliberate extension: `NodeType::Discovery` (environment
+//! discoveries from `crate::discover`) is an oah addition beyond
+//! Table 1, marked as such on the variant.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -54,6 +57,14 @@ pub enum NodeType {
     /// Evaluation case (attrs: expected verdict, difficulty).
     /// Called "DatasetCase" in the paper; named `EvalCase` here.
     EvalCase,
+    /// oah EXTENSION (not a paper Table 1 row): something the
+    /// harness discovered in its environment — an MCP server, a
+    /// skill, an instruction file (attrs: kind="discovery",
+    /// discovery_kind, source, name, first_seen, last_seen).
+    /// Recorded by `crate::discover` so the graph reflects what
+    /// the harness knows about its environment; see
+    /// `docs/DISCOVERY.md`.
+    Discovery,
 }
 
 // ---------------------------------------------------------------------------
