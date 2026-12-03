@@ -4022,41 +4022,41 @@ fn account_id_from_id_token(id_token: &str) -> Option<String> {
 }
 
 fn cmd_doctor() -> Result<()> {
-    println!("oah {}", env!("CARGO_PKG_VERSION"));
-    let cfg = open_agent_harness::config::load()?;
-    match &cfg.loaded_from {
-        Some(p) => println!("config: {}", p.display()),
-        None => println!("config: none found (using defaults)"),
+    let u0 = ui::out();
+    if !u0.rich {
+        // The version line prints first, before any fallible
+        // load — exactly as it always has.
+        println!("oah {}", env!("CARGO_PKG_VERSION"));
     }
-    match auth::store_path() {
-        Ok(p) => println!(
-            "credential store: {} ({})",
+    let cfg = open_agent_harness::config::load()?;
+    let config_line = match &cfg.loaded_from {
+        Some(p) => format!("{}", p.display()),
+        None => "none found (using defaults)".to_string(),
+    };
+    let config_found = cfg.loaded_from.is_some();
+    let store_line = match auth::store_path() {
+        Ok(p) => format!(
+            "{} ({})",
             p.display(),
             if p.exists() { "exists" } else { "not created yet" }
         ),
-        Err(e) => println!("credential store: error: {e}"),
-    }
-    match std::process::Command::new("git").arg("--version").output() {
-        Ok(out) => println!("git: {}", String::from_utf8_lossy(&out.stdout).trim()),
-        Err(_) => println!("git: NOT FOUND (needed for the revert test)"),
-    }
+        Err(e) => format!("error: {e}"),
+    };
+    let store_ok = auth::store_path().map(|p| p.exists()).unwrap_or(false);
+    let git_line = match std::process::Command::new("git").arg("--version").output() {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        Err(_) => "NOT FOUND (needed for the revert test)".to_string(),
+    };
+    let git_ok = !git_line.starts_with("NOT FOUND");
     let store = CredentialStore::load()?;
     let ready = spec::PROVIDERS
         .iter()
         .filter(|s| static_source(s.id, &store) != Source::None || s.id == "ollama")
         .count();
-    println!("providers with a credential source: {ready} of {}", spec::PROVIDERS.len());
-    println!("run `oah auth status` for the per-provider breakdown");
     // Ecosystem discovery (read-only scan; see docs/DISCOVERY.md).
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    match discover::load_instructions(&cwd) {
-        Some(f) => println!("instructions: {} ({})", f.name, f.path.display()),
-        None => println!(
-            "instructions: none (no AGENTS.md, CLAUDE.md, or GEMINI.md in {})",
-            cwd.display()
-        ),
-    }
-    if let Some(home) = dirs::home_dir() {
+    let instructions = discover::load_instructions(&cwd);
+    let ecosystem = dirs::home_dir().map(|home| {
         let report = discover::scan(&home, &cwd);
         let user_skills = open_agent_harness::auth::config_dir()
             .map(|d| d.join("skills"))
@@ -4065,9 +4065,91 @@ fn cmd_doctor() -> Result<()> {
             SkillCatalog::discover_all(&cwd, user_skills.as_deref(), Some(&home))
                 .skills
                 .len();
+        (report.servers.len(), n_skills)
+    });
+
+    let u = ui::out();
+    if u.rich {
+        let ok = u.mark(ui::Glyph::Check, ui::Role::Success);
+        let warn = u.mark(ui::Glyph::Warn, ui::Role::Warn);
+        let bad = u.mark(ui::Glyph::Cross, ui::Role::Danger);
+        let mut rows: Vec<(String, String)> = vec![
+            (
+                "config".to_string(),
+                format!("{} {config_line}", if config_found { &ok } else { &warn }),
+            ),
+            (
+                "credentials".to_string(),
+                format!("{} {store_line}", if store_ok { &ok } else { &warn }),
+            ),
+            (
+                "git".to_string(),
+                format!("{} {git_line}", if git_ok { &ok } else { &bad }),
+            ),
+            (
+                "providers".to_string(),
+                format!(
+                    "{} of {} with a credential source {}",
+                    ready,
+                    spec::PROVIDERS.len(),
+                    u.paint(
+                        ui::Role::Faint,
+                        "(`oah auth status` for the breakdown)"
+                    )
+                ),
+            ),
+        ];
+        match &instructions {
+            Some(f) => rows.push((
+                "instructions".to_string(),
+                format!("{} {} ({})", ok, f.name, f.path.display()),
+            )),
+            None => rows.push((
+                "instructions".to_string(),
+                format!(
+                    "{} none (no AGENTS.md, CLAUDE.md, or GEMINI.md in {})",
+                    warn,
+                    cwd.display()
+                ),
+            )),
+        }
+        if let Some((n_mcp, n_skills)) = ecosystem {
+            rows.push((
+                "ecosystem".to_string(),
+                format!(
+                    "{n_mcp} MCP server(s) in other tools' configs · {n_skills} skill(s) across all roots {}",
+                    u.paint(ui::Role::Faint, "(`oah discover` for the full report)")
+                ),
+            ));
+        }
+        let body = u.kv(&rows);
+        println!(
+            "{}",
+            u.panel(
+                &format!("oah doctor · v{}", env!("CARGO_PKG_VERSION")),
+                &body,
+                ui::Role::Accent
+            )
+        );
+        return Ok(());
+    }
+
+    println!("config: {config_line}");
+    println!("credential store: {store_line}");
+    println!("git: {git_line}");
+    println!("providers with a credential source: {ready} of {}", spec::PROVIDERS.len());
+    println!("run `oah auth status` for the per-provider breakdown");
+    match &instructions {
+        Some(f) => println!("instructions: {} ({})", f.name, f.path.display()),
+        None => println!(
+            "instructions: none (no AGENTS.md, CLAUDE.md, or GEMINI.md in {})",
+            cwd.display()
+        ),
+    }
+    if let Some((n_mcp, n_skills)) = ecosystem {
         println!(
             "ecosystem: {} MCP server(s) in other tools' configs, {} skill(s) across all roots — `oah discover` for the full report",
-            report.servers.len(),
+            n_mcp,
             n_skills
         );
     }
@@ -4720,6 +4802,94 @@ fn cmd_learn(
         }
     }
     let established = store.established();
+    let candidates: Vec<&Lesson> = store
+        .lessons()
+        .iter()
+        .filter(|l| l.status == LessonStatus::Candidate)
+        .collect();
+    let u = ui::out();
+    if u.rich {
+        fn print_card(u: ui::Ui, l: &Lesson) {
+            let (chip, accent) = match l.status {
+                LessonStatus::Established => {
+                    (u.chip("ESTABLISHED", ui::Role::Success), ui::Role::Success)
+                }
+                LessonStatus::Candidate => {
+                    (u.chip("candidate", ui::Role::Warn), ui::Role::Warn)
+                }
+            };
+            let mut body = ui::wrap(&l.text, u.width.saturating_sub(6));
+            let mut meta = format!(
+                "id {} · key {} · evidence {}",
+                l.id,
+                l.key,
+                l.evidence.join(", ")
+            );
+            if let Some(c) = l.last_confirmed {
+                meta.push_str(&format!(" · last confirmed {c:.0}"));
+            }
+            body.push(u.paint(ui::Role::Faint, &meta));
+            if let Some(d) = &l.disposition {
+                body.push(format!(
+                    "disposition: {} {}",
+                    u.paint(ui::Role::Bold, d.kind.label()),
+                    u.paint(
+                        ui::Role::Dim,
+                        &format!(
+                            "({:?}){}",
+                            d.status,
+                            if d.detail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" — {}", d.detail)
+                            }
+                        )
+                    )
+                ));
+            }
+            println!(
+                "{}",
+                u.panel(&format!("{chip} {}", l.kind), &body, accent)
+            );
+        }
+        println!("{}", u.rule(Some("established lessons · injected into run prompts")));
+        if established.is_empty() {
+            println!(
+                "{}",
+                u.paint(
+                    ui::Role::Dim,
+                    "  (none yet — a lesson is established when a later run confirms it)"
+                )
+            );
+        }
+        for l in &established {
+            print_card(u, l);
+        }
+        if show_candidates {
+            println!(
+                "\n{}",
+                u.rule(Some("candidate lessons · not yet confirmed, never injected"))
+            );
+            if candidates.is_empty() {
+                println!("{}", u.paint(ui::Role::Dim, "  (none)"));
+            }
+            for l in &candidates {
+                print_card(u, l);
+            }
+        } else if !candidates.is_empty() {
+            println!(
+                "\n{}",
+                u.paint(
+                    ui::Role::Dim,
+                    &format!(
+                        "({} candidate lesson(s) not shown — `oah learn --candidates`)",
+                        candidates.len()
+                    )
+                )
+            );
+        }
+        return Ok(0);
+    }
     println!("Established lessons (injected into run prompts):");
     if established.is_empty() {
         println!("  (none yet — a lesson is established when a later run confirms it)");
@@ -4727,11 +4897,6 @@ fn cmd_learn(
     for l in &established {
         print_lesson(l);
     }
-    let candidates: Vec<&Lesson> = store
-        .lessons()
-        .iter()
-        .filter(|l| l.status == LessonStatus::Candidate)
-        .collect();
     if show_candidates {
         println!("\nCandidate lessons (not yet confirmed; never injected):");
         if candidates.is_empty() {
@@ -4775,6 +4940,47 @@ fn cmd_skills_list() -> Result<i32> {
         return Ok(0);
     }
     let loadable = catalog.effective(&settings);
+    let mode_of = |s: &open_agent_harness::skills::Skill| -> &'static str {
+        if !settings.enabled {
+            "disabled"
+        } else if !loadable.iter().any(|l| l.name == s.name) {
+            "not in allowlist"
+        } else if s.disable_model_invocation {
+            "user-invoked"
+        } else {
+            "model"
+        }
+    };
+    let u = ui::out();
+    if u.rich {
+        let rows: Vec<Vec<String>> = catalog
+            .skills
+            .iter()
+            .map(|s| {
+                let mode = mode_of(s);
+                let mode_cell = match mode {
+                    "user-invoked" => u.paint(ui::Role::Accent, mode),
+                    "model" => mode.to_string(),
+                    _ => u.paint(ui::Role::Warn, mode),
+                };
+                vec![
+                    s.name.clone(),
+                    s.origin.label().to_string(),
+                    mode_cell,
+                    s.description.clone(),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            u.rule(Some(&format!(
+                "skills · {} discovered",
+                catalog.skills.len()
+            )))
+        );
+        println!("{}", u.table(&["skill", "origin", "mode", "description"], &rows));
+        return Ok(0);
+    }
     for s in &catalog.skills {
         let marker = if !settings.enabled {
             " (skills disabled in oah.toml)"
