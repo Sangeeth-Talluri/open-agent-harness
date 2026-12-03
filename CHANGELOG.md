@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-03
 
 - **Karpathy/Pocock milestone** (see `docs/KARPATHY-POCOCK.md`):
   seven built-in skills adapted/derived from the two reviewed
