@@ -171,11 +171,16 @@ each credential comes from (never the secret).
   feeding the same Ship gate. A checkpoint is written to the session
   file before every compaction.
   See [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md).
-- **MCP** — stdio MCP client (`[[mcp.servers]]` in `oah.toml`):
+- **MCP** — MCP client over stdio and streamable HTTP
+  (`[[mcp.servers]]` in `oah.toml`: a `command`, or a `url` with an
+  optional `bearer_env` naming the env var that holds the token):
   discovered tools register through the same registry, so the
   human-only gate, budgets, and trace spans apply with no second path.
   Discovery fails closed; a broken server warns and is skipped.
-  `oah mcp serve` exposes the built-in tools over stdio.
+  No OAuth flow for MCP yet. `oah mcp serve` exposes the built-in
+  tools over stdio. A browser is just another server — see
+  "Browser access via Playwright MCP" in
+  [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md).
 - **Skills** — a general `SKILL.md` system: skills are directories
   with a `SKILL.md` (frontmatter `name` + `description`, body =
   instructions), discovered from `./.oah/skills/`, `./skills/`, and

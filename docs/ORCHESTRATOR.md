@@ -129,6 +129,46 @@ catalogue table, estimates use fixed output-token assumptions,
 and outcomes do not yet feed back into picks. `oah orchestrate`
 phase agents are not routed (they run on the configured primary).
 
+## Browser access via Playwright MCP
+
+The harness has no built-in browser; browsing is an MCP server
+like any other tool provider. To give the agent a real browser,
+wire Microsoft's Playwright MCP server into `oah.toml` over the
+stdio transport:
+
+```toml
+[[mcp.servers]]
+name = "playwright"
+command = "npx"
+args = ["-y", "@playwright/mcp@latest", "--headless"]
+timeout_secs = 120
+```
+
+Its tools (`browser_navigate`, `browser_snapshot`,
+`browser_click`, …) register through the same tool registry as
+every other MCP server, so the human-only gate, result budgets,
+and trace spans apply unchanged. Any other browser MCP server
+wires in the same way — only `command`/`args` change. The server
+needs Node.js (for `npx`) and a browser binary Playwright can
+launch (its default Chrome channel, or `--executable-path` /
+`--browser` pointing at one you have).
+
+**Verification (Dec 2026, this dev environment).** The wiring
+above was run for real against `@playwright/mcp` 0.0.86: the
+server connected over stdio and **25 tools registered** into the
+registry, and a scripted `oah run` issued real `browser_navigate`
+and `browser_snapshot` calls through the registry to the server.
+The calls reached the server and returned its error, because no
+launchable browser binary exists in this environment: the default
+Chrome channel is not installed (`/opt/google/chrome/chrome`
+absent), and the one Chromium present is a managed internal build
+that exits at startup on a policy check. So: transport, tool
+discovery, and tool calls are proven end to end; an actual page
+load is **not** proven here — it needs `npx playwright install
+chrome` (a browser download) or any standard Chrome/Chromium on
+the machine. On a normal user machine with Chrome installed, no
+extra step is expected.
+
 ## What was deliberately NOT copied, and why
 
 - **Neon / Hydrogen model names.** The Antigravity pairing does not
