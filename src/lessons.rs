@@ -52,6 +52,81 @@ pub enum LessonStatus {
     Established,
 }
 
+/// What an established lesson should BECOME (the retro engine,
+/// from chief-of-staff via the skill review): a lesson that only
+/// lives in prompts decays; a lesson with a disposition turns
+/// into a guardrail, a standard, a pointer, or a pruning flag.
+/// Proposed deterministically at promotion (see
+/// `propose_disposition`), confirmed/applied by the user through
+/// `oah learn --apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disposition {
+    pub kind: DispositionKind,
+    pub status: DispositionStatus,
+    /// What was done / where it landed (the check name, the
+    /// standards file, the pending-pointer path).
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispositionKind {
+    /// Become a [[checks]] entry in oah.toml — applied only
+    /// after the new guardrail passes the canary self-test and
+    /// executes non-vacuously.
+    Check,
+    /// Be appended to the standards file the two-axis review's
+    /// Standards axis reads.
+    Standard,
+    /// Become a one-line pointer in AGENTS.md — PREPARED only:
+    /// AGENTS.md is written through the human-only gate path,
+    /// never silently by the harness.
+    Pointer,
+    /// Flagged for pruning in `oah discover`'s hygiene report —
+    /// the lesson (or the steering it points at) is sediment.
+    Prune,
+}
+
+impl DispositionKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            DispositionKind::Check => "check",
+            DispositionKind::Standard => "standard",
+            DispositionKind::Pointer => "pointer",
+            DispositionKind::Prune => "prune",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispositionStatus {
+    /// Proposed at promotion; waiting for `oah learn --apply`.
+    Proposed,
+    /// Applied and verified (for checks: canary + execution).
+    Applied,
+    /// Prepared but deliberately NOT landed (pointers: the
+    /// human-only gate path owns AGENTS.md).
+    Prepared,
+}
+
+/// The deterministic disposition proposal for a lesson kind,
+/// made at promotion. `gate_denial` never promotes, so it never
+/// gets one; unknown kinds get none rather than a guess.
+pub fn propose_disposition(lesson_kind: &str) -> Option<Disposition> {
+    let kind = match lesson_kind {
+        "check_fix" | "eval_failure" | "diagnosis" => DispositionKind::Check,
+        "critic_block" | "scope_violation" => DispositionKind::Standard,
+        _ => return None,
+    };
+    Some(Disposition {
+        kind,
+        status: DispositionStatus::Proposed,
+        detail: String::new(),
+    })
+}
+
 /// One lesson: a template sentence derived from trace facts, the
 /// evidence that produced it, and its lifecycle state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +145,10 @@ pub struct Lesson {
     pub status: LessonStatus,
     pub created: f64,
     pub last_confirmed: Option<f64>,
+    /// The retro disposition, proposed at promotion (older
+    /// lessons and candidates carry none).
+    #[serde(default)]
+    pub disposition: Option<Disposition>,
 }
 
 /// One observed check failure, kept so a fix in a LATER run can
@@ -132,6 +211,40 @@ impl LessonStore {
 
     pub fn lessons(&self) -> &[Lesson] {
         &self.lessons
+    }
+
+    /// The directory this store persists to (the disposition
+    /// apply path writes `standards.md` here).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Record a disposition outcome on a lesson (used by
+    /// `oah learn --apply` after the disposition's own
+    /// verification passed). Errors for an unknown lesson id.
+    pub fn set_disposition(&mut self, lesson_id: &str, disposition: Disposition) -> Result<()> {
+        let lesson = self
+            .lessons
+            .iter_mut()
+            .find(|l| l.id == lesson_id)
+            .ok_or_else(|| anyhow::anyhow!("no lesson with id '{lesson_id}'"))?;
+        lesson.disposition = Some(disposition);
+        self.save()
+    }
+
+    /// Established lessons whose disposition flags them for
+    /// pruning (surfaced in `oah discover`'s hygiene report).
+    pub fn prune_flagged(&self) -> Vec<&Lesson> {
+        self.lessons
+            .iter()
+            .filter(|l| l.status == LessonStatus::Established)
+            .filter(|l| {
+                l.disposition
+                    .as_ref()
+                    .map(|d| d.kind == DispositionKind::Prune)
+                    .unwrap_or(false)
+            })
+            .collect()
     }
 
     /// Established lessons, most recently confirmed first.
@@ -369,6 +482,7 @@ impl LessonStore {
             status: LessonStatus::Candidate,
             created: now(),
             last_confirmed: None,
+            disposition: None,
         });
         self.save()?;
         Ok(true)
@@ -418,6 +532,7 @@ impl LessonStore {
             status: LessonStatus::Candidate,
             created: now(),
             last_confirmed: None,
+            disposition: None,
         };
         report.new_lessons.push(format!("{} [{}]", lesson.text, lesson.kind));
         self.lessons.push(lesson);
@@ -438,6 +553,11 @@ impl LessonStore {
         lesson.status = LessonStatus::Established;
         lesson.evidence.push(trace_ref.to_string());
         lesson.last_confirmed = Some(now());
+        // Promotion proposes the retro disposition (deterministic
+        // per kind); the user confirms/applies it via oah learn.
+        if lesson.disposition.is_none() {
+            lesson.disposition = propose_disposition(&lesson.kind);
+        }
         Some(lesson.text.clone())
     }
 
@@ -713,6 +833,59 @@ mod tests {
     }
 
     #[test]
+    fn promotion_proposes_a_disposition() {
+        // Deterministic per kind.
+        assert_eq!(
+            propose_disposition("check_fix").unwrap().kind,
+            DispositionKind::Check
+        );
+        assert_eq!(
+            propose_disposition("diagnosis").unwrap().kind,
+            DispositionKind::Check
+        );
+        assert_eq!(
+            propose_disposition("critic_block").unwrap().kind,
+            DispositionKind::Standard
+        );
+        assert_eq!(
+            propose_disposition("scope_violation").unwrap().kind,
+            DispositionKind::Standard
+        );
+        assert!(propose_disposition("gate_denial").is_none());
+        assert!(propose_disposition("mystery").is_none());
+
+        // A promoted lesson carries the proposal; set_disposition
+        // persists an applied outcome; prune flagging reads it.
+        let dir = tmp();
+        let mut store = LessonStore::open_at(&dir).unwrap();
+        let mut t1 = trace("task-d", vec![]);
+        t1.meta["out_of_scope_files"] = json!(["src/x.rs"]);
+        store.capture(&t1, None).unwrap();
+        let mut t2 = trace("task-d", vec![]);
+        t2.meta["out_of_scope_files"] = json!([]);
+        store.capture(&t2, None).unwrap();
+        let lesson = store.lessons()[0].clone();
+        assert_eq!(lesson.status, LessonStatus::Established);
+        let d = lesson.disposition.clone().unwrap();
+        assert_eq!(d.kind, DispositionKind::Standard);
+        assert_eq!(d.status, DispositionStatus::Proposed);
+        let id = lesson.id.clone();
+        store
+            .set_disposition(
+                &id,
+                Disposition {
+                    kind: DispositionKind::Prune,
+                    status: DispositionStatus::Proposed,
+                    detail: String::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(store.prune_flagged().len(), 1);
+        assert!(store.set_disposition("nope", d.clone()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn check_fix_lifecycle_candidate_then_established() {
         let dir = tmp();
         let mut store = LessonStore::open_at(&dir).unwrap();
@@ -841,6 +1014,7 @@ mod tests {
                 status: LessonStatus::Established,
                 created: i as f64,
                 last_confirmed: Some(i as f64),
+                disposition: None,
             });
         }
         let section = store.prompt_section(5, 1600).unwrap();

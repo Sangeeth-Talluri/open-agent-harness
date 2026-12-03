@@ -178,6 +178,18 @@ enum Command {
         /// injected into prompts.
         #[arg(long)]
         candidates: bool,
+        /// Apply the disposition of the established lesson with
+        /// this id (check / standard / pointer / prune — see the
+        /// disposition shown next to each lesson).
+        #[arg(long)]
+        apply: Option<String>,
+        /// The check command for a `check` disposition
+        /// (--apply <id> --command "<cmd>"): appended to
+        /// ./oah.toml as a [[checks]] entry, and marked applied
+        /// only after the canary self-test passes and the new
+        /// check executes.
+        #[arg(long)]
+        command: Option<String>,
     },
     /// Inspect a session's agent team (roster, task board,
     /// blackboard) from its persisted files. Read-only; no model
@@ -3901,6 +3913,14 @@ fn capture_lessons(trace: &Trace, eval: Option<&open_agent_harness::eval::EvalVe
                 for l in &report.promoted {
                     eprintln!("[oah] lessons: established — {l}");
                 }
+                // Established lessons are graph citizens too
+                // (Lesson nodes; disposition edges are added
+                // when a disposition is applied).
+                for l in store.lessons() {
+                    if l.status == open_agent_harness::lessons::LessonStatus::Established {
+                        record_lesson_in_graph(l, None);
+                    }
+                }
             }
             Err(e) => eprintln!("[oah] warning: lesson capture failed: {e}"),
         },
@@ -4001,6 +4021,18 @@ fn cmd_discover(import: bool) -> Result<i32> {
             println!("  {}: {}", f.file, f.finding);
         }
     }
+    // Lessons flagged for pruning (disposition: prune) surface
+    // here too — sediment is sediment, whether it sits in a
+    // steering file or in the lessons store.
+    if let Ok(store) = LessonStore::open() {
+        let flagged = store.prune_flagged();
+        if !flagged.is_empty() {
+            println!("\nLessons flagged for pruning (disposition: prune):");
+            for l in flagged {
+                println!("  [{}] {}", l.id, l.text);
+            }
+        }
+    }
 
     // Graph-recorded discoveries (idempotent upserts).
     let mut records = discover::scan_records(&report);
@@ -4065,12 +4097,226 @@ fn cmd_discover(import: bool) -> Result<i32> {
 }
 
 /// `oah learn [--candidates]`: print the lessons store.
-fn cmd_learn(show_candidates: bool) -> Result<i32> {
+/// Record a lesson and (when applied) its disposition artifact
+/// in the Agent Graph: a Lesson node, and on apply a Provenance
+/// edge to the Artifact the disposition produced.
+fn record_lesson_in_graph(
+    lesson: &open_agent_harness::lessons::Lesson,
+    artifact: Option<(&str, &str)>, // (path, description)
+) {
+    use open_agent_harness::graph::{Edge, EdgeType, Node, NodeType};
+    let Ok(mut g) = open_agent_harness::graph::Graph::open() else {
+        return;
+    };
+    let node = Node::new(
+        format!("lesson:{}", lesson.id),
+        NodeType::Lesson,
+        lesson.text.clone(),
+    )
+    .with_attrs(json!({
+        "kind": "lesson",
+        "lesson_id": lesson.id,
+        "lesson_kind": lesson.kind,
+        "disposition": lesson.disposition.as_ref().map(|d| d.kind.label()),
+        "disposition_status": lesson.disposition.as_ref().map(|d| format!("{:?}", d.status).to_lowercase()),
+    }));
+    let _ = g.add_node(node);
+    if let (Some(d), Some((path, desc))) = (&lesson.disposition, artifact) {
+        let artifact_id = format!("artifact:disposition-{}", lesson.id);
+        let node = Node::new(&artifact_id, NodeType::Artifact, desc).with_attrs(json!({
+            "kind": "disposition_artifact",
+            "path": path,
+            "disposition": d.kind.label(),
+        }));
+        let _ = g.add_node(node);
+        let _ = g.add_edge(Edge::new(
+            format!("lesson:{}", lesson.id),
+            artifact_id,
+            EdgeType::Provenance,
+        ));
+    }
+}
+
+/// Apply one established lesson's disposition. Each kind has its
+/// own honesty rule (see `lessons::DispositionKind`): a check is
+/// applied only after the canary + a real execution; a pointer
+/// is only ever PREPARED (AGENTS.md belongs to the human-only
+/// gate path); a prune is a flag, not an action.
+fn apply_disposition(
+    store: &mut LessonStore,
+    lesson_id: &str,
+    command: Option<&str>,
+) -> Result<String> {
+    use open_agent_harness::lessons::{
+        propose_disposition, Disposition, DispositionKind, DispositionStatus, LessonStatus,
+    };
+    let lesson = store
+        .lessons()
+        .iter()
+        .find(|l| l.id == lesson_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("no lesson with id '{lesson_id}'"))?;
+    if lesson.status != LessonStatus::Established {
+        return Err(anyhow!(
+            "lesson '{lesson_id}' is a candidate — dispositions apply to established lessons only"
+        ));
+    }
+    let disposition = lesson
+        .disposition
+        .clone()
+        .or_else(|| propose_disposition(&lesson.kind))
+        .ok_or_else(|| {
+            anyhow!("lesson '{lesson_id}' (kind {}) has no disposition to apply", lesson.kind)
+        })?;
+    if disposition.status == DispositionStatus::Applied {
+        return Ok(format!("already applied: {}", disposition.detail));
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match disposition.kind {
+        DispositionKind::Check => {
+            let command = command.ok_or_else(|| {
+                anyhow!("a check disposition needs --command \"<the guardrail check command>\"")
+            })?;
+            let name = format!("lesson-{}", &lesson.id[..lesson.id.len().min(8)]);
+            let toml_path = cwd.join("oah.toml");
+            let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
+            let entry = format!(
+                "\n[[checks]]\nname = \"{name}\"\ncommand = \"{escaped}\"\n"
+            );
+            let mut existing = std::fs::read_to_string(&toml_path).unwrap_or_default();
+            if existing.contains(&format!("name = \"{name}\"")) {
+                return Err(anyhow!(
+                    "oah.toml already has a check named '{name}' — refusing to duplicate the guardrail"
+                ));
+            }
+            existing.push_str(&entry);
+            std::fs::write(&toml_path, existing)?;
+            // The honesty gate: the machinery must pass its
+            // canary, and the new check must actually execute
+            // (a spawn failure is not a guardrail).
+            let def = open_agent_harness::verify::CheckDef {
+                name: name.clone(),
+                command: command.to_string(),
+                min_checked: 0,
+                expect_fail_command: None,
+            };
+            let canary = open_agent_harness::verify::canary_self_test(&cwd);
+            let results = open_agent_harness::verify::run_checks(&[def], &cwd);
+            let executed = results
+                .first()
+                .map(|r| !r.reason.starts_with("failed to run check"))
+                .unwrap_or(false);
+            if canary.is_err() || !executed {
+                // Roll the entry back out: an unverified
+                // guardrail must not linger as if applied.
+                let mut text = std::fs::read_to_string(&toml_path).unwrap_or_default();
+                if let Some(pos) = text.rfind(&entry) {
+                    text.truncate(pos);
+                    let _ = std::fs::write(&toml_path, text);
+                }
+                return Err(anyhow!(
+                    "check disposition NOT applied: canary self-test {} and the new check {} — the oah.toml entry was rolled back",
+                    if canary.is_ok() { "passed" } else { "FAILED" },
+                    if executed { "executed" } else { "did not execute" }
+                ));
+            }
+            let detail = format!(
+                "[[checks]] '{name}' in {} (canary passed; check executed: {})",
+                toml_path.display(),
+                results[0].reason
+            );
+            store.set_disposition(
+                lesson_id,
+                Disposition {
+                    kind: DispositionKind::Check,
+                    status: DispositionStatus::Applied,
+                    detail: detail.clone(),
+                },
+            )?;
+            let updated = store
+                .lessons()
+                .iter()
+                .find(|l| l.id == lesson_id)
+                .cloned()
+                .unwrap();
+            record_lesson_in_graph(&updated, Some((&toml_path.display().to_string(), "guardrail check in oah.toml")));
+            Ok(format!("applied (check): {detail}"))
+        }
+        DispositionKind::Standard => {
+            let path = store.dir().join("standards.md");
+            let mut text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+                "# Standards from established lessons\n\nAppended by `oah learn --apply` (disposition: standard). Read by the two-axis review's Standards axis.\n".to_string()
+            });
+            text.push_str(&format!("\n- {} (lesson {})\n", lesson.text, lesson.id));
+            std::fs::write(&path, text)?;
+            let detail = format!("appended to {}", path.display());
+            store.set_disposition(
+                lesson_id,
+                Disposition {
+                    kind: DispositionKind::Standard,
+                    status: DispositionStatus::Applied,
+                    detail: detail.clone(),
+                },
+            )?;
+            let updated = store
+                .lessons()
+                .iter()
+                .find(|l| l.id == lesson_id)
+                .cloned()
+                .unwrap();
+            record_lesson_in_graph(&updated, Some((&path.display().to_string(), "lessons standards file")));
+            Ok(format!("applied (standard): {detail}"))
+        }
+        DispositionKind::Pointer => {
+            // PREPARED, never written to AGENTS.md itself:
+            // steering files change through the human-only gate
+            // path (the user, or a run they approve).
+            let dir = cwd.join(".oah");
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("pending-pointers.md");
+            let mut text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+                "# Pending AGENTS.md pointers\n\nPrepared by `oah learn --apply` (disposition: pointer). Move a line into AGENTS.md yourself — the harness never writes steering files silently.\n".to_string()
+            });
+            text.push_str(&format!("\n- {} (lesson {})\n", lesson.text, lesson.id));
+            std::fs::write(&path, text)?;
+            let detail = format!(
+                "prepared in {} — move it into AGENTS.md through the human-only gate path",
+                path.display()
+            );
+            store.set_disposition(
+                lesson_id,
+                Disposition {
+                    kind: DispositionKind::Pointer,
+                    status: DispositionStatus::Prepared,
+                    detail: detail.clone(),
+                },
+            )?;
+            let updated = store
+                .lessons()
+                .iter()
+                .find(|l| l.id == lesson_id)
+                .cloned()
+                .unwrap();
+            record_lesson_in_graph(&updated, Some((&path.display().to_string(), "prepared AGENTS.md pointer")));
+            Ok(format!("prepared (pointer): {detail}"))
+        }
+        DispositionKind::Prune => Ok(
+            "prune is a flag, not an action: this lesson is listed in `oah discover`'s hygiene report; pruning it (or the steering it points at) is a human edit".to_string(),
+        ),
+    }
+}
+
+fn cmd_learn(
+    show_candidates: bool,
+    apply: Option<String>,
+    command: Option<String>,
+) -> Result<i32> {
     use open_agent_harness::lessons::{Lesson, LessonStatus};
     fn print_lesson(l: &Lesson) {
         println!("  [{}] {}", l.kind, l.text);
         println!(
-            "      key: {} | evidence: {} | created: {:.0}",
+            "      id: {} | key: {} | evidence: {} | created: {:.0}",
+            l.id,
             l.key,
             l.evidence.join(", "),
             l.created
@@ -4078,8 +4324,32 @@ fn cmd_learn(show_candidates: bool) -> Result<i32> {
         if let Some(c) = l.last_confirmed {
             println!("      last confirmed: {c:.0}");
         }
+        if let Some(d) = &l.disposition {
+            println!(
+                "      disposition: {} ({:?}){}",
+                d.kind.label(),
+                d.status,
+                if d.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", d.detail)
+                }
+            );
+        }
     }
-    let store = LessonStore::open()?;
+    let mut store = LessonStore::open()?;
+    if let Some(id) = &apply {
+        match apply_disposition(&mut store, id, command.as_deref()) {
+            Ok(msg) => {
+                println!("lesson {id}: {msg}");
+                return Ok(0);
+            }
+            Err(e) => {
+                eprintln!("[oah] learn --apply: {e}");
+                return Ok(2);
+            }
+        }
+    }
     let established = store.established();
     println!("Established lessons (injected into run prompts):");
     if established.is_empty() {
@@ -4979,7 +5249,11 @@ async fn main() {
         },
         Command::Map { action } => cmd_map(action),
         Command::Discover { import } => cmd_discover(import),
-        Command::Learn { candidates } => cmd_learn(candidates),
+        Command::Learn {
+            candidates,
+            apply,
+            command,
+        } => cmd_learn(candidates, apply, command),
         Command::Agents {
             session,
             clean,

@@ -65,6 +65,14 @@ pub enum NodeType {
     /// the harness knows about its environment; see
     /// `docs/DISCOVERY.md`.
     Discovery,
+    /// oah EXTENSION (not a paper Table 1 row): an established
+    /// self-improvement lesson (attrs: kind="lesson", lesson_id,
+    /// lesson_kind, disposition). Recorded when a lesson is
+    /// established and when its disposition is applied, with a
+    /// Provenance edge to the Artifact the disposition produced
+    /// (a checks file, the standards file, a pending pointer);
+    /// see `docs/KARPATHY-POCOCK.md`.
+    Lesson,
 }
 
 // ---------------------------------------------------------------------------
