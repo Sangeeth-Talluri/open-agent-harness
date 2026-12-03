@@ -619,8 +619,8 @@ pub struct Track {
     pub owned_files: Vec<String>,
     pub done_criteria: String,
     /// Names of tracks that must complete before this one may
-    /// start (the frontier engine: blocking edges, from Pocock's
-    /// implement-spec / to-tickets via the skill review). The
+    /// start (the frontier engine: blocking edges between
+    /// tracks, adopted from the internal skill review). The
     /// scheduler runs the *ready frontier* — tracks whose
     /// blockers are all done — concurrently, and recomputes the
     /// frontier after every wave.

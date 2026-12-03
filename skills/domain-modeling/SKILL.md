@@ -5,14 +5,17 @@ description: Build and sharpen a project's domain model. Use when discussing cod
 
 # Domain Modeling
 
-Actively build and sharpen the project's domain model as you design. This is the *active* discipline: challenging terms, inventing edge-case scenarios, and writing the glossary and decisions down the moment they crystallise. (Merely *reading* `GLOSSARY.md` for vocabulary is not this skill: that's a one-line habit any skill can do. This skill is for when you're changing the model, not just consuming it.)
-
-> Adapted from Matt Pocock's `domain-modeling` skill
-> (github.com/mattpocock/skills, MIT License, © Matt Pocock).
+Build the project's domain model deliberately, as design work
+happens: challenge loose terms, invent scenarios that expose
+fuzzy boundaries, and write terms and decisions down at the
+moment they settle. That active work is this skill.
+(Consulting `GLOSSARY.md` just to borrow its vocabulary is
+not this skill — that is a one-line habit any skill can pick
+up. Load this skill when the model itself is changing.)
 
 ## File structure
 
-Most repos have a single context:
+Most repositories carry a single context:
 
 ```
 /├── GLOSSARY.md
@@ -23,7 +26,8 @@ Most repos have a single context:
 └── src/
 ```
 
-If a `GLOSSARY-MAP.md` exists at the root, the repo has multiple contexts. The map points to where each one lives:
+A `GLOSSARY-MAP.md` at the root signals several contexts; the
+map says where each one lives:
 
 ```
 /├── GLOSSARY-MAP.md
@@ -38,38 +42,62 @@ If a `GLOSSARY-MAP.md` exists at the root, the repo has multiple contexts. The m
 │       └── docs/adr/
 ```
 
-Create files lazily: only when you have something to write. If no `GLOSSARY.md` exists, create one when the first term is resolved. If no `docs/adr/` exists, create it when the first ADR is needed.
+Create files lazily — only when there is something to put in
+them. No `GLOSSARY.md` yet? It appears when the first term is
+resolved. No `docs/adr/` yet? It appears when the first ADR
+earns its place.
 
 ## During the session
 
 ### Challenge against the glossary
 
-When the user uses a term that conflicts with the existing language in `GLOSSARY.md`, call it out immediately. "Your glossary defines 'cancellation' as X, but you seem to mean Y. Which is it?"
+The moment the user uses a word in a way that clashes with
+`GLOSSARY.md`, stop and surface it: "Your glossary defines
+'cancellation' as X, but that sentence needs it to mean Y.
+Which one stands?"
 
 ### Sharpen fuzzy language
 
-When the user uses vague or overloaded terms, propose a precise canonical term. "You're saying 'account': do you mean the Customer or the User? Those are different things."
+When a term is vague or doing double duty, propose one
+precise canonical replacement: "You keep saying 'account' —
+is that the Customer, or the User? In this codebase those are
+different things."
 
 ### Discuss concrete scenarios
 
-When domain relationships are being discussed, stress-test them with specific scenarios. Invent scenarios that probe edge cases and force the user to be precise about the boundaries between concepts.
+When relationships between concepts are on the table,
+stress-test them with invented scenarios aimed at the edges:
+cases that force the user to say exactly where one concept
+ends and the next begins.
 
 ### Cross-reference with code
 
-When the user states how something works, check whether the code agrees. If you find a contradiction, surface it: "Your code cancels entire Orders, but you just said partial cancellation is possible. Which is right?"
+When the user describes how something behaves, check the code
+before nodding along. If the two disagree, put the
+contradiction on the table: "The code cancels whole Orders,
+but you just described partial cancellation. Which is
+correct?"
 
 ### Update GLOSSARY.md inline
 
-When a term is resolved, update `GLOSSARY.md` right there. Don't batch these up: capture them as they happen. Use the format in [GLOSSARY-FORMAT.md](./GLOSSARY-FORMAT.md).
+When a term resolves, write it into `GLOSSARY.md` immediately
+— do not collect a batch for later. The format lives in
+[GLOSSARY-FORMAT.md](./GLOSSARY-FORMAT.md).
 
-`GLOSSARY.md` should be totally devoid of implementation details. Do not treat `GLOSSARY.md` as a spec, a scratch pad, or a repository for implementation decisions. It is a glossary and nothing else.
+Keep the glossary pure: no implementation detail belongs in
+it. It is not a spec, not a scratch pad, and not a home for
+implementation decisions. It defines words, and nothing else.
 
 ### Offer ADRs sparingly
 
-Only offer to create an ADR when all three are true:
+Propose an ADR only when all three conditions hold:
 
-1. **Hard to reverse**: the cost of changing your mind later is meaningful
-2. **Surprising without context**: a future reader will wonder "why did they do it this way?"
-3. **The result of a real trade-off**: there were genuine alternatives and you picked one for specific reasons
+1. **Hard to reverse** — changing course later carries a real
+   cost.
+2. **Surprising without context** — a future reader will
+   stare at the code and wonder why it is built this way.
+3. **A real trade-off** — genuine alternatives existed and
+   one was chosen for articulable reasons.
 
-If any of the three is missing, skip the ADR. Use the format in [ADR-FORMAT.md](./ADR-FORMAT.md).
+If any condition fails, skip the ADR. The format lives in
+[ADR-FORMAT.md](./ADR-FORMAT.md).

@@ -33,7 +33,7 @@ must say *why* a smell matters in this diff, or not raise it.
   several places; a new case must be hunted down everywhere.
 - **Speculative Generality** — abstraction, parameters, or
   hooks built for needs nobody has yet (this is also the
-  Karpathy simplicity principle: no features beyond what was
+  simplicity-first principle: no features beyond what was
   asked, no abstractions for single-use code).
 - **Message Chains** — long `a.b().c().d()` navigation; the
   caller depends on every link's shape.

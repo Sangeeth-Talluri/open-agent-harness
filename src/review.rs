@@ -1,4 +1,4 @@
-//! The two-axis critic (Pocock's code-review, via the skill
+//! The two-axis critic (adopted from the internal skill
 //! review): every review runs TWO fresh-context axes in
 //! parallel and reports them side by side — never merged into
 //! one verdict-shaped blob, because the axes answer different

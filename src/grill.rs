@@ -1,5 +1,5 @@
-//! Grilling (Pocock's grilling / grill-with-docs, via the skill
-//! review): settle a decision tree one frontier at a time.
+//! Grilling (adopted from the internal skill review): settle a
+//! decision tree one frontier at a time.
 //!
 //! The model proposes a tree of decisions up front — each
 //! decision has a recommended answer and may be blocked by

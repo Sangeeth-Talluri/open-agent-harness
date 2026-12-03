@@ -5,14 +5,11 @@ description: Use when writing a PR body.
 
 # PR body
 
-> Adapted from Matt Pocock's `pr` skill
-> (github.com/mattpocock/skills, MIT License, © Matt Pocock),
-> which itself credits Dex Horthy's `show-me` skill at
-> HumanLayer. In this harness the agent never pushes (the
-> human-only gate owns that); this skill shapes the PR body a
-> human pastes, or the ship-phase report of an orchestrate run.
+In this harness the agent never pushes (the human-only gate
+owns that); this skill shapes the PR body a human pastes, or
+the ship-phase report of an orchestrate run.
 
-Use this template for writing the PR body:
+Write the PR body to this template:
 
 ```markdown
 ## Summary
@@ -37,13 +34,14 @@ Use this template for writing the PR body:
 
 ## Sections
 
-Skip all preambles and keep prose brief. Use the user's domain language from `GLOSSARY.md`.
+Skip every preamble and keep the prose brief. Use the user's
+domain language from `GLOSSARY.md`.
 
 ### Summary
 
-Pick the smallest view that makes the key point clear.
+Choose the smallest view that makes the key point obvious.
 
-- Show logic or an algorithm as pseudocode:
+- Logic or an algorithm reads best as pseudocode:
 
 ```text
 on(save)
@@ -53,7 +51,7 @@ on(save)
   return fresh result
 ```
 
-- Show runtime control flow as a call tree:
+- Runtime control flow reads best as a call tree:
 
 ```text
 submitForm
@@ -63,7 +61,8 @@ submitForm
   navigateToSession
 ```
 
-- Show UI structure as a component tree, including state and module boundaries that matter:
+- UI structure reads best as a component tree, with the state
+  and module boundaries that matter:
 
 ```text
 <SessionPage> (apps/example/src/routes/session.tsx)
@@ -72,7 +71,8 @@ submitForm
     <RunSkillButton> (packages/ui)
 ```
 
-- Show file responsibility or a broad refactor as a shallow file tree:
+- File responsibility, or a broad refactor, reads best as a
+  shallow file tree:
 
 ```text
 src/
@@ -81,7 +81,8 @@ src/
 └── transport/      # sends API requests
 ```
 
-- Show component interaction, control flow, or data flow with Mermaid:
+- Component interaction, control flow, or data flow can take
+  a Mermaid diagram:
 
 ```mermaid
 sequenceDiagram
@@ -93,7 +94,9 @@ sequenceDiagram
     Daemon-->>UI: stream result
 ```
 
-- Use `diff` when the point is what changes and the surrounding shape already exists. Match the diff shape to the topic.
+- Reach for `diff` when the point is the change itself and
+  the surrounding shape already exists. Match the diff's
+  shape to the topic.
 
 For a component change:
 
@@ -111,7 +114,7 @@ For a file-layout change:
 ```diff
  src/
  ├── commands/
-+│   └── show-me.ts       # expands the slash command
++│   └── expand-skill.ts  # expands the slash command
  ├── sessions/
 -└── transport.ts
 +└── transport/
@@ -143,7 +146,9 @@ For a state or control-flow change:
 +  invalidate cache
 ```
 
-- Show the whole block when most of it is new, when omitted context would hide ownership or order, or when the user needs a copyable target shape:
+- Show the whole block when most of it is new, when trimming
+  context would hide ownership or order, or when the user
+  needs a shape they can copy as a target:
 
 ```ts
 function expandSkill(command: string): string {
@@ -154,20 +159,35 @@ function expandSkill(command: string): string {
 
 #### Guidance
 
-Place each visual next to the short text it supports. Keep only the calls, files, props, states, and boundaries needed to answer the user's current question or the options to resolve the current discussion point.
+Place each visual beside the short text it supports. Keep
+only the calls, files, props, states, and boundaries needed
+to answer the user's current question or settle the point
+under discussion.
 
-You may use one of these, you may use several, it is unlikely you will use all of them. Use your judgement and don't overwhelm the user.
+One visual may suffice; several may earn their place; all of
+them at once almost never do. Use judgement, and do not
+overwhelm the reader.
 
 ### Evidence
 
-Concrete evidence that the change works. Show a before and after.
+Concrete proof the change works, shown as a before and an
+after.
 
-Screenshots are S-tier - when the environment is set up for it and the change is visual.
+Screenshots are S-tier when the environment supports them and
+the change is visual.
 
-Execution-based evidence is A-tier. Test results, console output. Show the exact test that now fails and passes, using pseudocode.
+Execution evidence is A-tier: test results, console output.
+Show the exact test that failed before and passes now, using
+pseudocode where needed.
 
 ### Merge Danger
 
-Describe whether it's a one-way or two-way door. You can walk back through two-way doors, but not one-way doors. A PR that is cheap to roll back is lower risk. Changes that involve destructive actions or hard-to-reverse decisions are one-way doors.
+State whether this is a one-way or a two-way door. A two-way
+door can be walked back through; a one-way door cannot. A PR
+that rolls back cheaply is lower risk; destructive actions
+and hard-to-reverse decisions are one-way doors.
 
-The blast radius is the potential impact or scope of the changes introduced by this PR. Consider all possibilities. Examples are layout shift, breakages for consumers, mobile responsiveness, etc.
+The blast radius is the potential impact or scope of what
+this PR introduces. Consider everything it could touch:
+layout shift, breakages for consumers, mobile responsiveness,
+and the like.

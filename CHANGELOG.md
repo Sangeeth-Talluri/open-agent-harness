@@ -2,11 +2,11 @@
 
 ## 0.3.0 — 2026-12-03
 
-- **Karpathy/Pocock milestone** (see `docs/KARPATHY-POCOCK.md`):
-  seven built-in skills adapted/derived from the two reviewed
-  collections (Pocock's under MIT with attribution; Karpathy's
-  four principles re-implemented as original text in
-  `coding-discipline`, its repo carrying no license), plus five
+- **Skills & workflow milestone** (see
+  `docs/SKILLS-AND-WORKFLOW.md`): seven built-in skills written
+  for this harness — coding discipline, deep-module design,
+  evidence-first debugging, domain modeling, architecture
+  review, PR bodies, and test-driven development — plus five
   core adaptations:
   - `oah diagnose` + a red-capable preflight for `oah loop`
     (a passing or unrunnable check refuses the run before

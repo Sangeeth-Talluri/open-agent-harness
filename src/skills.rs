@@ -27,8 +27,8 @@
 //! same human-only gate, same result budget, and the load appears in
 //! the trace as a tool span like any other tool call.
 //!
-//! **Invocation modes** (from Pocock's SKILL-MECHANICS, via the
-//! skill review): a skill whose frontmatter sets
+//! **Invocation modes** (adopted from the internal skill
+//! review): a skill whose frontmatter sets
 //! `disable-model-invocation: true` is user-invoked — it is left
 //! out of the system-prompt listing (no permanent context load)
 //! and loads only when the user names it. `oah skills lint`
@@ -98,7 +98,7 @@ pub struct Skill {
     pub path: PathBuf,
     pub origin: SkillOrigin,
     /// Frontmatter `disable-model-invocation: true` (the invocation
-    /// mode from Pocock's SKILL-MECHANICS, via the skill review):
+    /// mode adopted from the internal skill review):
     /// the skill is NOT advertised in the system-prompt listing —
     /// model-invoked skills pay permanent context load for
     /// discoverability, user-invoked ones pay zero — but it stays
@@ -374,8 +374,8 @@ impl SkillCatalog {
 // ---------------------------------------------------------------------------
 
 /// One lint finding for one skill. Lint is advisory: it never
-/// blocks discovery or a run; it names the document problems the
-/// writing-for-agents review identified (a skill is an agent
+/// blocks discovery or a run; it names the document problems an
+/// internal review of agent-facing documents identified (a skill is an agent
 /// document, and its failure modes are document failure modes).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkillLint {
@@ -636,7 +636,7 @@ mod tests {
     #[test]
     fn shipped_builtin_skills_parse_and_discover() {
         // The skills that ship in the repo's own skills/ directory
-        // (release-check plus the Karpathy/Pocock milestone set)
+        // (release-check plus the skills-and-workflow milestone set)
         // must all parse and be discoverable through the normal
         // mechanism — a broken built-in must fail CI, not a user.
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

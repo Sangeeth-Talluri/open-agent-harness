@@ -1,7 +1,6 @@
 //! The surgical gate: diff-scope enforcement against declared
-//! ownership (Karpathy's §3 — "every changed line should trace
-//! directly to the user's request" — mechanized, via the skill
-//! review).
+//! ownership — the surgical-changes principle (every changed
+//! line must trace directly to the user's request), mechanized.
 //!
 //! oah has always *declared* scope — BuildContract ownership,
 //! swarm track `owned_files` — but declaration was not

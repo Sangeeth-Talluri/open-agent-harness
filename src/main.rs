@@ -153,7 +153,7 @@ enum Command {
     /// Wayfinder maps: named decision maps in the Agent Graph
     /// (destination, decision tickets, fog, out-of-scope). A map
     /// has no build verb — it hands off to a contract when its
-    /// frontier empties. See docs/KARPATHY-POCOCK.md.
+    /// frontier empties. See docs/SKILLS-AND-WORKFLOW.md.
     Map {
         #[command(subcommand)]
         action: MapAction,
@@ -3059,7 +3059,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     println!("[oah orchestrate] phase: build");
     let tp = trace_path(&run_args)?;
     let mut swarm_build: Option<SwarmBuild> = None;
-    // Surgical scope (Karpathy §3 mechanized): the build's diff
+    // Surgical scope (the surgical-changes principle, mechanized): the build's diff
     // partitioned against the declared ownership (contract +
     // swarm tracks). Filled in by whichever build path runs.
     let mut scope_report: Option<open_agent_harness::surgical::ScopeReport> = None;

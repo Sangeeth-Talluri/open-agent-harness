@@ -1,4 +1,4 @@
-//! Wayfinder maps (Pocock's wayfinder, via the skill review):
+//! Wayfinder maps (adopted from the internal skill review):
 //! a map is a named subgraph in the Agent Graph — a destination
 //! node, typed decision tickets hanging off it, fog nodes for
 //! work too fuzzy to schedule, and out-of-scope nodes that are

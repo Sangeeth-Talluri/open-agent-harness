@@ -10,11 +10,9 @@ agent goes wrong: silent assumptions, speculative complexity,
 drive-by edits, and goals nobody can verify. The rules bias
 toward caution over speed; for trivial tasks, use judgment.
 
-These rules restate, in this harness's own words, the four
-principles Andrej Karpathy published about LLM coding pitfalls
-(X post, January 2026), as packaged by the
-`multica-ai/andrej-karpathy-skills` collection. The ideas are
-his; the wording here is original.
+Each rule below pairs the discipline with a self-test. When a
+rule and the immediate task pull in different directions, say
+so out loud rather than quietly breaking the rule.
 
 ## 1. Think before coding
 

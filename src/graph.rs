@@ -71,7 +71,7 @@ pub enum NodeType {
     /// established and when its disposition is applied, with a
     /// Provenance edge to the Artifact the disposition produced
     /// (a checks file, the standards file, a pending pointer);
-    /// see `docs/KARPATHY-POCOCK.md`.
+    /// see `docs/SKILLS-AND-WORKFLOW.md`.
     Lesson,
 }
 

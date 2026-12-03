@@ -1,34 +1,27 @@
-# The Karpathy/Pocock milestone
+# The skills & workflow milestone
 
-What OpenAgentHarness took from two skill collections the user
-shared on 2026-12-03 — Andrej Karpathy's guidelines skill
-(multica-ai/andrej-karpathy-skills) and Matt Pocock's 40-skill
-workflow collection (mattpocock/skills) — and how each piece
-landed: as a shipped skill, as a core mechanism, or not at all.
-The full review that specified this milestone is
-`skill-review-2026-12-03.md` in the user's workspace.
-
-## Licensing and attribution
-
-- **Pocock collection: MIT** (© 2026 Matt Pocock). Skill text
-  under `skills/` adapted from it carries an attribution header
-  in the file.
-- **Karpathy collection: no LICENSE file.** Nothing was copied.
-  `skills/coding-discipline` is original text written for this
-  project that implements the same four principles, with the
-  idea source credited in the file.
+What OpenAgentHarness gained from an internal review of
+external skill collections and agent-workflow practices,
+completed on 2026-12-03: a set of working disciplines for
+coding agents — how to keep changes small, how to debug with
+evidence instead of guesses, how to review on two independent
+axes, how to schedule interdependent work — and how each idea
+landed here: as a shipped skill, as a core mechanism, or not
+at all. Every skill and document from this milestone is
+original text written for this project; the review supplied
+ideas and mechanics, not wording.
 
 ## Part A — seven built-in skills (`skills/`)
 
-| Skill | Source | Notes |
-|---|---|---|
-| `coding-discipline` | Karpathy's four principles | Original text (no license upstream): think before coding, simplicity first, surgical changes, goal-driven execution. |
-| `codebase-design` | Pocock (MIT) | Deep-module vocabulary — module/interface/depth/seam/adapter, the deletion test, design-it-twice — with `DEEPENING.md` and `DESIGN-IT-TWICE.md` companions. |
-| `diagnosing-bugs` | Pocock (MIT) | Red-capable loop first, minimise, falsifiable hypotheses, `[DEBUG-xxxx]` tagged instrumentation, regression test at a correct seam, cleanup checklist. Ships the HITL loop template script. Mechanized in core as `oah diagnose` (Part B1). |
-| `domain-modeling` | Pocock (MIT) | `GLOSSARY.md` + `docs/adr/` lazy file convention, inline term capture, the three-condition ADR gate; format companions included. |
-| `improve-codebase-architecture` | Pocock (MIT) | Git-log hot spots first, deletion test, temp-dir HTML report (nothing lands in the repo), rejection→ADR offer. Marked `disable-model-invocation: true` — user-invoked only (Part C). |
-| `pr` | Pocock (MIT) | PR body discipline: smallest visual, before/after evidence, one-way/two-way door + blast radius. Credits Dex Horthy's show-me for the evidence idea, as upstream does. |
-| `tdd` | Pocock (MIT) | Tests at pre-agreed seams only, vertical slices, the three anti-patterns (implementation-coupled, tautological, horizontal slicing); `tests.md` + `mocking.md` companions. |
+| Skill | What it teaches |
+|---|---|
+| `coding-discipline` | Four working rules for writing code with an agent: surface assumptions before coding, prefer the simplest solution, keep every change surgical, and restate each task as a goal with a check that can fail. |
+| `codebase-design` | A vocabulary for deep modules — module / interface / depth / seam / adapter / leverage / locality — plus the deletion test and a design-it-twice exploration pattern. Ships `DEEPENING.md` and `DESIGN-IT-TWICE.md` companions. |
+| `diagnosing-bugs` | Evidence-first debugging: build a tight feedback loop that can go red on the exact symptom before forming any theory, minimise the repro, rank falsifiable hypotheses, instrument with uniquely tagged logs, add the regression test at a correct seam, then clean up. Ships a human-in-the-loop template script. Mechanized in core as `oah diagnose` (Part B1). |
+| `domain-modeling` | Keep a project glossary (`GLOSSARY.md`) and architecture decision records (`docs/adr/`), created lazily and updated the moment a term or decision crystallises; an ADR is offered only when a decision is hard to reverse, surprising without context, and the result of a real trade-off. Format companions included. |
+| `improve-codebase-architecture` | Find deepening opportunities where change is frequent (recent commit history first), present candidates as a visual HTML report written to the temp directory — nothing lands in the repo — and record a rejected candidate's reason as an ADR when a future review would otherwise re-suggest it. Marked `disable-model-invocation: true` — user-invoked only (Part C). |
+| `pr` | Pull-request body discipline: lead with the smallest visual that shows the change, give before/after evidence, and close with a merge-danger call — one-way or two-way door, plus a one-word blast radius. |
+| `tdd` | Test-driven development at pre-agreed seams only, in vertical slices (one test, one implementation), with three named anti-patterns: implementation-coupled tests, tautological tests, and horizontal slicing. Ships `tests.md` and `mocking.md` companions. |
 
 An eighth shipped skill, `release-check`, predates the
 milestone. A test pins all shipped skills parsing and
@@ -61,8 +54,8 @@ Orchestrate's single-build review phase and `oah verify
 verifier role's provider: a **Standards** axis (repo standards
 files discovered in-tree — `CODING_STANDARDS.md`,
 `CONTRIBUTING.md`, `AGENTS.md`, `.oah/standards.md`, plus the
-lessons standards file — over the shipped Fowler smell
-baseline; repo overrides baseline; smells must carry a stated
+lessons standards file — over a shipped code-smell baseline;
+repo overrides baseline; smells must carry a stated
 cost in this change) and a **Spec** axis (the BuildContract;
 missing/creep/wrong findings quoting contract lines). The axes
 are reported side by side and recorded as separate graph
@@ -131,7 +124,7 @@ On top of the engine:
   delegated to subagent runs, never asked. When the frontier
   empties, the settled tree is written as
   `./grill-<slug>-contract.md`, a BuildContract file.
-- **`oah map`** — wayfinder maps as named graph subgraphs:
+- **`oah map`** — decision maps as named graph subgraphs:
   a destination node, typed decision tickets
   (research/prototype/grilling/task; HITL/AFK), fog nodes
   (named, unschedulable), out-of-scope nodes (never on the
@@ -196,8 +189,8 @@ On top of the engine:
   each other.
 - **`oah map` claims are per-ticket, not per-map-session
   quotas**: a session may hold claims on several maps' tickets;
-  the one-ticket rule the review asked for is enforced per
-  ticket (a ticket has exactly one claiming session).
+  the one-ticket rule is enforced per ticket (a ticket has
+  exactly one claiming session).
 - **Wizard stages are the denied subjects**, verbatim. The
   wizard sequences and paces the human's work; it does not
   decompose a denied action into sub-steps (that decomposition

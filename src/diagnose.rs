@@ -1,5 +1,5 @@
 //! `oah diagnose`: the diagnosing-bugs discipline as a harness
-//! workflow (Pocock's diagnosing-bugs, via the skill review).
+//! workflow (adopted from the internal skill review).
 //!
 //! The phases, in order, none skippable:
 //!
