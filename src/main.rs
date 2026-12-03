@@ -1560,6 +1560,108 @@ fn cmd_agents(
         }
         return Ok(0);
     }
+    let u = ui::out();
+    if u.rich {
+        println!(
+            "{}",
+            u.rule(Some(&format!(
+                "team · session {}",
+                files.session_id
+            )))
+        );
+        if files.agents.is_empty() {
+            println!("{}", u.paint(ui::Role::Dim, "roster: no agents"));
+        } else {
+            let rows: Vec<Vec<String>> = files
+                .agents
+                .iter()
+                .map(|a| {
+                    let state = a.state.as_str();
+                    let state_cell = match state {
+                        "running" | "working" => u.paint(ui::Role::Accent, state),
+                        "done" | "completed" | "idle" => {
+                            u.paint(ui::Role::Success, state)
+                        }
+                        "failed" | "stopped" => u.paint(ui::Role::Danger, state),
+                        _ => state.to_string(),
+                    };
+                    vec![
+                        a.name.clone(),
+                        state_cell,
+                        format!("{}/{}", a.provider, a.model),
+                        format!("{}", a.steps),
+                        ui::human_tokens(a.input_tokens + a.output_tokens),
+                        ui::human_cost(a.cost_usd),
+                    ]
+                })
+                .collect();
+            println!(
+                "{}",
+                u.table(&["agent", "state", "model", "steps", "tokens", "cost"], &rows)
+            );
+        }
+        if files.board.is_empty() {
+            println!("\n{}", u.paint(ui::Role::Dim, "task board: no tasks"));
+        } else {
+            println!("\n{}", u.rule(Some("task board")));
+            let rows: Vec<Vec<String>> = files
+                .board
+                .iter()
+                .map(|t| {
+                    let status = t.status.as_str();
+                    let status_cell = match status {
+                        "done" => u.paint(ui::Role::Success, status),
+                        "claimed" | "in_progress" | "in progress" => {
+                            u.paint(ui::Role::Accent, status)
+                        }
+                        "blocked" => u.paint(ui::Role::Danger, status),
+                        _ => status.to_string(),
+                    };
+                    let waits = if !t.blocked_by_list.is_empty() {
+                        t.blocked_by_list
+                            .iter()
+                            .map(|d| format!("#{d}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    } else {
+                        t.blocked_by.clone().unwrap_or_default()
+                    };
+                    vec![
+                        format!("#{}", t.id),
+                        status_cell,
+                        t.title.clone(),
+                        t.owner.clone().unwrap_or_default(),
+                        waits,
+                    ]
+                })
+                .collect();
+            println!(
+                "{}",
+                u.table(&["#", "status", "title", "owner", "waits on"], &rows)
+            );
+        }
+        if files.blackboard.is_empty() {
+            println!("\n{}", u.paint(ui::Role::Dim, "blackboard: empty"));
+        } else {
+            println!(
+                "\n{}",
+                u.rule(Some(&format!(
+                    "blackboard · {} key(s)",
+                    files.blackboard.len()
+                )))
+            );
+            for (k, e) in &files.blackboard {
+                let first = e.value.lines().next().unwrap_or("");
+                println!(
+                    "  {} {} {}",
+                    u.paint(ui::Role::Bold, k),
+                    u.paint(ui::Role::Faint, &format!("(by {})", e.writer)),
+                    open_agent_harness::team::preview(first, 120)
+                );
+            }
+        }
+        return Ok(0);
+    }
     println!("session: {}", session_path.display());
     println!(
         "{}",
@@ -5131,6 +5233,210 @@ fn cmd_skills_list() -> Result<i32> {
     Ok(0)
 }
 
+/// The rich rendering of a wayfinder map: the destination at
+/// the root, then a tree of sections — decisions so far (with
+/// their answers), the claimable frontier, blocked tickets
+/// (with what they wait on), claimed tickets, fog, and
+/// out-of-scope entries. Same data as `map::render_map`; the
+/// tree is the TTY dress.
+fn print_map_tree(g: &open_agent_harness::graph::Graph, map: &str) {
+    use open_agent_harness::map as wmap;
+    let u = ui::out();
+    let dest = g
+        .nodes()
+        .iter()
+        .find(|n| {
+            n.attrs.get("kind").and_then(|v| v.as_str()) == Some("map")
+                && n.attrs.get("map").and_then(|v| v.as_str()) == Some(map)
+        })
+        .map(|n| {
+            n.attrs
+                .get("destination")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&n.label)
+                .to_string()
+        });
+    let Some(destination) = dest else {
+        println!("no map '{map}'");
+        return;
+    };
+    let all = wmap::tickets(g, map);
+    let front = wmap::frontier(g, map);
+    let decisions = wmap::decisions_so_far(g, map);
+    let short_id = |id: &str| id.rsplit(':').next().unwrap_or(id).to_string();
+
+    // Sections: (header, child lines). Rendered with tree
+    // branches; the last section's children lose the vertical.
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    {
+        let mut kids = Vec::new();
+        for (q, a) in &decisions {
+            kids.push(format!(
+                "{q}\n{} {}",
+                u.mark(ui::Glyph::Arrow, ui::Role::Success),
+                u.paint(ui::Role::Dim, a)
+            ));
+        }
+        if kids.is_empty() {
+            kids.push(u.paint(ui::Role::Faint, "(none yet)"));
+        }
+        sections.push((
+            format!(
+                "{} decisions so far ({}) {}",
+                u.mark(ui::Glyph::Check, ui::Role::Success),
+                decisions.len(),
+                u.paint(ui::Role::Faint, "— generated from closed tickets")
+            ),
+            kids,
+        ));
+    }
+    {
+        let mut kids = Vec::new();
+        for t in &front {
+            kids.push(format!(
+                "[{} · {}] {} {}",
+                t.ticket_type,
+                t.mode,
+                t.question,
+                u.paint(ui::Role::Faint, &short_id(&t.id))
+            ));
+        }
+        if kids.is_empty() {
+            kids.push(u.paint(ui::Role::Faint, "(empty)"));
+        }
+        sections.push((
+            format!(
+                "{} frontier ({} claimable)",
+                u.mark(ui::Glyph::Dot, ui::Role::Accent),
+                front.len()
+            ),
+            kids,
+        ));
+    }
+    let blocked: Vec<&wmap::MapTicket> = all
+        .iter()
+        .filter(|t| {
+            t.role == "ticket" && t.status == "open" && !front.iter().any(|f| f.id == t.id)
+        })
+        .collect();
+    if !blocked.is_empty() {
+        let kids = blocked
+            .iter()
+            .map(|t| {
+                format!(
+                    "{} {}",
+                    t.question,
+                    u.paint(
+                        ui::Role::Warn,
+                        &format!("— waiting on {}", t.blocked_by.join(", "))
+                    )
+                )
+            })
+            .collect();
+        sections.push((
+            format!(
+                "{} blocked ({})",
+                u.mark(ui::Glyph::HollowDot, ui::Role::Warn),
+                blocked.len()
+            ),
+            kids,
+        ));
+    }
+    let claimed: Vec<&wmap::MapTicket> =
+        all.iter().filter(|t| t.status == "claimed").collect();
+    if !claimed.is_empty() {
+        let kids = claimed
+            .iter()
+            .map(|t| format!("{} {}", t.question, u.paint(ui::Role::Faint, &short_id(&t.id))))
+            .collect();
+        sections.push((
+            format!(
+                "{} claimed ({}) {}",
+                u.mark(ui::Glyph::HollowDot, ui::Role::Accent),
+                claimed.len(),
+                u.paint(ui::Role::Faint, "— in a session now")
+            ),
+            kids,
+        ));
+    }
+    let fog: Vec<&wmap::MapTicket> = all.iter().filter(|t| t.role == "fog").collect();
+    if !fog.is_empty() {
+        let kids = fog
+            .iter()
+            .map(|t| u.paint(ui::Role::Dim, &t.question))
+            .collect();
+        sections.push((
+            format!(
+                "{} fog ({}) {}",
+                u.mark(ui::Glyph::Fog, ui::Role::Warn),
+                fog.len(),
+                u.paint(
+                    ui::Role::Faint,
+                    "— too fuzzy to schedule, sharpen into tickets"
+                )
+            ),
+            kids,
+        ));
+    }
+    let oos: Vec<&wmap::MapTicket> =
+        all.iter().filter(|t| t.role == "out_of_scope").collect();
+    if !oos.is_empty() {
+        let kids = oos
+            .iter()
+            .map(|t| u.paint(ui::Role::Dim, &t.question))
+            .collect();
+        sections.push((
+            format!(
+                "{} out of scope ({}) {}",
+                u.mark(ui::Glyph::Blocked, ui::Role::Danger),
+                oos.len(),
+                u.paint(ui::Role::Faint, "— never on the frontier")
+            ),
+            kids,
+        ));
+    }
+
+    println!(
+        "{} {} {}",
+        u.mark(ui::Glyph::Diamond, ui::Role::Accent),
+        u.paint(ui::Role::Bold, &format!("map '{map}'")),
+        u.paint(ui::Role::Faint, "— destination:")
+    );
+    println!("  {}", u.paint(ui::Role::Bold, &destination));
+    let n = sections.len();
+    for (i, (header, kids)) in sections.iter().enumerate() {
+        let last = i + 1 == n;
+        let branch = if last { u.tree_last() } else { u.tree_branch() };
+        println!("{} {}", branch, header);
+        let prefix = if last { "   " } else { "│  " };
+        let kn = kids.len();
+        for (j, kid) in kids.iter().enumerate() {
+            let kbranch = if j + 1 == kn {
+                u.tree_last()
+            } else {
+                u.tree_branch()
+            };
+            // A kid may carry continuation lines (a decision's
+            // answer): the first line takes the branch, the rest
+            // hang beneath it.
+            let mut kid_lines = kid.lines();
+            if let Some(first) = kid_lines.next() {
+                println!(
+                    "{prefix}{} {}",
+                    kbranch,
+                    ui::truncate(first, u.width.saturating_sub(8))
+                );
+            }
+            for cont in kid_lines {
+                println!(
+                    "{prefix}   {}",
+                    ui::truncate(cont, u.width.saturating_sub(11))
+                );
+            }
+        }
+    }
+}
+
 /// `oah skills lint`: the document checks from skills.rs, over
 /// every discovered skill. Advisory only — findings print, the
 /// exit code is 0 unless a skill is malformed (already a
@@ -5171,7 +5477,11 @@ fn cmd_map(action: MapAction) -> Result<i32> {
             println!("out-of-scope {id} added to map '{map}'");
         }
         MapAction::Show { map } => {
-            print!("{}", wmap::render_map(&g, &map));
+            if ui::out().rich {
+                print_map_tree(&g, &map);
+            } else {
+                print!("{}", wmap::render_map(&g, &map));
+            }
         }
         MapAction::List => {
             let mut names: Vec<String> = g
