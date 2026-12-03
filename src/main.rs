@@ -2678,7 +2678,9 @@ async fn cmd_login(provider: &str, code_arg: Option<String>) -> Result<()> {
         return Err(anyhow!("no code provided"));
     }
     let client = open_agent_harness::http::client();
-    let tokens = auth::exchange_code(&client, &cfg, &code, &verifier).await?;
+    let tokens = auth::exchange_code(&client, &cfg, &code, &verifier)
+        .await
+        .map_err(|e| anyhow!("OAuth login failed:\n{}", auth::error_chain(&e)))?;
     let mut stored = tokens.clone().into_stored();
     // Codex: pull the account id out of the id_token claims if present.
     if let (Some(id_token), StoredCredential::OAuth { account_id, .. }) =
@@ -3149,7 +3151,7 @@ async fn main() {
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {}", auth::error_chain(&e));
             std::process::exit(1);
         }
     }

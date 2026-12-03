@@ -316,6 +316,20 @@ impl TokenResponse {
     }
 }
 
+/// Render an error with its full cause chain, one cause per line.
+/// Used at user-facing failure points so a failed login or refresh
+/// names its real underlying cause — a TLS UnknownIssuer, an
+/// `invalid_grant` from the endpoint, a DNS failure — instead of
+/// only the top context line.
+pub fn error_chain(err: &anyhow::Error) -> String {
+    let mut out = err.to_string();
+    for cause in err.chain().skip(1) {
+        out.push_str("\n  caused by: ");
+        out.push_str(&cause.to_string());
+    }
+    out
+}
+
 pub async fn exchange_code(
     client: &reqwest::Client,
     cfg: &OAuthConfig,
@@ -462,7 +476,11 @@ impl Resolver {
                         });
                     }
                     if let (Some(rt), Some(cfg)) = (refresh_token, oauth_config(provider)) {
-                        let tokens = refresh_oauth(&self.client, &cfg, &rt).await?;
+                        let tokens = refresh_oauth(&self.client, &cfg, &rt)
+                            .await
+                            .map_err(|e| {
+                                anyhow!("OAuth token refresh failed:\n{}", error_chain(&e))
+                            })?;
                         let mut stored = tokens.clone().into_stored();
                         if let StoredCredential::OAuth {
                             refresh_token: ref mut new_rt,
@@ -541,6 +559,20 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let (_, challenge) = pkce_challenge(verifier);
         assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    #[test]
+    fn error_chain_renders_all_causes() {
+        let err = anyhow!("inner transport problem")
+            .context("middle layer")
+            .context("top context");
+        let rendered = error_chain(&err);
+        assert!(rendered.contains("top context"), "rendered: {rendered}");
+        assert!(rendered.contains("middle layer"), "rendered: {rendered}");
+        assert!(
+            rendered.contains("inner transport problem"),
+            "rendered: {rendered}"
+        );
     }
 
     #[test]
