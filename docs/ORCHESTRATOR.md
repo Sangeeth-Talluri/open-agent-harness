@@ -34,7 +34,8 @@ are mapped in their own rows below.
 | Auto evals — `oae replay` as the verifier gate | `src/eval.rs`: `EvalRunner` locates `oae` (PATH → `OAH_OAE_PATH` / `[eval] oae_path` → `python3 -m openagenteval` from the repo checkout) and grades the run's own trace with `oae replay` against a synthesised one-case dataset with trajectory-only evaluators (no expected answer is invented). `oah run --eval` (or `[eval] auto_eval`) appends the eval span and exits 2 when the eval fails. When no evaluator is found the verdict is an honest skip, never a fake grade. Honest-cost rule at the verdict layer: when the trace says its cost is unknown, `dollars_per_resolved` is forced to `None` even if `oae` printed a figure — `oae` prices unknown models at $0. |
 | Memory — session memory + recall before planning | `src/memory.rs`: `MemoryStore` (JSONL, same layout as sessions), token-overlap retrieval (shared-token score, ×1.5 for failure verdicts/signatures, recency bonus; zero-overlap is never a hit). `Agent::run` recalls before planning and inserts the brief as a user message after the task; the injected memory ids go in `trace.meta.memory_ids`. `oah memory search <query>` lists hits. No embeddings, no SQLite, no new dependencies. |
 | Knowledge graph — agent-graph state | `src/graph.rs`: the Agent Graph paper's node types (Agent, Run, Task, Span, Artifact, Check, Verdict, Failure, Memory, EvalCase) and edge families (causal, dependency, provenance, similarity + Used, ProducedBy, Verifies, DerivedFrom, DependsOn, FailedWith), stored as two JSONL files. `extract_from_trace` is deterministic extraction from recorded facts only (files touched, commands run, failure signatures, check outcomes). `verify_invariants` checks the paper's three invariants (every Verdict justified by a Check; every Memory derived from a Run; spans form a causal chain). Every run records its trace in the graph and appends a memory (with the `DerivedFrom` edge); verify runs record their checks. `oah graph file|failures|memories|check`. |
-| Agent teams — named agents, mailboxes, shared context, task board | `src/team.rs` + `src/worktree.rs` + the `team`/`context` tools and chat commands: a persistent team per session with named agents (own model via pin > router > session, own budgets, own child session), a persisted mailbox per agent (note / ask / follow-up / stop, delivered at step boundaries), a blackboard (shared key→text store, mirrored to the graph), a task board (claim/complete/block), and per-agent git worktrees (`oah-team/<name>` branches) when the run is inside a repository. Off by default (`[team] enabled = true`). See the Agent Teams section below. |
+| Agent teams — named agents, mailboxes, shared context, task board | `src/team.rs` + `src/worktree.rs` + the `team`/`context` tools and chat commands: a persistent team per session with named agents (own model via pin > router > session, own budgets, own child session), a persisted mailbox per agent (note / ask / follow-up / stop, delivered at step boundaries), a blackboard (shared key→text store, mirrored to the graph), a task board (claim/complete/block), three-pillars provisioning at spawn (access / knowledge / tools, stored on the roster entry and injected compactly into the agent's prompt), and per-agent git worktrees (`oah-team/<name>` branches) when the run is inside a repository. Off by default (`[team] enabled = true`). See the Agent Teams section below. |
+| Loop — run-check-act cycles | `src/looping.rs` + `cmd_loop` in `src/main.rs`: `oah loop "<task>" --check "<command>"` repeats one agent run per cycle, runs the check after each, and feeds the check's failing output into the next cycle's prompt until it passes; stops honestly on max cycles, the loop's total budget, a check that cannot run, a cycle error, or the human-only block. `--watch-pr [<n>]` is the PR/CI recipe (check = `gh pr checks <n>`; the loop never pushes). See the Loop section below. |
 
 ## The model router (auto-decision)
 
@@ -263,6 +264,43 @@ written or graded, so `oah run --eval` grades the whole team's
 work. The run summary gains a spend-by-agent line (the by-model
 view is unchanged).
 
+### Provisioning (three pillars)
+
+The Anthropic talk's rule — an agent needs *access*, *knowledge*,
+and *tools* — is made explicit at spawn. When a team agent is
+spawned, the harness assembles a **provisioning record** with three
+sections and stores it in three places: the agent's persisted
+roster entry (`team.json`), a `team_provision` span in the team
+trace, and — rendered compactly, bounded at 1,500 characters with
+truncation marked — the member's own system prompt, so the agent
+itself can see its scope, its branch, and what knowledge it was
+handed. Resumed runs reuse the spawn-time record; it is assembled
+once, at spawn.
+
+- **ACCESS** — the agent's effective tool allowlist (its real
+  offered tool names, after role/config/team rules), the
+  human-only subjects in force for it, its workspace (its own
+  worktree path + branch, or the shared directory when not
+  isolated — never faked), and its token/step budgets.
+- **KNOWLEDGE** — the memory recall results for its task (the
+  recalled memory ids + one-line titles, from the same
+  `recall_for_task` the run itself uses; when recall returns
+  nothing the section records an explicit empty list — the
+  section is never omitted), the blackboard keys visible at
+  spawn, and the names of the skills available to it.
+- **TOOLS** — its final tool list by name, split by origin:
+  built-ins, MCP tools, harness loop tools (`task`/`team`/
+  `context`/`skill`), with counts and a flag for the `skill` tool
+  when skills are enabled.
+
+Surfaces: `oah agents --provision <name>` renders one agent's
+full record after a session; in chat, `/agents <name>` does the
+same. A bare `oah agents` / `/agents` still lists the roster.
+Scope note: provisioning is a **team-agents** feature — swarm
+workers and orchestrate phase agents do not get provisioning
+records (their scope is the phase tool policy and the build
+contract).
+
 ### Git worktree isolation
 
 When the run's working directory is inside a git repository and
@@ -316,6 +354,92 @@ Worktree isolation is a team-agents feature.
 - Worktree cleanup is manual (`oah agents --clean`); kept
   branches accumulate until the user merges or deletes them,
   like any other git branches.
+
+## The loop (`oah loop`)
+
+The "/loop" idea from the same Anthropic talk: an agent that keeps
+working a problem in cycles until a check passes — the shape of
+"watch this PR and fix its CI overnight".
+
+```bash
+oah loop "make the test suite green" --check "cargo test" [--max-cycles N] [--interval-secs S]
+oah loop --watch-pr [<number>]        # the PR/CI recipe
+```
+
+### The cycle model
+
+One cycle is **one ordinary agent run** of the task — same
+providers, gates, budgets machinery, hooks, skills, and (when
+`[team]` is enabled) the same team behaviour as `oah run`; a
+cycle is not special-cased. After each cycle the harness runs the
+check command itself (`bash -c`, in the loop's working directory —
+the same shell path the agent's `bash` tool uses). Exit 0 means
+the goal is met and the loop stops with success. On failure, the
+next cycle's prompt is the task plus the check's failing output
+(stdout+stderr, tail-capped at 4,000 characters, truncation
+marked) as a follow-up instruction: *"the check failed with: …
+fix it"*. The first cycle uses the plain task. Between cycles the
+loop waits `--interval-secs` (default 0) with a plain sleep — no
+busy spin.
+
+Everything is linked under one **loop id**: cycles append to one
+session file (one segment per cycle, task ids
+`<loop-id>/cycle-<n>`, so the whole loop replays as one
+conversation), and each cycle writes its own trace carrying
+`loop_id`, `loop_cycle`, `loop_check`, and `loop_check_passed` in
+its meta. At the end a summary prints the cycles run, each cycle's
+outcome + spend, the total spend, and the final state. Exit code:
+0 only when the check passed; 2 for every other stop.
+
+### Stop conditions (each recorded with its reason)
+
+- **Check passed** — success.
+- **Max cycles** — flag `--max-cycles` wins, then `[loop]
+  max_cycles` in `oah.toml`, then the default 10. A configured or
+  passed 0 is a hard error (fail-closed), never an infinite loop.
+- **Total budget exhausted** — one budget across *all* cycles
+  (`--budget-tokens` / `--budget-cost`, or the run defaults). Each
+  cycle's agent is built with only the remaining budget, so the
+  existing per-run gate enforces the total; per-cycle spend is
+  ledgered separately and in total. As elsewhere, when a model's
+  price is unknown the cost budget cannot be enforced — the loop
+  says so in the summary rather than pretending.
+- **The check cannot run** — a spawn failure (e.g. the working
+  directory is gone) stops the loop honestly: the check is
+  reported as *not run*, never as a pass or a fail.
+- **A cycle errored** — the run itself failed to execute; the
+  loop stops with the error rather than cycling on a broken setup.
+- **The human-only block** — if a cycle's work was denied a
+  human-only action (the run records those subjects structurally,
+  from both gate paths) *and* the check still fails, the loop
+  stops and reports exactly that: `fix prepared, blocked on a
+  human-only action: <subject>`. It never retries around the gate
+  and never asks the model to evade it. A cycle that merely
+  *mentions* needing a human but was denied nothing does not stop
+  the loop — only a real gate denial counts.
+
+### The PR/CI recipe and the push rule
+
+`oah loop --watch-pr [<number>]` wires the check to a pull
+request: without a number it resolves the current branch's PR via
+`gh pr view`; the check is `gh pr checks <number>` (harness-run,
+read-only). The task defaults to: *"The PR's CI is failing. Read
+the failing checks, fix the code locally, and re-run the relevant
+tests."* Pre-flight is honest: if `gh` is not on PATH, or no PR
+can be resolved, the loop stops **before cycle 1** saying so —
+it never fabricates a check result.
+
+**The loop never pushes.** `git push` is on the human-only list,
+and that is by design: the agent fixes the code locally, and when
+the fix is ready but CI can only go green once the fix is pushed,
+that is exactly the human-only block stop above — the summary
+tells the user the fix is ready and needs *their* push. This is
+the designed behaviour, not a bug.
+
+`oah run --eval` interplay is intentionally **not** wired for
+loops in this version: a cycle is a normal run and its trace can
+be graded with `oae replay` directly, but `oah loop` takes no
+`--eval` flag and a failing eval does not stop a loop.
 
 ## Browser access via Playwright MCP
 
@@ -419,6 +543,16 @@ extra step is expected.
   run), and swarm workers do not get worktree isolation (the
   orchestrate phases share one workspace by design). See the
   Agent Teams section's honest-limits list.
+- **Provisioning scope.** Three-pillars provisioning records are
+  assembled for team agents at spawn; swarm workers and
+  orchestrate phase agents do not get them (their scope is the
+  phase tool policy + the build contract). Extending the record
+  to the swarm is open.
+- **Loop limits.** `oah loop` has no `--eval` interplay (a
+  cycle's trace can be graded with `oae replay` directly, but an
+  eval verdict does not stop a loop), and a loop is a foreground
+  process — there is no daemon mode or scheduler; run it under
+  your own supervisor for overnight work.
 - **MCP non-text content blocks** (images, resources) are an honest
   error today, not rendered. Multi-server tool-name collisions are
   not namespaced (one server at a time is the supported shape).

@@ -2961,6 +2961,12 @@ human_only = [
 # default_agent_budget_tokens = 50000
 # worktrees = true   # per-agent git worktree isolation (default on in a git repo)
 
+# Loop defaults for `oah loop` (run-check-act cycles): the most
+# cycles a loop may run before stopping. The --max-cycles flag
+# overrides this; the built-in default is 10.
+# [loop]
+# max_cycles = 10
+
 # Lifecycle hooks: shell commands fired on loop events (run_started,
 # run_finished, pre_tool, post_tool, pre_compaction, budget_warning,
 # budget_stopped, eval_finished, model_switched, skill_loaded). The

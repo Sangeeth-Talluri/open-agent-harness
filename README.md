@@ -80,6 +80,12 @@ oah run "Find the TODO comments in src/ and summarise them by file"
 # Ask the router which model it would pick (dry run — runs nothing)
 oah route "Fix the bug in src/agent.rs"
 
+# Keep working a task until a check passes (run-check-act cycles)
+oah loop "make the test suite green" --check "cargo test"
+
+# Watch a PR and fix its CI locally (never pushes — see the Loop bullet)
+oah loop --watch-pr
+
 # Interactive chat with a resumable JSONL session
 oah chat
 
@@ -268,7 +274,16 @@ each credential comes from (never the secret).
   repo each agent works in its own worktree on an
   `oah-team/<name>` branch (never auto-merged or pushed);
   `oah agents --clean` removes finished worktrees, refusing
-  dirty ones. Example:
+  dirty ones. At spawn, every agent gets a **three-pillars
+  provisioning record** (access: its tool allowlist, the
+  human-only list in force, its workspace/branch, its budgets;
+  knowledge: the memory recall for its task — an explicit empty
+  list when recall found nothing — the blackboard keys, its
+  skills; tools: its final tool list by origin, with counts),
+  stored on its roster entry, emitted as a trace event, and
+  rendered compactly into its own system prompt so it can see
+  its scope. `oah agents --provision <name>` (or `/agents
+  <name>` in chat) shows the full record. Example:
 
   ```toml
   [team]
@@ -277,6 +292,24 @@ each credential comes from (never the secret).
   default_agent_budget_tokens = 50000
   # worktrees = true   # per-agent git worktrees (default on in a git repo)
   ```
+- **Loop** — `oah loop "<task>" --check "<command>"` runs
+  run-check-act cycles: one agent run per cycle, the check after
+  each, and the check's failing output (tail-capped) fed into
+  the next cycle's prompt, until the check passes. Stops are
+  honest and named: max cycles (`--max-cycles`, or `[loop]
+  max_cycles`), the loop's *total* budget (one budget across
+  all cycles — each cycle's agent is built with what remains),
+  a check that cannot run at all, a cycle error, and the
+  human-only block: a cycle denied a human-only action (e.g.
+  `git push`) with the check still failing ends the loop with
+  "fix prepared, blocked on a human-only action: …" — it never
+  retries around the gate. `oah loop --watch-pr [<n>]` is the
+  PR/CI recipe: the check is `gh pr checks <n>`, the task
+  defaults to fixing the failing CI locally, and the loop never
+  pushes — a ready fix surfaces as the human-only block,
+  telling you it needs your push. Every cycle writes its own
+  session segment and trace under one loop id, and a summary
+  prints per-cycle outcomes, spend, and the final state.
 - **Sessions** — JSONL session files (pi-style), resumable with
   `--resume`.
 - **Traces** — every run exports an
