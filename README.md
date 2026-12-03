@@ -331,8 +331,13 @@ min_checked = 1
   keyword heuristic over the task text with curated tiers for
   catalogue models only, static catalogue prices, and no
   live-cost learning yet (see docs/ORCHESTRATOR.md).
-- **Compaction is extractive, not an LLM summary** — it cannot
-  hallucinate, but it is less rich than a model-written summary.
+- **Compaction is extractive by default** — deterministic, cannot
+  hallucinate, but less rich than a model-written summary. Opt in
+  with `[compaction] mode = "model"`: the run's own model writes
+  the summary under an output cap, the call is ledgered, the
+  summary is marked model-written in the context, and any failure
+  falls back to extractive for that compaction (recorded, never
+  silent).
 - **Azure streaming** is not implemented; Azure uses the documented
   single-response path. (Bedrock ConverseStream and Responses-API
   streaming are implemented and mock-tested.)

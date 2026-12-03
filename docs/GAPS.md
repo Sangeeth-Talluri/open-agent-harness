@@ -172,10 +172,13 @@ verification — no real model calls were made while building this.
   the human-only gate is a policy boundary, not an OS sandbox. Running
   untrusted tasks belongs in a container or VM. This is stated in the
   README rather than papered over.
-- **Model-based compaction summaries.** Compaction here is deterministic
-  and extractive (tools used, files touched, commands run), not an LLM
-  summary — it cannot hallucinate, but it is less rich. The trade-off is
-  documented in the README.
+- **Model-based compaction summaries as the default.** Compaction
+  defaults to deterministic and extractive (tools used, files touched,
+  commands run) — it cannot hallucinate, but it is less rich. A
+  model-written summary is available as an explicit opt-in
+  (`[compaction] mode = "model"`, output-capped and ledgered, with
+  an extractive fallback on any failure); it is never the silent
+  default. The trade-off is documented in the README.
 - **Live model verification.** No API keys exist in the development
   environment, so provider adapters are verified against mock servers
   and the loop against a scripted fake provider. That verifies plumbing,

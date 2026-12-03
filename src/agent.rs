@@ -38,6 +38,22 @@ use crate::tools::{ToolContext, ToolRegistry};
 use crate::trace::{Span, Trace, TraceBuilder};
 use crate::types::*;
 
+/// How context compaction summarizes the dropped middle of the
+/// conversation (`[compaction] mode` in `oah.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompactionMode {
+    /// Deterministic extractive summary (tools used, files
+    /// touched, commands run). The default; costs nothing and
+    /// cannot hallucinate.
+    #[default]
+    Extractive,
+    /// The run's own model writes the summary, under a hard
+    /// output-token cap, and the call is ledgered like any other.
+    /// A failed, errored, or empty summary call falls back to
+    /// extractive for that compaction — recorded, never silent.
+    Model,
+}
+
 #[derive(Clone)]
 pub struct CriticConfig {
     pub provider: Arc<dyn Provider>,
@@ -57,6 +73,12 @@ pub struct AgentConfig {
     /// Compact when context exceeds cap * threshold.
     pub compact_threshold: f64,
     pub keep_recent_messages: usize,
+    /// Compaction strategy (see [`CompactionMode`]). Default
+    /// extractive — exactly the pre-existing behaviour.
+    pub compaction_mode: CompactionMode,
+    /// Hard output-token cap for a model-written compaction
+    /// summary call (`[compaction] summary_max_tokens`).
+    pub compaction_summary_max_tokens: u32,
     pub subagent_context_cap_tokens: u64,
     pub subagent_max_steps: usize,
     pub max_subagent_depth: usize,
@@ -105,6 +127,8 @@ impl Default for AgentConfig {
             context_cap_tokens: 200_000,
             compact_threshold: 0.8,
             keep_recent_messages: 6,
+            compaction_mode: CompactionMode::Extractive,
+            compaction_summary_max_tokens: 1024,
             subagent_context_cap_tokens: 100_000,
             subagent_max_steps: 20,
             max_subagent_depth: 1,
@@ -985,10 +1009,65 @@ impl Agent {
                     }),
                     &mut warnings,
                 );
-                let (compacted, summary, dropped) = compact_messages(
-                    &messages,
-                    self.config.keep_recent_messages,
-                );
+                // Compaction strategy: extractive by default. In
+                // model mode the run's own model writes the summary
+                // (output-capped, ledgered like any other call);
+                // a failed, errored, or empty summary falls back
+                // to extractive for this compaction — recorded in
+                // the span meta and the warnings, never silent, and
+                // the run is never blocked by it.
+                let mut compaction_meta = json!({
+                    "mode": match self.config.compaction_mode {
+                        CompactionMode::Extractive => "extractive",
+                        CompactionMode::Model => "model",
+                    },
+                });
+                let (compacted, summary, dropped) =
+                    if self.config.compaction_mode == CompactionMode::Model {
+                        match model_compact_messages(
+                            &active_provider,
+                            &active_model,
+                            &messages,
+                            self.config.keep_recent_messages,
+                            self.config.compaction_summary_max_tokens,
+                        )
+                        .await
+                        {
+                            Ok((compacted, summary, dropped, usage, cost, latency_ms)) => {
+                                if dropped > 0 {
+                                    total_usage.add(&usage);
+                                    match (total_cost, cost) {
+                                        (Some(acc), Some(c)) => {
+                                            total_cost = Some(acc + c)
+                                        }
+                                        _ => total_cost = None,
+                                    }
+                                    ledger.record(SpendEntry::new(
+                                        active_provider.id(),
+                                        &active_model,
+                                        StepKind::Compaction,
+                                        &usage,
+                                        cost,
+                                        latency_ms,
+                                    ));
+                                }
+                                (compacted, summary, dropped)
+                            }
+                            Err(e) => {
+                                warnings.push(format!(
+                                    "model compaction failed ({e}); fell back to extractive compaction"
+                                ));
+                                compaction_meta["fell_back"] = json!(true);
+                                compaction_meta["fallback_reason"] = json!(e.to_string());
+                                compact_messages(
+                                    &messages,
+                                    self.config.keep_recent_messages,
+                                )
+                            }
+                        }
+                    } else {
+                        compact_messages(&messages, self.config.keep_recent_messages)
+                    };
                 if dropped > 0 {
                     compactions += 1;
                     events.notice(&format!(
@@ -1002,7 +1081,8 @@ impl Agent {
                     }
                     let mut span = Span::new("other", "compaction");
                     span.outputs = json!(summary);
-                    span.meta = json!({"dropped_messages": dropped});
+                    compaction_meta["dropped_messages"] = json!(dropped);
+                    span.meta = compaction_meta;
                     builder.push(span);
                     messages = compacted;
                 }
@@ -1363,6 +1443,123 @@ pub fn compact_messages(
     let mut out = vec![first, Message::user_text(summary.clone())];
     out.extend_from_slice(&messages[split..]);
     (out, summary, dropped.len())
+}
+
+/// Render messages as a plain transcript for the compaction
+/// summarizer: role, text, tool calls (name + input), and tool
+/// results (truncated). Bounded so the summary request itself
+/// stays finite: each tool result is cut at 1,000 chars and the
+/// whole transcript at 100,000 chars, and both cuts are stated in
+/// the text — the summarizer must know it is seeing a truncation.
+fn render_messages_for_summary(messages: &[Message]) -> String {
+    const PER_RESULT_CHARS: usize = 1_000;
+    const TOTAL_CHARS: usize = 100_000;
+    let mut out = String::new();
+    for m in messages {
+        let role = match m.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::System => "system",
+            Role::Tool => "tool",
+        };
+        for c in &m.content {
+            match c {
+                Content::Text { text } => {
+                    out.push_str(&format!("{role}: {text}\n"));
+                }
+                Content::ToolUse { name, input, .. } => {
+                    out.push_str(&format!("{role} called tool {name} with {input}\n"));
+                }
+                Content::ToolResult {
+                    content, is_error, ..
+                } => {
+                    let truncated = content.chars().count() > PER_RESULT_CHARS;
+                    let cut: String = content.chars().take(PER_RESULT_CHARS).collect();
+                    out.push_str(&format!(
+                        "tool result{}: {cut}{}\n",
+                        if *is_error { " (error)" } else { "" },
+                        if truncated { "…[truncated]" } else { "" }
+                    ));
+                }
+            }
+        }
+        if out.chars().count() > TOTAL_CHARS {
+            out = out.chars().take(TOTAL_CHARS).collect();
+            out.push_str("\n[transcript truncated for the summary request]\n");
+            break;
+        }
+    }
+    out
+}
+
+/// Model-written compaction: ask the run's own model to summarize
+/// the messages that extractive compaction would drop, under a
+/// hard output-token cap. On success returns the compacted
+/// messages, the summary text (marked in the context as
+/// model-written), the dropped count, and the summary call's
+/// usage / cost / latency so the caller can ledger it like any
+/// other call. Any failure — provider error or an empty summary —
+/// is an `Err`; the caller falls back to extractive compaction
+/// for that compaction. Context is never lost silently: either
+/// the marked model summary lands in the context, or the
+/// extractive one does.
+pub async fn model_compact_messages(
+    provider: &Arc<dyn Provider>,
+    model: &str,
+    messages: &[Message],
+    keep_recent: usize,
+    summary_max_tokens: u32,
+) -> Result<(Vec<Message>, String, usize, Usage, Option<f64>, f64)> {
+    if messages.len() <= keep_recent + 1 {
+        return Ok((
+            messages.to_vec(),
+            String::new(),
+            0,
+            Usage::default(),
+            None,
+            0.0,
+        ));
+    }
+    let first = messages[0].clone();
+    let split = messages.len() - keep_recent;
+    let dropped = &messages[1..split];
+    let transcript = render_messages_for_summary(dropped);
+    let req = ChatRequest {
+        model: model.to_string(),
+        system: Some(
+            "You are summarizing the middle of an agent's conversation so the agent can continue working with a smaller context. Preserve: the goal, decisions made, files created or changed and their key contents, commands run and their outcomes, errors encountered, and anything still unfinished. Be specific and factual; do not invent anything that is not in the transcript."
+                .to_string(),
+        ),
+        messages: vec![Message::user_text(format!(
+            "Summarize this portion of the conversation:\n\n{transcript}"
+        ))],
+        tools: vec![],
+        max_tokens: summary_max_tokens,
+        temperature: None,
+    };
+    let started = std::time::Instant::now();
+    let resp = provider.chat(&req).await?;
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let text = resp.message.text();
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(anyhow!("the model returned an empty compaction summary"));
+    }
+    let summary = format!(
+        "[harness context compaction: {} earlier messages were summarized by the run's model (model-written summary — it may omit detail; re-read files if you need exact earlier content).]\n\n{}",
+        dropped.len(),
+        text
+    );
+    let mut out = vec![first, Message::user_text(summary.clone())];
+    out.extend_from_slice(&messages[split..]);
+    Ok((
+        out,
+        summary,
+        dropped.len(),
+        resp.usage,
+        resp.cost_usd,
+        latency_ms,
+    ))
 }
 
 #[cfg(test)]
@@ -1873,6 +2070,250 @@ mod tests {
         assert_eq!(dropped, 7);
         assert_eq!(out.len(), 1 + 1 + 3);
         assert!(summary.contains("summarized"));
+    }
+
+    fn compaction_config(mode: CompactionMode) -> AgentConfig {
+        let mut cfg = AgentConfig::default();
+        cfg.context_cap_tokens = 100;
+        cfg.compact_threshold = 0.5;
+        cfg.keep_recent_messages = 2;
+        cfg.compaction_mode = mode;
+        cfg.compaction_summary_max_tokens = 256;
+        cfg
+    }
+
+    fn echo_step(input_tokens: u64, cost: f64) -> ScriptStep {
+        ScriptStep {
+            text: Some("working".into()),
+            tool_calls: vec![ScriptToolCall {
+                name: "bash".into(),
+                input: json!({"argv": ["echo", "x"]}),
+            }],
+            input_tokens,
+            output_tokens: 10,
+            cost_usd: Some(cost),
+        }
+    }
+
+    fn plain_step(text: &str, input_tokens: u64, output_tokens: u64, cost: f64) -> ScriptStep {
+        ScriptStep {
+            text: Some(text.into()),
+            tool_calls: vec![],
+            input_tokens,
+            output_tokens,
+            cost_usd: Some(cost),
+        }
+    }
+
+    #[tokio::test]
+    async fn model_compaction_uses_model_summary_and_ledgers_it() {
+        let provider = Arc::new(FakeProvider::new(vec![
+            echo_step(100, 0.001),
+            echo_step(100, 0.001),
+            // The summary call: the next script step, answered as prose.
+            plain_step("MODEL SUMMARY: ran two echo commands.", 30, 12, 0.002),
+            plain_step("done", 10, 5, 0.001),
+        ]));
+        let agent = Agent::new(
+            provider.clone(),
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            compaction_config(CompactionMode::Model),
+        );
+        let out = agent
+            .run(
+                "compact-model",
+                vec![Message::user_text("zxqw vbnm task")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.compactions, 1);
+        // The model summary is in the context, marked model-written.
+        let joined = out
+            .messages
+            .iter()
+            .map(|m| m.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("model-written summary"), "{joined}");
+        assert!(joined.contains("MODEL SUMMARY: ran two echo commands."));
+        // The summary call went to the run's own model, tool-less,
+        // under the configured output cap.
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[2].max_tokens, 256);
+        assert!(calls[2].tools.is_empty());
+        drop(calls);
+        // The summary call is ledgered as its own kind, and the
+        // totals include it: 100+100 + 30 (summary) + 10 in.
+        let kinds: Vec<StepKind> = out.spend_ledger.entries().iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                StepKind::Executor,
+                StepKind::Executor,
+                StepKind::Compaction,
+                StepKind::Executor
+            ]
+        );
+        assert_eq!(out.usage.input_tokens, 240);
+        assert!(
+            (out.cost_usd.unwrap() - 0.005).abs() < 1e-9,
+            "cost must include the summary call: {:?}",
+            out.cost_usd
+        );
+        // The compaction span names the mode, with no fallback.
+        let span = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "compaction")
+            .unwrap();
+        assert_eq!(span.meta["mode"], "model");
+        assert!(span.meta.get("fell_back").is_none());
+    }
+
+    /// Wraps the fake provider and sabotages compaction summary
+    /// calls (identified by their system prompt): `"error"` fails
+    /// the call, `"empty"` answers with an empty message.
+    struct SummarySaboteur {
+        inner: FakeProvider,
+        mode: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for SummarySaboteur {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+            let is_summary = req
+                .system
+                .as_deref()
+                .map(|s| s.contains("summarizing the middle"))
+                .unwrap_or(false);
+            if is_summary {
+                match self.mode {
+                    "error" => {
+                        return Err(anyhow::anyhow!("simulated summary outage"));
+                    }
+                    "empty" => {
+                        return Ok(ChatResponse {
+                            message: Message::assistant_text(""),
+                            usage: Usage {
+                                input_tokens: 5,
+                                output_tokens: 0,
+                                cache_read_tokens: 0,
+                                cache_write_tokens: 0,
+                            },
+                            stop_reason: StopReason::EndTurn,
+                            cost_usd: Some(0.0),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            self.inner.chat(req).await
+        }
+    }
+
+    async fn run_with_saboteur(mode: &'static str) -> RunOutcome {
+        let provider = Arc::new(SummarySaboteur {
+            inner: FakeProvider::new(vec![
+                echo_step(100, 0.001),
+                echo_step(100, 0.001),
+                plain_step("done", 10, 5, 0.001),
+            ]),
+            mode,
+        });
+        let agent = Agent::new(
+            provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            compaction_config(CompactionMode::Model),
+        );
+        agent
+            .run(
+                "compact-fallback",
+                vec![Message::user_text("zxqw vbnm task")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn model_compaction_failure_falls_back_to_extractive() {
+        let out = run_with_saboteur("error").await;
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.final_text, "done");
+        assert_eq!(out.compactions, 1);
+        // The extractive summary replaced the middle — not the
+        // model marker, and no context was lost silently.
+        let joined = out
+            .messages
+            .iter()
+            .map(|m| m.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Tools used:"), "{joined}");
+        assert!(!joined.contains("model-written"), "{joined}");
+        // The fallback is recorded: warning + span meta.
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("fell back to extractive")),
+            "{:?}",
+            out.warnings
+        );
+        let span = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "compaction")
+            .unwrap();
+        assert_eq!(span.meta["mode"], "model");
+        assert_eq!(span.meta["fell_back"], true);
+        assert!(span.meta["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("simulated summary outage"));
+        // No compaction spend was ledgered for the failed call.
+        assert!(out
+            .spend_ledger
+            .entries()
+            .iter()
+            .all(|e| e.kind != StepKind::Compaction));
+    }
+
+    #[tokio::test]
+    async fn model_compaction_empty_summary_falls_back_to_extractive() {
+        let out = run_with_saboteur("empty").await;
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.compactions, 1);
+        let joined = out
+            .messages
+            .iter()
+            .map(|m| m.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Tools used:"), "{joined}");
+        assert!(!joined.contains("model-written"), "{joined}");
+        let span = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "compaction")
+            .unwrap();
+        assert_eq!(span.meta["fell_back"], true);
+        assert!(span.meta["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("empty compaction summary"));
     }
 
     // ---- Auto-decision (model router) ----

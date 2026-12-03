@@ -32,6 +32,7 @@ pub struct Config {
     #[serde(default)]
     pub human_only_extra: Vec<String>,
     pub critic: Option<CriticSection>,
+    pub compaction: Option<CompactionSection>,
     pub eval: Option<EvalSection>,
     pub skills: Option<SkillsSection>,
     pub models: Option<ModelsSection>,
@@ -60,6 +61,44 @@ pub struct Config {
 pub struct McpSection {
     #[serde(default)]
     pub servers: Vec<crate::tools::mcp::McpServerConfig>,
+}
+
+/// Context compaction (`[compaction]`).
+///
+/// ```toml
+/// [compaction]
+/// mode = "extractive"        # default; or "model"
+/// summary_max_tokens = 1024  # output cap for the summary call
+/// ```
+///
+/// Extractive is the default and the pre-existing behaviour:
+/// deterministic, cannot hallucinate, costs nothing. Model mode
+/// asks the run's own model to summarize the dropped middle; the
+/// call is output-capped and ledgered, and any failure falls back
+/// to extractive for that compaction (recorded, never silent).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionSection {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub summary_max_tokens: Option<u32>,
+}
+
+impl CompactionSection {
+    /// Resolve the configured mode. An absent section or mode is
+    /// extractive. An unknown mode is a hard error — silently
+    /// treating `mode = "modle"` as extractive would hide exactly
+    /// the configuration mistake the user needs to see.
+    pub fn mode(&self) -> Result<crate::agent::CompactionMode> {
+        match self.mode.as_deref().map(|m| m.trim().to_ascii_lowercase()) {
+            None => Ok(crate::agent::CompactionMode::Extractive),
+            Some(m) if m == "extractive" => Ok(crate::agent::CompactionMode::Extractive),
+            Some(m) if m == "model" => Ok(crate::agent::CompactionMode::Model),
+            Some(other) => Err(anyhow::anyhow!(
+                "[compaction] mode '{other}' is not supported — use \"extractive\" (default) or \"model\""
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +473,36 @@ command = "server-fs"
         let cfg: Config =
             toml::from_str("[models]\nmode = \"router\"\ncandidates = [\"no-colon\"]\n").unwrap();
         assert!(cfg.models.unwrap().pool_specs().is_err());
+    }
+
+    #[test]
+    fn compaction_section_parses_and_validates() {
+        use crate::agent::CompactionMode;
+        // Absent section: extractive default.
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.compaction.is_none());
+        // Model mode + cap.
+        let cfg: Config =
+            toml::from_str("[compaction]\nmode = \"model\"\nsummary_max_tokens = 512\n").unwrap();
+        let c = cfg.compaction.unwrap();
+        assert_eq!(c.mode().unwrap(), CompactionMode::Model);
+        assert_eq!(c.summary_max_tokens, Some(512));
+        // Explicit extractive; case-insensitive.
+        let cfg: Config = toml::from_str("[compaction]\nmode = \"EXTRACTIVE\"\n").unwrap();
+        assert_eq!(
+            cfg.compaction.unwrap().mode().unwrap(),
+            CompactionMode::Extractive
+        );
+        // Section present, mode absent: extractive.
+        let cfg: Config = toml::from_str("[compaction]\nsummary_max_tokens = 10\n").unwrap();
+        assert_eq!(
+            cfg.compaction.unwrap().mode().unwrap(),
+            CompactionMode::Extractive
+        );
+        // A misspelled mode is a hard error, never silent extractive.
+        let cfg: Config = toml::from_str("[compaction]\nmode = \"modle\"\n").unwrap();
+        let err = cfg.compaction.unwrap().mode().unwrap_err();
+        assert!(err.to_string().contains("modle"), "{err}");
     }
 
     #[test]

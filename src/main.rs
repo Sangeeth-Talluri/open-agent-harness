@@ -549,6 +549,20 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
 
     let mut agent_config = AgentConfig::default();
     cfg.apply_to(&mut agent_config);
+    // [compaction]: the mode resolves fail-closed — an unknown
+    // mode is a startup error, never a silent extractive run.
+    if let Some(c) = &cfg.compaction {
+        agent_config.compaction_mode = c.mode()?;
+        if let Some(v) = c.summary_max_tokens {
+            agent_config.compaction_summary_max_tokens = v;
+        }
+        if agent_config.compaction_mode == open_agent_harness::agent::CompactionMode::Model {
+            eprintln!(
+                "[oah] compaction: model-written summaries enabled (summary output cap {} tokens; failures fall back to extractive)",
+                agent_config.compaction_summary_max_tokens
+            );
+        }
+    }
     if let Some(v) = args.max_steps {
         agent_config.max_steps = v;
     }

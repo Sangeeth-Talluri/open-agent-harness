@@ -43,6 +43,11 @@ pub enum StepKind {
     Verifier,
     Critic,
     Subagent,
+    /// A model-written compaction summary call (`[compaction]
+    /// mode = "model"`): the run's own model summarizing its
+    /// dropped context. Its cost is real spend and is ledgered
+    /// like any other call.
+    Compaction,
 }
 
 /// One LLM step's spend, as recorded in the ledger.
