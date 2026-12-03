@@ -66,6 +66,13 @@ pub struct SpendEntry {
     /// `None` is never $0 — it means "unknown".
     pub cost_usd: Option<f64>,
     pub latency_ms: f64,
+    /// Agent-team attribution: the name of the team agent whose
+    /// run produced this step, when the step came from a team
+    /// member. `None` for the lead's own steps and for every
+    /// pre-teams entry (the field is serde-defaulted, so old
+    /// records still parse).
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 impl SpendEntry {
@@ -87,7 +94,15 @@ impl SpendEntry {
             cache_write_tokens: usage.cache_write_tokens,
             cost_usd,
             latency_ms,
+            agent: None,
         }
+    }
+
+    /// Attribute this entry to a team agent (builder form of
+    /// [`SpendLedger::stamp_agent`]).
+    pub fn with_agent(mut self, agent: impl Into<String>) -> Self {
+        self.agent = Some(agent.into());
+        self
     }
 
     pub fn usage(&self) -> Usage {
@@ -227,6 +242,73 @@ impl SpendLedger {
         Some(parts.join(" · "))
     }
 
+    /// Attribute every unattributed entry in this ledger to a
+    /// team agent. A member run's ledger is entirely that agent's
+    /// work, so stamping is total within the member's own ledger;
+    /// entries that already carry an agent keep it.
+    pub fn stamp_agent(&mut self, agent: &str) {
+        for e in &mut self.entries {
+            if e.agent.is_none() {
+                e.agent = Some(agent.to_string());
+            }
+        }
+    }
+
+    /// Spend grouped by team agent, in first-seen order. Only
+    /// agent-stamped entries appear (the lead's own steps are
+    /// unattributed); the honest-cost rule applies per group,
+    /// exactly as in [`SpendLedger::spend_by_model`]. This is an
+    /// additional view — the by-model view is unchanged.
+    pub fn spend_by_agent(&self) -> Vec<AgentSpend> {
+        let mut out: Vec<AgentSpend> = Vec::new();
+        for e in &self.entries {
+            let Some(name) = &e.agent else {
+                continue;
+            };
+            let group = match out.iter_mut().find(|g| &g.agent == name) {
+                Some(g) => g,
+                None => {
+                    out.push(AgentSpend {
+                        agent: name.clone(),
+                        steps: 0,
+                        usage: Usage::default(),
+                        cost_usd: Some(0.0),
+                    });
+                    out.last_mut().unwrap()
+                }
+            };
+            group.steps += 1;
+            group.usage.add(&e.usage());
+            group.cost_usd = match (group.cost_usd, e.cost_usd) {
+                (Some(acc), Some(c)) => Some(acc + c),
+                _ => None,
+            };
+        }
+        out
+    }
+
+    /// One-line per-agent spend summary, e.g.
+    /// `"alice: $0.0030 (2 steps) · bob: cost unknown (1 step)"`.
+    /// `None` when no entry is agent-stamped.
+    pub fn spend_by_agent_line(&self) -> Option<String> {
+        let groups = self.spend_by_agent();
+        if groups.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = groups
+            .iter()
+            .map(|g| {
+                let cost = match g.cost_usd {
+                    Some(c) => format!("${c:.4}"),
+                    None => "cost unknown".to_string(),
+                };
+                let noun = if g.steps == 1 { "step" } else { "steps" };
+                format!("{}: {} ({} {})", g.agent, cost, g.steps, noun)
+            })
+            .collect();
+        Some(parts.join(" · "))
+    }
+
     /// Human-readable spend line for step boundaries and the end of
     /// a run, e.g. `"$0.0123 spent / $0.5000 budget (2.5%)"`.
     ///
@@ -249,6 +331,18 @@ impl SpendLedger {
             None => format!("{spent_s} spent / no budget set"),
         }
     }
+}
+
+/// Spend for one team agent within a run — see
+/// [`SpendLedger::spend_by_agent`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSpend {
+    pub agent: String,
+    pub steps: usize,
+    pub usage: Usage,
+    /// Total cost for this agent, or `None` when any of its steps
+    /// had an unknown price — never a partial sum.
+    pub cost_usd: Option<f64>,
 }
 
 /// Spend for one (provider, model) pair within a run — see
@@ -730,6 +824,39 @@ mod tests {
         let line = l.spend_by_model_line().unwrap();
         assert!(line.contains("anthropic/claude-sonnet-4-5: $0.0030 (2 steps)"), "{line}");
         assert!(line.contains("openai/gpt-5: cost unknown (2 steps)"), "{line}");
+    }
+
+    #[test]
+    fn spend_by_agent_groups_stamped_entries_only() {
+        let mut l = SpendLedger::new();
+        // Unstamped (lead) entries never appear in the by-agent view.
+        l.record(entry(Some(0.001), 10, 5));
+        assert!(l.spend_by_agent().is_empty());
+        assert_eq!(l.spend_by_agent_line(), None);
+        l.record(entry(Some(0.002), 10, 5).with_agent("alice"));
+        l.record(entry(Some(0.003), 10, 5).with_agent("alice"));
+        // Unknown price in bob's group: his total stays unknown.
+        l.record(entry(None, 10, 5).with_agent("bob"));
+        let groups = l.spend_by_agent();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].agent, "alice");
+        assert_eq!(groups[0].steps, 2);
+        assert_eq!(groups[0].cost_usd, Some(0.005));
+        assert_eq!(groups[1].agent, "bob");
+        assert_eq!(groups[1].cost_usd, None);
+        let line = l.spend_by_agent_line().unwrap();
+        assert!(line.contains("alice: $0.0050 (2 steps)"), "{line}");
+        assert!(line.contains("bob: cost unknown (1 step)"), "{line}");
+        // The by-model view is untouched by agent attribution.
+        assert_eq!(l.spend_by_model().len(), 1);
+        // stamp_agent attributes a whole member ledger at once.
+        let mut member = SpendLedger::new();
+        member.record(entry(Some(0.001), 1, 1));
+        member.record(entry(Some(0.001), 1, 1).with_agent("alice"));
+        member.stamp_agent("carol");
+        let g = member.spend_by_agent();
+        assert_eq!(g.len(), 2, "existing attribution is kept: {g:?}");
+        assert_eq!(g[0].agent, "carol");
     }
 
     #[test]

@@ -189,15 +189,19 @@ pub struct Graph {
     edges: Vec<Edge>,
 }
 
+/// The default graph dir (`<data dir>/oah/graph`).
+pub fn default_dir() -> Result<PathBuf> {
+    Ok(dirs::data_dir()
+        .ok_or_else(|| anyhow::anyhow!("no data directory"))?
+        .join("oah")
+        .join("graph"))
+}
+
 impl Graph {
     /// Open the default graph dir (`<data dir>/oah/graph`),
     /// loading any nodes/edges already on disk.
     pub fn open() -> Result<Self> {
-        let dir = dirs::data_dir()
-            .ok_or_else(|| anyhow::anyhow!("no data directory"))?
-            .join("oah")
-            .join("graph");
-        Self::open_at(&dir)
+        Self::open_at(&default_dir()?)
     }
 
     /// Open the graph in an explicit dir (tests use a temp dir).

@@ -32,6 +32,7 @@ pub struct Config {
     #[serde(default)]
     pub human_only_extra: Vec<String>,
     pub critic: Option<CriticSection>,
+    pub team: Option<TeamSection>,
     pub orchestrator: Option<OrchestratorSection>,
     pub compaction: Option<CompactionSection>,
     pub eval: Option<EvalSection>,
@@ -153,6 +154,53 @@ impl CompactionSection {
                 "[compaction] mode '{other}' is not supported — use \"extractive\" (default) or \"model\""
             )),
         }
+    }
+}
+
+/// Agent teams (`[team]`). Off by default: with no section (or
+/// `enabled = false`) the `team`/`context` tools are absent and
+/// behaviour is exactly the pre-teams behaviour.
+///
+/// ```toml
+/// [team]
+/// enabled = true
+/// max_agents = 8                      # optional, default 8
+/// default_agent_budget_tokens = 50000 # optional cumulative cap per agent
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TeamSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub max_agents: Option<usize>,
+    #[serde(default)]
+    pub default_agent_budget_tokens: Option<u64>,
+}
+
+impl TeamSection {
+    /// Resolve to runtime settings. `Ok(None)` = teams off. Bad
+    /// values (a zero cap, a zero budget) are hard errors — fail
+    /// closed rather than silently running with a different team
+    /// shape than the user configured.
+    pub fn settings(&self) -> Result<Option<crate::team::TeamSettings>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        if self.max_agents == Some(0) {
+            return Err(anyhow::anyhow!(
+                "[team] max_agents must be at least 1 (or omit it for the default of 8)"
+            ));
+        }
+        if self.default_agent_budget_tokens == Some(0) {
+            return Err(anyhow::anyhow!(
+                "[team] default_agent_budget_tokens must be at least 1 (or omit it for no cumulative cap)"
+            ));
+        }
+        Ok(Some(crate::team::TeamSettings {
+            enabled: true,
+            max_agents: self.max_agents.unwrap_or(8),
+            default_agent_budget_tokens: self.default_agent_budget_tokens,
+        }))
     }
 }
 
@@ -403,6 +451,15 @@ impl Config {
         }
     }
 
+    /// The `[team]` section as runtime settings (`None` = teams
+    /// off). Fail-closed on bad values — see `TeamSection::settings`.
+    pub fn team_settings(&self) -> Result<Option<crate::team::TeamSettings>> {
+        match &self.team {
+            Some(t) => t.settings(),
+            None => Ok(None),
+        }
+    }
+
     /// The `[skills]` section as runtime settings (defaults:
     /// enabled, no allowlist).
     pub fn skills_settings(&self) -> crate::skills::SkillsSettings {
@@ -610,6 +667,36 @@ timeout_secs = 5
         let cfg: Config = toml::from_str("[compaction]\nmode = \"modle\"\n").unwrap();
         let err = cfg.compaction.unwrap().mode().unwrap_err();
         assert!(err.to_string().contains("modle"), "{err}");
+    }
+
+    #[test]
+    fn team_section_parses_and_validates() {
+        // Absent section: teams off.
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.team_settings().unwrap(), None);
+        // Present but disabled: still off.
+        let cfg: Config = toml::from_str("[team]\nenabled = false\n").unwrap();
+        assert_eq!(cfg.team_settings().unwrap(), None);
+        // Enabled with defaults: max_agents 8, no cumulative cap.
+        let cfg: Config = toml::from_str("[team]\nenabled = true\n").unwrap();
+        let s = cfg.team_settings().unwrap().unwrap();
+        assert!(s.enabled);
+        assert_eq!(s.max_agents, 8);
+        assert_eq!(s.default_agent_budget_tokens, None);
+        // Enabled with explicit values.
+        let cfg: Config = toml::from_str(
+            "[team]\nenabled = true\nmax_agents = 3\ndefault_agent_budget_tokens = 5000\n",
+        )
+        .unwrap();
+        let s = cfg.team_settings().unwrap().unwrap();
+        assert_eq!(s.max_agents, 3);
+        assert_eq!(s.default_agent_budget_tokens, Some(5000));
+        // Zero values are hard errors, never silent defaults.
+        let cfg: Config = toml::from_str("[team]\nenabled = true\nmax_agents = 0\n").unwrap();
+        assert!(cfg.team_settings().is_err());
+        let cfg: Config =
+            toml::from_str("[team]\nenabled = true\ndefault_agent_budget_tokens = 0\n").unwrap();
+        assert!(cfg.team_settings().is_err());
     }
 
     #[test]

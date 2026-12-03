@@ -32,6 +32,10 @@
 //! - [`router`] — the auto-decision layer: deterministic task
 //!   classification + catalogue scoring picks the model when
 //!   `[models] mode = "router"`; every pick is recorded.
+//! - [`team`] — agent teams: named agents running concurrently in
+//!   a session, with mailboxes (note / ask / follow-up / stop), a
+//!   shared blackboard, and a task board. Off unless `[team]
+//!   enabled = true`.
 //! - [`config`] — `oah.toml`.
 //! - [`eval`] — auto-evals: grade a run's trace with OpenAgentEval.
 //! - [`pricing`] — the model price table (unknown stays unknown).
@@ -57,6 +61,7 @@ pub mod router;
 pub mod session;
 pub mod skills;
 pub mod spec;
+pub mod team;
 pub mod tools;
 pub mod trace;
 pub mod types;

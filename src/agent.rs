@@ -156,6 +156,10 @@ pub enum AgentStop {
     CostBudget,
     CriticBlocked(String),
     ProviderError(String),
+    /// Stopped by a team stop message (agent teams): the run ended
+    /// at a step boundary because the lead, a teammate, or the user
+    /// asked this agent to stop.
+    Stopped,
 }
 
 impl AgentStop {
@@ -168,6 +172,7 @@ impl AgentStop {
             AgentStop::CostBudget => "cost_budget",
             AgentStop::CriticBlocked(_) => "critic_blocked",
             AgentStop::ProviderError(_) => "provider_error",
+            AgentStop::Stopped => "stopped",
         }
     }
     pub fn trace_status(&self) -> &'static str {
