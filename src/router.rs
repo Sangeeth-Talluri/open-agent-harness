@@ -269,8 +269,6 @@ impl CandidateScore {
                 " · NOT ELIGIBLE{}",
                 self.note.as_ref().map(|n| format!(": {n}")).unwrap_or_default()
             ));
-        } else if let Some(n) = &self.note {
-            line.push_str(&format!(" · {n}"));
         }
         line
     }

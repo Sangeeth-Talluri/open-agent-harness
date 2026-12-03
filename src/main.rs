@@ -48,6 +48,13 @@ enum Command {
     Run(RunArgs),
     /// Interactive chat (REPL) with session persistence.
     Chat(RunArgs),
+    /// Dry-run the model router for a task: print the classification,
+    /// the ranked candidates, and the pick — without running anything
+    /// or calling any model.
+    Route {
+        /// The task text to classify and route.
+        task: String,
+    },
     /// Manage credentials.
     Auth {
         #[command(subcommand)]
@@ -335,6 +342,9 @@ struct Setup {
     /// Model routing fallback (provider, model) from `[models]`,
     /// built at setup; `None` when unconfigured or unbuildable.
     fallback: Option<(Arc<dyn Provider>, String)>,
+    /// Auto-decision router pool from `[models] mode = "router"`,
+    /// built at setup; `None` in manual mode.
+    router: Option<open_agent_harness::router::RouterPool>,
     /// Lifecycle hooks from `[[hooks]]` (empty runner when none).
     hooks: Arc<open_agent_harness::hooks::HookRunner>,
     eval_config: open_agent_harness::eval::EvalConfig,
@@ -357,6 +367,21 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         Some(spec) => Some(open_agent_harness::config::parse_model_spec(spec)?),
         None => None,
     };
+    // [models] mode: validate up front — a misspelled mode is a hard
+    // error, never a silent fall back to manual. Candidates without
+    // router mode are ignored, and that is worth one line.
+    if let Some(m) = &cfg.models {
+        m.validate_mode()?;
+        if !m.router_enabled()
+            && m.candidates.as_ref().map(|c| !c.is_empty()).unwrap_or(false)
+        {
+            eprintln!(
+                "[oah] models: candidates are set but mode is not \"router\"; candidates ignored"
+            );
+        }
+    }
+    let router_mode =
+        cfg.models.as_ref().map(|m| m.router_enabled()).unwrap_or(false);
 
     let provider_arg = args.provider.clone();
     let mut provider_id = provider_arg
@@ -369,6 +394,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     if provider_arg.is_none()
         && cfg.provider.is_none()
         && models_primary.is_none()
+        && !router_mode
         && !has_config_key
         && static_source(&provider_id, &store) == Source::None
     {
@@ -600,6 +626,78 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         );
     }
 
+    // [models] mode = "router": build the candidate pool. Each
+    // candidate goes through the same builder as the fallback; one
+    // that cannot be built warns and drops out — but if NONE can be
+    // built, router mode has nothing to route to, so setup fails
+    // rather than silently running an unchosen model.
+    let router = if router_mode {
+        let m = cfg.models.as_ref().expect("router mode implies a [models] section");
+        let mut specs = m.pool_specs()?;
+        // An explicit CLI --provider/--model is a user decision:
+        // make sure that pair is in the pool, first.
+        if args.provider.is_some() || args.model.is_some() {
+            let pair = (provider_id.clone(), model.clone());
+            if !specs.contains(&pair) {
+                specs.insert(0, pair);
+            }
+        }
+        if specs.is_empty() {
+            specs.push((provider_id.clone(), model.clone()));
+        }
+        // The cross-family critic invariant must hold for EVERY
+        // model the router might pick — fail closed, exactly as
+        // for the primary above.
+        if let Some(c) = &cfg.critic {
+            for (pid, mdl) in &specs {
+                validate_critic(
+                    pid,
+                    mdl,
+                    &c.provider,
+                    &c.model,
+                    c.allow_same_family || args.single_model,
+                )?;
+            }
+        }
+        let mut pool = Vec::new();
+        for (pid, mdl) in &specs {
+            let built = if pid == &provider_id && mdl == &model {
+                Ok(provider.clone())
+            } else {
+                build_named_provider(pid, &args.script, cfg.api_key.as_deref()).await
+            };
+            match built {
+                Ok(p) => pool.push(open_agent_harness::router::RouterCandidate {
+                    provider_id: pid.clone(),
+                    model: mdl.clone(),
+                    provider: p,
+                }),
+                Err(e) => eprintln!(
+                    "[oah] models: WARNING router candidate '{pid}:{mdl}' could not be built ({e}); dropped from the pool"
+                ),
+            }
+        }
+        if pool.is_empty() {
+            return Err(anyhow!(
+                "[models] mode = \"router\" but no candidate model could be built; fix the candidates or set mode back to \"manual\""
+            ));
+        }
+        eprintln!(
+            "[oah] models: router on — {} candidate(s): {}",
+            pool.len(),
+            pool.iter()
+                .map(|c| format!("{}/{}", c.provider_id, c.model))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Some(open_agent_harness::router::RouterPool {
+            candidates: pool,
+            budget_per_task: m.router_budget_per_task,
+        })
+    } else {
+        None
+    };
+
     // Lifecycle hooks ([[hooks]]): validate event names now so a
     // typo is loud at startup; unknown events are dropped with a
     // warning, never fatal.
@@ -620,6 +718,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         agent_config,
         critic,
         fallback,
+        router,
         hooks,
         eval_config: cfg
             .eval
@@ -675,6 +774,7 @@ fn make_agent(setup: &Setup, args: &RunArgs) -> Agent {
     }
     agent.critic = setup.critic.clone();
     agent.fallback = setup.fallback.clone();
+    agent.router = setup.router.clone();
     agent.hooks = setup.hooks.clone();
     agent
 }
@@ -760,6 +860,12 @@ fn print_outcome(
 /// the turn on the fallback; a critic-rejection switch takes effect
 /// from the next turn.)
 fn apply_sticky_switch(agent: &mut Agent, outcome: &open_agent_harness::agent::RunOutcome) {
+    if agent.router.is_some() {
+        // Router mode re-decides every turn, so a fallback switch
+        // lasts only for the turn that triggered it — it must not
+        // become the session's model behind the router's back.
+        return;
+    }
     if outcome.model_switched.is_some() {
         if let Some((p, m)) = agent.fallback.take() {
             agent.provider = p;
@@ -769,6 +875,107 @@ fn apply_sticky_switch(agent: &mut Agent, outcome: &open_agent_harness::agent::R
             );
         }
     }
+}
+
+/// Chat, router mode: decide this turn's model and point the agent
+/// at it, seeding the decision so the turn's run records it (the
+/// agent's own router step is skipped when a decision is seeded).
+/// A manual pin (from `/model`) wins and is recorded as a manual
+/// decision. In manual mode this only clears last turn's seeded
+/// decision — a stale record must never land in a new turn's trace.
+fn prepare_chat_turn(
+    agent: &mut Agent,
+    pool: Option<&open_agent_harness::router::RouterPool>,
+    pin: Option<&(String, String)>,
+    line: &str,
+    messages: &[Message],
+) {
+    agent.config.model_decision = None;
+    let Some(pool) = pool else { return };
+    if pool.candidates.is_empty() {
+        return;
+    }
+    let prompt_tokens = open_agent_harness::types::estimate_tokens(messages);
+    if let Some((pid, mdl)) = pin {
+        let class = open_agent_harness::router::classify(line, prompt_tokens).class;
+        agent.config.model_decision =
+            Some(open_agent_harness::router::manual_decision(pid, mdl, class));
+        return;
+    }
+    if let Some(decision) = open_agent_harness::router::decide(
+        line,
+        prompt_tokens,
+        &pool.specs(),
+        pool.budget_per_task,
+    ) {
+        if let Some(p) = pool.provider_for(&decision.chosen_provider, &decision.chosen_model) {
+            agent.provider = p;
+            agent.model = decision.chosen_model.clone();
+        }
+        agent.config.model_decision = Some(decision);
+    }
+}
+
+/// `oah route "<task>"`: the router's dry run. Prints the
+/// classification, the ranked candidates with fit/cost (or
+/// "unknown"), and the pick + reason. Builds no providers, runs
+/// nothing, calls no model — it reads only the config + catalogue.
+fn cmd_route(task: &str) -> Result<i32> {
+    use open_agent_harness::router;
+    let cfg = open_agent_harness::config::load()?;
+    if let Some(m) = &cfg.models {
+        m.validate_mode()?;
+    }
+    let mut specs = match &cfg.models {
+        Some(m) => m.pool_specs()?,
+        None => Vec::new(),
+    };
+    if specs.is_empty() {
+        if let (Some(p), Some(m)) = (&cfg.provider, &cfg.model) {
+            specs.push((p.clone(), m.clone()));
+        }
+    }
+    if specs.is_empty() {
+        eprintln!(
+            "oah route: no candidate pool configured. Add [models] candidates (or primary/fallback) to oah.toml, e.g.\n\n[models]\nmode = \"router\"\ncandidates = [\"anthropic:claude-sonnet-4-5\", \"openai:gpt-5-mini\"]"
+        );
+        return Ok(1);
+    }
+    let candidates: Vec<router::Candidate> = specs
+        .iter()
+        .map(|(p, m)| router::Candidate { provider: p.clone(), model: m.clone() })
+        .collect();
+    let budget = cfg.models.as_ref().and_then(|m| m.router_budget_per_task);
+    let prompt_tokens = open_agent_harness::types::estimate_text_tokens(task);
+    let classification = router::classify(task, prompt_tokens);
+    let Some(decision) = router::decide(task, prompt_tokens, &candidates, budget) else {
+        eprintln!("oah route: no decision (empty pool)");
+        return Ok(1);
+    };
+    println!("task: {task}");
+    println!(
+        "class: {} ({})",
+        classification.class.as_str(),
+        classification.signals.join("; ")
+    );
+    if let Some(b) = budget {
+        println!("router budget per task: ${b:.4}");
+    }
+    println!("candidates (best first):");
+    for (i, c) in decision.candidates.iter().enumerate() {
+        let marker = if c.provider == decision.chosen_provider && c.model == decision.chosen_model {
+            " <- pick"
+        } else {
+            ""
+        };
+        println!("  {}. {}{}", i + 1, c.summary_line(), marker);
+    }
+    println!("pick: {}/{}", decision.chosen_provider, decision.chosen_model);
+    println!("reason: {}", decision.reason);
+    if decision.over_budget {
+        println!("note: OVER the configured router budget — see the reason");
+    }
+    Ok(0)
 }
 
 async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
@@ -786,12 +993,23 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     }
     if interactive {
         // chat REPL
-        eprintln!(
-            "[oah] chat with {} / {} — /model <provider>:<model> switches model, /exit quits. Session: {}",
-            setup.provider_id,
-            setup.model,
-            session_path.display()
-        );
+        if let Some(pool) = &setup.router {
+            eprintln!(
+                "[oah] chat with auto-routing ({} candidate models) — the router picks per turn; /model <provider>:<model> pins a model, /exit quits. Session: {}",
+                pool.candidates.len(),
+                session_path.display()
+            );
+        } else {
+            eprintln!(
+                "[oah] chat with {} / {} — /model <provider>:<model> switches model, /exit quits. Session: {}",
+                setup.provider_id,
+                setup.model,
+                session_path.display()
+            );
+        }
+        // Router mode: a `/model` pin wins over the router until
+        // changed; each pinned turn is recorded as a manual decision.
+        let mut manual_pin: Option<(String, String)> = None;
         let stdin = std::io::stdin();
         let mut lines = stdin.lock().lines();
         // The chat path keeps only the last turn's trace (each turn
@@ -800,6 +1018,13 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         let mut last_trace: Option<Trace> = None;
         if let Some(first) = &args.task {
             messages.push(Message::user_text(first.clone()));
+            prepare_chat_turn(
+                &mut agent,
+                setup.router.as_ref(),
+                manual_pin.as_ref(),
+                first,
+                &messages,
+            );
             let mut events = PrintEvents { streamed: false };
             let outcome = agent
                 .run("chat", messages.clone(), Some(&mut writer), &mut events)
@@ -838,6 +1063,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                             Ok(p) => {
                                 agent.provider = p;
                                 agent.model = m.clone();
+                                manual_pin = Some((pid.clone(), m.clone()));
                                 eprintln!("[oah] model switched to {pid} / {m}");
                             }
                             Err(e) => {
@@ -851,7 +1077,14 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                 }
                 continue;
             }
-            messages.push(Message::user_text(line));
+            messages.push(Message::user_text(line.clone()));
+            prepare_chat_turn(
+                &mut agent,
+                setup.router.as_ref(),
+                manual_pin.as_ref(),
+                &line,
+                &messages,
+            );
             let mut events = PrintEvents { streamed: false };
             match agent
                 .run("chat", messages.clone(), Some(&mut writer), &mut events)
@@ -1330,6 +1563,18 @@ human_only = [
 # primary = "anthropic:claude-sonnet-4-5"
 # fallback = "openai:gpt-5"
 # escalate_after_failures = 2
+#
+# Auto-decision (model router): mode = "router" makes the harness
+# classify each task (code / reasoning / quick / long-context /
+# general) and pick a model from the candidate pool itself —
+# capability tier first, then known price; unknown prices are
+# never treated as free, and every pick is recorded in the session
+# and the trace. `oah route "<task>"` shows a pick without running
+# anything. The budget caps the estimated cost per task when a
+# cheaper known-price candidate fits the class.
+# mode = "router"
+# candidates = ["anthropic:claude-sonnet-4-5", "anthropic:claude-haiku-4-5", "openai:gpt-5-mini"]
+# router_budget_per_task = 0.05
 
 # Lifecycle hooks: shell commands fired on loop events (run_started,
 # run_finished, pre_tool, post_tool, pre_compaction, budget_warning,
@@ -1952,6 +2197,7 @@ async fn main() {
     let result: Result<i32> = match cli.command {
         Command::Run(args) => cmd_run(args, false).await,
         Command::Chat(args) => cmd_run(args, true).await,
+        Command::Route { task } => cmd_route(&task),
         Command::Auth { action } => cmd_auth(action).await.map(|_| 0),
         Command::Doctor => cmd_doctor().map(|_| 0),
         Command::Verify {

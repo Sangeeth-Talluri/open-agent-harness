@@ -84,6 +84,14 @@ pub struct AgentConfig {
     /// family. The critic is then advisory-only, not an independent
     /// check; runs must print a visible warning (see main.rs).
     pub single_model: bool,
+    /// A model decision made by the CALLER before this run starts
+    /// (chat per-turn routing, a `/model` manual pin, or a parent
+    /// agent routing a subagent's subtask). When set, the run
+    /// records it instead of deciding itself, and the caller is
+    /// responsible for having pointed the agent at the pick. `None`
+    /// (the default) = the run decides from `Agent::router` when a
+    /// pool is attached, or records no decision at all.
+    pub model_decision: Option<crate::router::ModelDecision>,
 }
 
 impl Default for AgentConfig {
@@ -110,6 +118,7 @@ impl Default for AgentConfig {
             require_spec: false,
             escalate_after_failures: 0,
             single_model: false,
+            model_decision: None,
         }
     }
 }
@@ -225,6 +234,10 @@ pub struct RunOutcome {
     /// tells the caller (chat) to use the fallback from the next
     /// turn on.
     pub model_switched: Option<ModelSwitch>,
+    /// Model decisions recorded for this run (router picks and
+    /// caller-seeded manual picks), mirroring
+    /// `trace.meta.model_decisions`. Empty in manual mode.
+    pub model_decisions: Vec<crate::router::ModelDecision>,
     /// The full conversation at the end of the run (for chat resume).
     pub messages: Vec<Message>,
 }
@@ -290,6 +303,14 @@ pub struct Agent {
     /// occur, or when the critic rejects the run's work. `None` =
     /// no fallback configured; routing is then inert.
     pub fallback: Option<(Arc<dyn Provider>, String)>,
+    /// Auto-decision (model router): when a pool is attached, the
+    /// run classifies its task and starts on the pool's pick
+    /// instead of the configured model; subagent delegations are
+    /// classified and routed per subtask. `None` (the default) =
+    /// manual mode, exactly the pre-router behaviour. The
+    /// failure-triggered `fallback` above still applies on top of a
+    /// router pick.
+    pub router: Option<crate::router::RouterPool>,
     /// Lifecycle event hooks (see `hooks.rs`): the loop emits
     /// events into the trace and fires the user's configured shell
     /// hooks for them. An empty runner (the default) still records
@@ -326,6 +347,7 @@ impl Agent {
             critic: None,
             depth: 0,
             fallback: None,
+            router: None,
             hooks: Arc::new(HookRunner::default()),
         }
     }
@@ -389,12 +411,54 @@ impl Agent {
             ));
         }
         let mut messages = initial_messages;
-        let mut builder = TraceBuilder::new(task_id, &self.model);
-        builder.trace.meta["provider"] = json!(self.provider.id());
+        let task_text = messages
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.text())
+            .unwrap_or_default();
+
+        // Auto-decision (model router): decide which model STARTS
+        // this run before anything is recorded, so the session
+        // start, the trace, and the spend ledger all name the model
+        // that actually ran. Three cases: the caller pre-decided
+        // (chat per-turn routing, a /model pin, a parent routing a
+        // subtask) — record their decision; a router pool is
+        // attached — classify and pick here; neither — manual mode,
+        // no decision is recorded and nothing changes.
+        let mut start_provider = self.provider.clone();
+        let mut start_model = self.model.clone();
+        let mut model_decisions: Vec<crate::router::ModelDecision> = Vec::new();
+        if let Some(md) = &self.config.model_decision {
+            model_decisions.push(md.clone());
+        } else if let Some(pool) = &self.router {
+            if !pool.candidates.is_empty() {
+                let prompt_tokens = crate::types::estimate_tokens(&messages);
+                if let Some(decision) = crate::router::decide(
+                    &task_text,
+                    prompt_tokens,
+                    &pool.specs(),
+                    pool.budget_per_task,
+                ) {
+                    if let Some(p) =
+                        pool.provider_for(&decision.chosen_provider, &decision.chosen_model)
+                    {
+                        start_provider = p;
+                        start_model = decision.chosen_model.clone();
+                    }
+                    model_decisions.push(decision);
+                }
+            }
+        }
+
+        let mut builder = TraceBuilder::new(task_id, &start_model);
+        builder.trace.meta["provider"] = json!(start_provider.id());
         builder.trace.meta["depth"] = json!(self.depth);
         // Single-model runs are recorded in the trace: a graded trace
         // must show the critic was same-family, not independent.
         builder.trace.meta["single_model"] = json!(self.config.single_model);
+        if !model_decisions.is_empty() {
+            builder.trace.meta["model_decisions"] = json!(model_decisions);
+        }
         let mut total_usage = Usage::default();
         let mut total_cost: Option<f64> = Some(0.0);
         // Token economics: per-step ledger + the mechanical gate.
@@ -424,9 +488,10 @@ impl Agent {
         let mut stop = AgentStop::Completed;
         let mut final_text = String::new();
         // Model routing state: the active provider/model start as
-        // the configured ones and change only on a recorded switch.
-        let mut active_provider = self.provider.clone();
-        let mut active_model = self.model.clone();
+        // the decided ones (the router pick, or the configured ones
+        // in manual mode) and change only on a recorded switch.
+        let mut active_provider = start_provider.clone();
+        let mut active_model = start_model.clone();
         let mut provider_error_streak = 0usize;
         let mut model_switched: Option<ModelSwitch> = None;
         let mut model_switch_events: Vec<Value> = Vec::new();
@@ -436,11 +501,6 @@ impl Agent {
         // in context. Failures rank first — they teach more. A missing
         // or unreadable store must never fail a run: recall is advisory.
         // Placed before the session write so the brief is persisted.
-        let task_text = messages
-            .iter()
-            .find(|m| m.role == Role::User)
-            .map(|m| m.text())
-            .unwrap_or_default();
         if !task_text.trim().is_empty() {
             if let Ok(store) = MemoryStore::open() {
                 let recalled = recall_for_task(&store, &task_text, 5);
@@ -471,13 +531,19 @@ impl Agent {
         if let Some(w) = session.as_deref_mut() {
             let _ = w.write_event(&SessionEvent::SessionStart {
                 session_id: task_id.to_string(),
-                provider: self.provider.id().to_string(),
-                model: self.model.clone(),
+                provider: start_provider.id().to_string(),
+                model: start_model.clone(),
                 started_at: builder.trace.started_at,
             });
             for m in &messages {
                 let _ = w.write_event(&SessionEvent::Message { message: m.clone() });
             }
+            for d in &model_decisions {
+                let _ = w.write_event(&SessionEvent::ModelSelected { decision: d.clone() });
+            }
+        }
+        for d in &model_decisions {
+            events.notice(&d.notice_line());
         }
 
         // Lifecycle event: the run has started (hooks + trace span).
@@ -486,8 +552,8 @@ impl Agent {
             "run_started",
             json!({
                 "task": task_text,
-                "provider": self.provider.id(),
-                "model": self.model,
+                "provider": start_provider.id(),
+                "model": start_model,
                 "depth": self.depth,
             }),
             &mut warnings,
@@ -762,9 +828,21 @@ impl Agent {
                                 (Some(acc), Some(c)) => total_cost = Some(acc + c),
                                 _ => total_cost = None,
                             }
+                            // Delegated spend is attributed to the
+                            // model that actually ran the child —
+                            // its trace's provider/model — not the
+                            // parent's, so spend-by-model stays true
+                            // under routing. Identical to the old
+                            // attribution when nothing was routed.
+                            let sub_provider = trace
+                                .meta
+                                .get("provider")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_else(|| self.provider.id())
+                                .to_string();
                             ledger.record(SpendEntry::new(
-                                self.provider.id(),
-                                &self.model,
+                                &sub_provider,
+                                &trace.model,
                                 StepKind::Subagent,
                                 &child_usage,
                                 child_cost,
@@ -1073,6 +1151,7 @@ impl Agent {
             warnings,
             compactions,
             model_switched,
+            model_decisions,
             messages,
         })
     }
@@ -1119,9 +1198,39 @@ impl Agent {
         child_config.max_steps = self.config.subagent_max_steps;
         child_config.context_cap_tokens = self.config.subagent_context_cap_tokens;
         child_config.enable_subagents = self.depth + 1 < self.config.max_subagent_depth;
+        // Auto-decision for the subtask: in router mode each
+        // delegated task is classified and routed on its own — a
+        // quick subtask does not inherit an expensive parent pick.
+        // The decision is seeded into the child config so the child
+        // records it in its own trace/session instead of deciding
+        // twice. In manual mode the child config is explicitly
+        // cleared, so a parent's seeded decision never leaks into a
+        // child's record.
+        let mut child_provider = self.provider.clone();
+        let mut child_model = self.model.clone();
+        child_config.model_decision = None;
+        if let Some(pool) = &self.router {
+            if !pool.candidates.is_empty() {
+                let prompt_tokens = crate::types::estimate_text_tokens(task);
+                if let Some(decision) = crate::router::decide(
+                    task,
+                    prompt_tokens,
+                    &pool.specs(),
+                    pool.budget_per_task,
+                ) {
+                    if let Some(p) =
+                        pool.provider_for(&decision.chosen_provider, &decision.chosen_model)
+                    {
+                        child_provider = p;
+                        child_model = decision.chosen_model.clone();
+                    }
+                    child_config.model_decision = Some(decision);
+                }
+            }
+        }
         let child = Agent {
-            provider: self.provider.clone(),
-            model: self.model.clone(),
+            provider: child_provider,
+            model: child_model,
             tools: self.tools.clone(),
             tool_ctx: self.tool_ctx.clone(),
             config: child_config,
@@ -1130,6 +1239,8 @@ impl Agent {
             // Subagents stay on the configured models (they do not
             // inherit a mid-run switch); routing applies per run.
             fallback: self.fallback.clone(),
+            // The child routes its own delegations the same way.
+            router: self.router.clone(),
             hooks: self.hooks.clone(),
         };
         events.notice("subagent spawned");
@@ -1762,5 +1873,197 @@ mod tests {
         assert_eq!(dropped, 7);
         assert_eq!(out.len(), 1 + 1 + 3);
         assert!(summary.contains("summarized"));
+    }
+
+    // ---- Auto-decision (model router) ----
+
+    fn text_step(text: &str) -> ScriptStep {
+        ScriptStep {
+            text: Some(text.into()),
+            tool_calls: vec![],
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd: Some(0.001),
+        }
+    }
+
+    fn pool_of(entries: Vec<(&str, &str, Arc<dyn Provider>)>) -> crate::router::RouterPool {
+        crate::router::RouterPool {
+            candidates: entries
+                .into_iter()
+                .map(|(pid, model, provider)| crate::router::RouterCandidate {
+                    provider_id: pid.to_string(),
+                    model: model.to_string(),
+                    provider,
+                })
+                .collect(),
+            budget_per_task: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn router_run_picks_from_two_model_pool() {
+        let opus: Arc<dyn Provider> =
+            Arc::new(FakeProvider::new(vec![text_step("from opus")]));
+        let haiku: Arc<dyn Provider> =
+            Arc::new(FakeProvider::new(vec![text_step("from haiku")]));
+        let mut agent = Agent::new(
+            opus.clone(),
+            "claude-opus-4-5",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        agent.router = Some(pool_of(vec![
+            ("anthropic", "claude-opus-4-5", opus),
+            ("anthropic", "claude-haiku-4-5", haiku),
+        ]));
+        // Session on a temp file so the ModelSelected event is checked.
+        let dir = std::env::temp_dir()
+            .join(format!("oah-router-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("session.jsonl");
+        let mut writer = SessionWriter::create(&session_path).unwrap();
+        let out = agent
+            .run(
+                "router-1",
+                vec![Message::user_text("Summarize this text in one sentence")],
+                Some(&mut writer),
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        drop(writer);
+        assert_eq!(out.stop, AgentStop::Completed);
+        // The quick task ran on the fast model, not the configured one.
+        assert_eq!(out.final_text, "from haiku");
+        assert_eq!(out.model_decisions.len(), 1);
+        let d = &out.model_decisions[0];
+        assert_eq!(d.task_class, crate::router::TaskClass::Quick);
+        assert_eq!(d.chosen_model, "claude-haiku-4-5");
+        assert_eq!(d.source, crate::router::DecisionSource::Router);
+        // The decision is in trace meta (evals can see it) …
+        let recorded = &out.trace.meta["model_decisions"][0];
+        assert_eq!(recorded["chosen_model"], "claude-haiku-4-5");
+        assert_eq!(recorded["task_class"], "quick");
+        assert_eq!(out.trace.model, "claude-haiku-4-5");
+        // … and in the session file as a model_selected event.
+        let session_text = std::fs::read_to_string(&session_path).unwrap();
+        assert!(
+            session_text.contains("\"type\":\"model_selected\""),
+            "session: {session_text}"
+        );
+        assert!(session_text.contains("claude-haiku-4-5"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fallback_still_fires_in_router_mode() {
+        let mut cfg = AgentConfig::default();
+        cfg.escalate_after_failures = 2;
+        let mut agent = Agent::new(
+            Arc::new(ErrProvider),
+            "err-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            cfg,
+        );
+        agent.router = Some(pool_of(vec![
+            ("errprov", "err-1", Arc::new(ErrProvider) as Arc<dyn Provider>),
+            (
+                "fake",
+                "fake-1",
+                Arc::new(FakeProvider::new(vec![text_step("from fake")])) as Arc<dyn Provider>,
+            ),
+        ]));
+        agent.fallback = Some((
+            Arc::new(FakeProvider::new(vec![text_step("recovered")])),
+            "fake-2".to_string(),
+        ));
+        let out = agent
+            .run("router-2", vec![Message::user_text("do the thing")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.final_text, "recovered");
+        // The router picked the (failing) first candidate …
+        assert_eq!(out.model_decisions.len(), 1);
+        assert_eq!(out.model_decisions[0].chosen_model, "err-1");
+        // … and the failure-triggered fallback still switched on top.
+        let switch = out.model_switched.expect("fallback switch recorded");
+        assert_eq!(switch.reason, "provider_errors");
+        assert_eq!(switch.to_model, "fake-2");
+    }
+
+    #[tokio::test]
+    async fn manual_decision_is_recorded_not_redecided() {
+        let mut cfg = AgentConfig::default();
+        cfg.model_decision = Some(crate::router::manual_decision(
+            "anthropic",
+            "claude-sonnet-4-5",
+            crate::router::TaskClass::Code,
+        ));
+        let agent = Agent::new(
+            Arc::new(FakeProvider::new(vec![text_step("done")])),
+            "claude-sonnet-4-5",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            cfg,
+        );
+        let out = agent
+            .run("router-3", vec![Message::user_text("fix it")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.model_decisions.len(), 1);
+        assert_eq!(out.model_decisions[0].source, crate::router::DecisionSource::Manual);
+        assert_eq!(out.trace.meta["model_decisions"][0]["source"], "manual");
+    }
+
+    #[tokio::test]
+    async fn subagent_is_routed_per_subtask() {
+        // Parent task is code (frontier pick); the delegated subtask
+        // is quick, so the child must run on the fast pool entry and
+        // the parent's ledger must attribute the child's spend to it.
+        let opus: Arc<dyn Provider> = Arc::new(FakeProvider::new(vec![
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "task".into(),
+                    input: json!({"task": "Summarize the changelog"}),
+                }],
+                input_tokens: 5,
+                output_tokens: 5,
+                cost_usd: None,
+            },
+            text_step("parent done"),
+        ]));
+        let haiku: Arc<dyn Provider> =
+            Arc::new(FakeProvider::new(vec![text_step("child summary")]));
+        let mut agent = Agent::new(
+            opus.clone(),
+            "claude-opus-4-5",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        agent.router = Some(pool_of(vec![
+            ("anthropic", "claude-opus-4-5", opus),
+            ("anthropic", "claude-haiku-4-5", haiku),
+        ]));
+        let out = agent
+            .run(
+                "router-4",
+                vec![Message::user_text("Fix the bug in src/main.rs")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.final_text, "parent done");
+        assert_eq!(out.model_decisions[0].chosen_model, "claude-opus-4-5");
+        let sub_entry = out
+            .spend_ledger
+            .entries()
+            .iter()
+            .find(|e| e.kind == StepKind::Subagent)
+            .expect("a subagent ledger entry");
+        assert_eq!(sub_entry.model, "claude-haiku-4-5");
     }
 }
