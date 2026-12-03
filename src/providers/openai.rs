@@ -155,6 +155,7 @@ pub fn chat_from_wire(v: &Value) -> (Message, Usage, StopReason) {
                     let args_raw = f.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
                     let input: Value = serde_json::from_str(args_raw).unwrap_or(Value::Null);
                     content.push(Content::ToolUse {
+                        thought_signature: None,
                         id: call.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
                         name: f.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
                         input,
@@ -216,7 +217,7 @@ pub fn responses_to_wire(req: &ChatRequest) -> Value {
                             "role": "assistant",
                             "content": [{"type": "output_text", "text": text}],
                         })),
-                        Content::ToolUse { id, name, input: args } => input.push(json!({
+                        Content::ToolUse { id, name, input: args, .. } => input.push(json!({
                             "type": "function_call",
                             "call_id": id,
                             "name": name,
@@ -299,6 +300,7 @@ pub fn responses_from_wire(v: &Value) -> (Message, Usage, StopReason) {
                         .and_then(|a| a.as_str())
                         .unwrap_or("{}");
                     content.push(Content::ToolUse {
+                        thought_signature: None,
                         id: item
                             .get("call_id")
                             .and_then(|i| i.as_str())
@@ -554,6 +556,7 @@ impl OpenAiProvider {
             }
             has_tool = true;
             content.push(Content::ToolUse {
+                thought_signature: None,
                 id,
                 name,
                 input: serde_json::from_str(&args).unwrap_or(Value::Null),
@@ -687,6 +690,7 @@ impl Provider for OpenAiProvider {
                 continue;
             }
             content.push(Content::ToolUse {
+                thought_signature: None,
                 id,
                 name,
                 input: serde_json::from_str(&args).unwrap_or(Value::Null),

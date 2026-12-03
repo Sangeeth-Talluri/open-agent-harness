@@ -76,6 +76,7 @@ impl Provider for FakeProvider {
         }
         for (i, call) in step.tool_calls.iter().enumerate() {
             content.push(Content::ToolUse {
+                thought_signature: None,
                 id: format!("fake-call-{}-{}", self.calls.lock().unwrap().len(), i),
                 name: call.name.clone(),
                 input: call.input.clone(),

@@ -51,8 +51,15 @@ pub fn to_wire(req: &ChatRequest) -> Value {
                 for c in &m.content {
                     match c {
                         Content::Text { text } => parts.push(json!({"text": text})),
-                        Content::ToolUse { name, input, .. } => {
-                            parts.push(json!({"functionCall": {"name": name, "args": input}}))
+                        Content::ToolUse { name, input, thought_signature, .. } => {
+                            let mut part = json!({"functionCall": {"name": name, "args": input}});
+                            // Gemini 3.x requires the thoughtSignature the
+                            // model issued with this call to be echoed back
+                            // on the functionCall part, verbatim.
+                            if let Some(sig) = thought_signature {
+                                part["thoughtSignature"] = json!(sig);
+                            }
+                            parts.push(part)
                         }
                         Content::ToolResult { .. } => {}
                     }
@@ -132,6 +139,13 @@ pub fn from_wire(v: &Value) -> (Message, Usage, StopReason) {
                         id: format!("gemini-call-{counter}"),
                         name: fc.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
                         input: fc.get("args").cloned().unwrap_or(Value::Null),
+                        // Gemini 3.x signs functionCall parts; the
+                        // signature must round-trip or the next request
+                        // is rejected (see to_wire).
+                        thought_signature: p
+                            .get("thoughtSignature")
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string()),
                     });
                 }
             }

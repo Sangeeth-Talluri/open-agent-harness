@@ -3793,6 +3793,7 @@ mod tests {
                     message: Message {
                         role: Role::Assistant,
                         content: vec![Content::ToolUse {
+                            thought_signature: None,
                             id: "gated-1".into(),
                             name: "bash".into(),
                             input: json!({"argv": ["true"]}),

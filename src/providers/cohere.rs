@@ -133,6 +133,7 @@ pub fn from_wire(v: &Value) -> (Message, Usage, StopReason) {
                 let f = call.get("function").cloned().unwrap_or(Value::Null);
                 let args_raw = f.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
                 content.push(Content::ToolUse {
+                    thought_signature: None,
                     id: call.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
                     name: f.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
                     input: serde_json::from_str(args_raw).unwrap_or(Value::Null),

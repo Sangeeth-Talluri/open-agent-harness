@@ -27,6 +27,13 @@ pub enum Content {
         id: String,
         name: String,
         input: Value,
+        /// Provider round-trip data that must be echoed back verbatim
+        /// with the call on later turns. Gemini 3.x attaches a
+        /// `thoughtSignature` to functionCall parts and rejects
+        /// histories that omit it (400 INVALID_ARGUMENT). Other
+        /// providers leave this `None` and ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
     ToolResult {
         tool_use_id: String,
@@ -83,7 +90,7 @@ impl Message {
     pub fn tool_uses(&self) -> Vec<(String, String, Value)> {
         let mut out = Vec::new();
         for c in &self.content {
-            if let Content::ToolUse { id, name, input } = c {
+            if let Content::ToolUse { id, name, input, .. } = c {
                 out.push((id.clone(), name.clone(), input.clone()));
             }
         }

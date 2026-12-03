@@ -448,6 +448,62 @@ async fn gemini_adapter_roundtrip() {
 }
 
 #[tokio::test]
+async fn gemini_thought_signature_roundtrips() {
+    // Regression (live run, 2026-12-03): Gemini 3.x signs functionCall
+    // parts with a thoughtSignature and rejects the follow-up request
+    // with 400 INVALID_ARGUMENT when the history omits it. The adapter
+    // must carry the signature from the response back into the next
+    // request's functionCall part, verbatim.
+    let handler: Handler = Arc::new(|_m, _path, _b| {
+        (
+            "application/json".to_string(),
+            json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [
+                        {"functionCall": {"name": "write", "args": {"path": "a.txt"}},
+                         "thoughtSignature": "sig-abc-123"}
+                    ]},
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}
+            })
+            .to_string(),
+        )
+    });
+    let server = mock_server(handler).await;
+    let provider = build_provider("gemini", &cfg(&server.base_url), &resolved_key()).unwrap();
+    let req = ChatRequest::new("gemini-3.5-flash-lite", vec![Message::user_text("write it")]);
+    let resp = provider.chat(&req).await.unwrap();
+    // The parsed ToolUse carries the signature.
+    let sig = match &resp.message.content[0] {
+        Content::ToolUse { thought_signature, .. } => thought_signature.clone(),
+        other => panic!("expected ToolUse, got {other:?}"),
+    };
+    assert_eq!(sig.as_deref(), Some("sig-abc-123"));
+    // Follow-up turn: assistant tool call + tool result go back out;
+    // the functionCall part must carry the signature.
+    let follow = ChatRequest::new(
+        "gemini-3.5-flash-lite",
+        vec![
+            Message::user_text("write it"),
+            resp.message.clone(),
+            Message::tool_results(vec![Content::ToolResult {
+                tool_use_id: "gemini-call-1".to_string(),
+                content: "ok".to_string(),
+                is_error: false,
+            }]),
+        ],
+    );
+    let _ = provider.chat(&follow).await.unwrap();
+    let reqs = server.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let body: Value = serde_json::from_str(&reqs[1].2).unwrap();
+    let parts = body["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["thoughtSignature"], json!("sig-abc-123"));
+    assert_eq!(parts[0]["functionCall"]["name"], json!("write"));
+}
+
+#[tokio::test]
 async fn cohere_adapter_roundtrip() {
     let handler: Handler = Arc::new(|_m, path, _b| {
         assert!(path.ends_with("/v2/chat"), "path: {path}");

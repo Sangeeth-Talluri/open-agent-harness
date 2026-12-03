@@ -55,7 +55,7 @@ pub fn to_wire(req: &ChatRequest) -> Value {
                 for c in &m.content {
                     match c {
                         Content::Text { text } => blocks.push(json!({"text": text})),
-                        Content::ToolUse { id, name, input } => blocks.push(json!({
+                        Content::ToolUse { id, name, input, .. } => blocks.push(json!({
                             "toolUse": {"toolUseId": id, "name": name, "input": input}
                         })),
                         Content::ToolResult { .. } => {}
@@ -127,6 +127,7 @@ pub fn from_wire(v: &Value) -> (Message, Usage, StopReason) {
             }
             if let Some(tu) = b.get("toolUse") {
                 content.push(Content::ToolUse {
+                    thought_signature: None,
                     id: tu
                         .get("toolUseId")
                         .and_then(|i| i.as_str())
@@ -438,6 +439,7 @@ impl ConverseStreamState {
             }
             if let Some((id, name, args)) = self.tool_blocks.get(&i) {
                 content.push(Content::ToolUse {
+                    thought_signature: None,
                     id: id.clone(),
                     name: name.clone(),
                     input: serde_json::from_str(args).unwrap_or(Value::Null),

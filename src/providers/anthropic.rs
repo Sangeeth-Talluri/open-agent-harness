@@ -55,7 +55,7 @@ pub fn to_wire_messages(messages: &[Message]) -> Vec<Value> {
         for c in &m.content {
             match c {
                 Content::Text { text } => blocks.push(json!({"type": "text", "text": text})),
-                Content::ToolUse { id, name, input } => {
+                Content::ToolUse { id, name, input, .. } => {
                     blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
                 }
                 Content::ToolResult {
@@ -88,6 +88,7 @@ pub fn from_wire_message(v: &Value) -> (Message, Usage, StopReason) {
                 }
                 Some("tool_use") => {
                     content.push(Content::ToolUse {
+                        thought_signature: None,
                         id: b.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
                         name: b.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
                         input: b.get("input").cloned().unwrap_or(Value::Null),
@@ -334,7 +335,7 @@ impl Provider for AnthropicProvider {
             } else {
                 serde_json::from_str(&partial).unwrap_or(Value::Null)
             };
-            content.push(Content::ToolUse { id, name, input });
+            content.push(Content::ToolUse { id, name, input, thought_signature: None });
         }
         let cost = pricing::cost_for(&self.id, &req.model, &usage);
         Ok(ChatResponse {
