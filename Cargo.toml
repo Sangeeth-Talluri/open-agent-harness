@@ -20,6 +20,11 @@ path = "src/lib.rs"
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+# Native OS root certificates, merged on top of reqwest's bundled
+# webpki roots by crate::http so machines behind SSO / corporate
+# TLS-inspection proxies (whose CA lives only in the OS store) can
+# still complete TLS handshakes. See src/http.rs.
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }

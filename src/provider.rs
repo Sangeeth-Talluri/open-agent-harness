@@ -82,7 +82,7 @@ pub fn build_provider(
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| spec.default_base_url.to_string());
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     match spec.kind {
         ProviderKind::Anthropic => Ok(Box::new(crate::providers::anthropic::AnthropicProvider {
             id: provider_id.to_string(),

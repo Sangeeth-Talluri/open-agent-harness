@@ -391,7 +391,7 @@ impl McpClient {
     pub fn new(config: McpServerConfig) -> Self {
         let transport = if config.is_http() {
             Transport::Http(Arc::new(HttpState {
-                client: reqwest::Client::new(),
+                client: crate::http::client(),
                 bearer: Mutex::new(None),
                 session_id: Mutex::new(None),
                 next_id: Mutex::new(1),

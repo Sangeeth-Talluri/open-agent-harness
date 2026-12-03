@@ -313,6 +313,35 @@ async fn oauth_refresh_against_mock() {
 }
 
 #[tokio::test]
+async fn oauth_exchange_through_shared_http_client() {
+    // The login path must work through crate::http's shared client
+    // (webpki ∪ native OS roots) — this drives the real exchange_code
+    // against the mock token endpoint with that client, proving the
+    // centralised builder didn't break the flow. (Plain HTTP locally:
+    // it proves the request path, not TLS trust — a corporate-proxy
+    // CA chain can't be reproduced in a test.)
+    let handler: Handler = Arc::new(|_m, _p, body| {
+        assert!(body.contains("grant_type=authorization_code"), "body: {body}");
+        assert!(body.contains("code=CODE42"), "body: {body}");
+        (
+            "application/json".to_string(),
+            json!({"access_token": "AT-shared", "refresh_token": "RT-shared", "expires_in": 3600})
+                .to_string(),
+        )
+    });
+    let server = mock_server(handler).await;
+    let mut cfg = auth::oauth_config("anthropic").unwrap();
+    cfg.token_url = Box::leak(format!("{}/token", server.base_url).into_boxed_str());
+    let client = open_agent_harness::http::client();
+    let tokens = auth::exchange_code(&client, &cfg, "CODE42", "verifier")
+        .await
+        .unwrap();
+    assert_eq!(tokens.access_token, "AT-shared");
+    // The native-roots loading path is wired into that same client.
+    assert!(open_agent_harness::http::native_roots_added() > 0);
+}
+
+#[tokio::test]
 async fn google_adc_authorized_user_against_mock() {
     let handler: Handler = Arc::new(|_m, _p, body| {
         assert!(body.contains("grant_type=refresh_token"), "body: {body}");

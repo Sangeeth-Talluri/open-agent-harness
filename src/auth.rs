@@ -387,7 +387,7 @@ impl Resolver {
         Resolver {
             store,
             store_dirty: false,
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
         }
     }
 

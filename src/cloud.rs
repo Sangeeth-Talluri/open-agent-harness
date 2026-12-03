@@ -168,7 +168,7 @@ async fn sso_role_credentials(
     let url = format!(
         "https://portal.sso.{sso_region}.amazonaws.com/federation/credentials?account_id={account}&role_name={role}"
     );
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let resp = client
         .get(&url)
         .header("x-amz-sso_bearer_token", &token)
@@ -202,7 +202,7 @@ async fn sso_role_credentials(
 }
 
 async fn imds_credentials(region: &str) -> Option<AwsCredentials> {
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;

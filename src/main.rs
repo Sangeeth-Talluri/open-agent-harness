@@ -2677,7 +2677,7 @@ async fn cmd_login(provider: &str, code_arg: Option<String>) -> Result<()> {
     if code.is_empty() {
         return Err(anyhow!("no code provided"));
     }
-    let client = reqwest::Client::new();
+    let client = open_agent_harness::http::client();
     let tokens = auth::exchange_code(&client, &cfg, &code, &verifier).await?;
     let mut stored = tokens.clone().into_stored();
     // Codex: pull the account id out of the id_token claims if present.

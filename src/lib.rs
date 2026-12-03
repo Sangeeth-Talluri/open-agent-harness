@@ -39,6 +39,9 @@
 //! - [`worktree`] — per-agent git worktree isolation for team
 //!   agents (`oah-team/<name>` branches), with status accounting
 //!   and refuse-dirty cleanup.
+//! - [`http`] — the one shared `reqwest::Client` construction
+//!   point: TLS trust is webpki roots ∪ the OS native root store,
+//!   so SSO / corporate-proxy machines can complete handshakes.
 //! - [`config`] — `oah.toml`.
 //! - [`eval`] — auto-evals: grade a run's trace with OpenAgentEval.
 //! - [`pricing`] — the model price table (unknown stays unknown).
@@ -55,6 +58,7 @@ pub mod economics;
 pub mod eval;
 pub mod graph;
 pub mod hooks;
+pub mod http;
 pub mod memory;
 pub mod orchestrator;
 pub mod pricing;
