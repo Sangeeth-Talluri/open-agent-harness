@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Karpathy/Pocock milestone** (see `docs/KARPATHY-POCOCK.md`):
+  seven built-in skills adapted/derived from the two reviewed
+  collections (Pocock's under MIT with attribution; Karpathy's
+  four principles re-implemented as original text in
+  `coding-discipline`, its repo carrying no license), plus five
+  core adaptations:
+  - `oah diagnose` + a red-capable preflight for `oah loop`
+    (a passing or unrunnable check refuses the run before
+    cycle 1); hypotheses recorded as graph nodes off a Failure.
+  - Two-axis critic (Standards × Spec, reported side by side,
+    never merged) in orchestrate's review phase and
+    `oah verify --review`, with a shipped Fowler smell baseline
+    (`docs/fowler-smells.md`); the ship gate requires both axes.
+  - Lessons dispositions (check / standard / pointer / prune)
+    proposed at promotion and applied via `oah learn --apply`
+    under per-kind verification; `NodeType::Lesson` graph nodes.
+  - Surgical gate: diffs partitioned in-scope / incidental /
+    out-of-scope against declared ownership in verify and
+    orchestrate; `[verify] surgical = "fail"` makes it a gate.
+  - Frontier engine: `blocked_by` edges on swarm tracks and
+    team board tasks, wave scheduling with a frontier report,
+    `/grill` decision-frontier rounds in chat, and `oah map`
+    wayfinder maps as graph subgraphs.
+  - Small items: planner assumption-surfacing (open questions
+    block Plan→Build), contract `## Testing decisions` /
+    `## Out of scope` sections under `--require-spec`, the gate
+    handoff wizard (fixed template, `bash -n`-verified), skill
+    invocation modes + `oah skills lint`, steering-file hygiene
+    in `oah discover`, and memory supersedes/commit refs.
+
 - **Discovery & Self-Improvement milestone** (see
   `docs/DISCOVERY.md`):
   - `oah discover [--import]`: finds MCP servers in Claude Code
