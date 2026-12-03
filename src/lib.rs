@@ -29,6 +29,9 @@
 //!   the cheap system-prompt listing, the on-demand `skill` tool.
 //! - [`hooks`] — lifecycle events + user shell hooks: every event
 //!   lands in the trace; `pre_tool` exit 2 denies a tool call.
+//! - [`router`] — the auto-decision layer: deterministic task
+//!   classification + catalogue scoring picks the model when
+//!   `[models] mode = "router"`; every pick is recorded.
 //! - [`config`] — `oah.toml`.
 //! - [`eval`] — auto-evals: grade a run's trace with OpenAgentEval.
 //! - [`pricing`] — the model price table (unknown stays unknown).
@@ -50,6 +53,7 @@ pub mod orchestrator;
 pub mod pricing;
 pub mod provider;
 pub mod providers;
+pub mod router;
 pub mod session;
 pub mod skills;
 pub mod spec;

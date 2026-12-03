@@ -139,6 +139,75 @@ pub struct ModelsSection {
     /// Absent or 0 = routing disabled.
     #[serde(default)]
     pub escalate_after_failures: Option<usize>,
+    /// `"manual"` (default; today's behaviour, exactly) or
+    /// `"router"` — the auto-decision layer picks the model for
+    /// each task from the candidate pool. Any other value is a
+    /// startup error, not a silent fall back to manual.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Router pool: `"<provider>:<model>"` entries the router may
+    /// pick from. Absent, the pool is primary + fallback.
+    #[serde(default)]
+    pub candidates: Option<Vec<String>>,
+    /// Optional per-task budget in dollars for the router: when
+    /// set, a model whose estimated task cost exceeds it is not
+    /// picked while a cheaper known-price candidate fits the class.
+    #[serde(default)]
+    pub router_budget_per_task: Option<f64>,
+}
+
+impl ModelsSection {
+    /// True when `mode = "router"`. An absent mode is manual.
+    pub fn router_enabled(&self) -> bool {
+        self.mode
+            .as_deref()
+            .map(|m| m.trim().eq_ignore_ascii_case("router"))
+            .unwrap_or(false)
+    }
+
+    /// Fail closed on a misspelled mode: silently treating
+    /// `mode = "routerr"` as manual would hide exactly the kind of
+    /// configuration mistake the router exists to remove.
+    pub fn validate_mode(&self) -> Result<()> {
+        match self.mode.as_deref().map(|m| m.trim().to_ascii_lowercase()) {
+            None => Ok(()),
+            Some(m) if m == "manual" || m == "router" => Ok(()),
+            Some(other) => Err(anyhow::anyhow!(
+                "[models] mode '{other}' is not supported — use \"manual\" (default) or \"router\""
+            )),
+        }
+    }
+
+    /// The router's candidate pool as parsed (provider, model)
+    /// pairs: the explicit `candidates` when set, else primary +
+    /// fallback (deduplicated, primary first). Empty when neither
+    /// is configured — the caller then falls back to the resolved
+    /// top-level provider/model. A malformed entry is a hard error.
+    pub fn pool_specs(&self) -> Result<Vec<(String, String)>> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let push = |spec: &str, out: &mut Vec<(String, String)>| -> Result<()> {
+            let pair = parse_model_spec(spec)?;
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+            Ok(())
+        };
+        if let Some(cands) = &self.candidates {
+            if !cands.is_empty() {
+                for c in cands {
+                    push(c, &mut out)?;
+                }
+                return Ok(out);
+            }
+        }
+        if let Some(p) = &self.primary {
+            push(p, &mut out)?;
+        }
+        if let Some(f) = &self.fallback {
+            push(f, &mut out)?;
+        }
+        Ok(out)
+    }
 }
 
 /// Parse a `"<provider>:<model>"` spec (the `[models]` values and
@@ -329,6 +398,42 @@ command = "server-fs"
         assert!(parse_model_spec(":model-only").is_err());
         assert!(parse_model_spec("provider-only:").is_err());
         assert!(parse_model_spec("").is_err());
+    }
+
+    #[test]
+    fn router_mode_config_parses_and_validates() {
+        let cfg: Config = toml::from_str(
+            "[models]\nmode = \"router\"\ncandidates = [\"anthropic:claude-sonnet-4-5\", \"openai:gpt-5-mini\"]\nrouter_budget_per_task = 0.05\n",
+        )
+        .unwrap();
+        let m = cfg.models.unwrap();
+        assert!(m.router_enabled());
+        assert_eq!(m.router_budget_per_task, Some(0.05));
+        assert_eq!(
+            m.pool_specs().unwrap(),
+            vec![
+                ("anthropic".to_string(), "claude-sonnet-4-5".to_string()),
+                ("openai".to_string(), "gpt-5-mini".to_string()),
+            ]
+        );
+        m.validate_mode().unwrap();
+
+        // No mode = manual = router off; pool falls back to
+        // primary + fallback.
+        let cfg: Config =
+            toml::from_str("[models]\nprimary = \"anthropic:claude-sonnet-4-5\"\nfallback = \"openai:gpt-5\"\n")
+                .unwrap();
+        let m = cfg.models.unwrap();
+        assert!(!m.router_enabled());
+        assert_eq!(m.pool_specs().unwrap().len(), 2);
+
+        // A misspelled mode is a hard error, never silent manual.
+        let cfg: Config = toml::from_str("[models]\nmode = \"routerr\"\n").unwrap();
+        assert!(cfg.models.unwrap().validate_mode().is_err());
+        // A malformed candidate is a hard error too.
+        let cfg: Config =
+            toml::from_str("[models]\nmode = \"router\"\ncandidates = [\"no-colon\"]\n").unwrap();
+        assert!(cfg.models.unwrap().pool_specs().is_err());
     }
 
     #[test]

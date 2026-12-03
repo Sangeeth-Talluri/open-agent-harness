@@ -41,6 +41,13 @@ pub enum SessionEvent {
         to_model: String,
         reason: String,
     },
+    /// The model router (or a manual `/model` pin in chat) chose
+    /// the model this run starts on. Recorded so a session shows
+    /// WHY a model ran — class, pick, reason, and every candidate
+    /// considered — not just that it ran.
+    ModelSelected {
+        decision: crate::router::ModelDecision,
+    },
     Stop {
         reason: String,
     },

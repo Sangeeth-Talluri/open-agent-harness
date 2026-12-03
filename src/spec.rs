@@ -274,6 +274,133 @@ pub fn model_family(provider: &str, model: &str) -> String {
     }
 }
 
+/// Capability tier of a model, used ONLY by the model router
+/// (`router.rs`) to judge class fit. Ordered weakest → strongest so
+/// `rank()` and derived comparisons agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CapabilityTier {
+    Fast,
+    Standard,
+    Strong,
+    Frontier,
+}
+
+impl CapabilityTier {
+    pub fn rank(self) -> u8 {
+        match self {
+            CapabilityTier::Fast => 1,
+            CapabilityTier::Standard => 2,
+            CapabilityTier::Strong => 3,
+            CapabilityTier::Frontier => 4,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CapabilityTier::Fast => "fast",
+            CapabilityTier::Standard => "standard",
+            CapabilityTier::Strong => "strong",
+            CapabilityTier::Frontier => "frontier",
+        }
+    }
+}
+
+/// Curated capability metadata for one model: its tier and, when the
+/// catalogue can honestly state one, its context window in tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelCaps {
+    pub tier: CapabilityTier,
+    pub context_window: Option<u64>,
+}
+
+/// Curated capability metadata for models in this catalogue.
+///
+/// Deliberately conservative: tiers are assigned ONLY to models the
+/// catalogue already lists (see the provider tables above and
+/// `pricing.rs`), and context windows only where the vendor's
+/// standard figure is well established. A model with no entry here
+/// returns `None` — "unknown fit" — and the router must never rank
+/// it above a known-fit model on fit. Local (Ollama) models get a
+/// tier by name but NO window: the harness cannot know what the
+/// user's local server actually serves, so the window stays unknown
+/// rather than guessed.
+pub fn model_caps(provider: &str, model: &str) -> Option<ModelCaps> {
+    use CapabilityTier::*;
+    let mut m = model.to_lowercase();
+    // Router-style ids carry the vendor in the path
+    // ("anthropic/claude-sonnet-4.5", "accounts/fireworks/models/…");
+    // match on the final segment.
+    if let Some(idx) = m.rfind('/') {
+        m = m[idx + 1..].to_string();
+    }
+    // Bedrock-style vendor prefixes ("anthropic.claude-…").
+    for prefix in ["anthropic.", "meta.", "mistral."] {
+        if let Some(rest) = m.strip_prefix(prefix) {
+            m = rest.to_string();
+            break;
+        }
+    }
+    let m = m.as_str();
+    let (tier, window) = if m.contains("claude-opus") {
+        (Frontier, Some(200_000))
+    } else if m.contains("claude-sonnet") {
+        (Strong, Some(200_000))
+    } else if m.contains("claude-haiku") {
+        (Fast, Some(200_000))
+    } else if m.contains("gpt-5") && m.contains("codex") {
+        (Strong, Some(400_000))
+    } else if m.contains("gpt-5-mini") {
+        (Standard, Some(400_000))
+    } else if m.contains("gpt-5") {
+        (Frontier, Some(400_000))
+    } else if m.contains("gpt-4.1") {
+        (Strong, Some(1_000_000))
+    } else if m.contains("gemini") && m.contains("flash-lite") {
+        (Fast, Some(1_000_000))
+    } else if m.contains("gemini") && m.contains("flash") {
+        (Standard, Some(1_000_000))
+    } else if m.contains("gemini") && m.contains("pro") {
+        (Frontier, Some(1_000_000))
+    } else if m.contains("mistral-large") {
+        (Strong, Some(128_000))
+    } else if m.contains("mistral-medium") {
+        (Standard, Some(128_000))
+    } else if m.contains("codestral") {
+        (Standard, Some(256_000))
+    } else if m.contains("command-a") {
+        (Strong, Some(256_000))
+    } else if m.contains("command-r") {
+        // command-r and command-r-plus.
+        (Standard, Some(128_000))
+    } else if m.contains("grok-4") {
+        (Frontier, Some(256_000))
+    } else if m.contains("grok-3-mini") {
+        (Fast, Some(131_072))
+    } else if m.contains("grok-3") {
+        (Strong, Some(131_072))
+    } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
+        (Strong, Some(128_000))
+    } else if m.contains("deepseek-chat") {
+        (Standard, Some(128_000))
+    } else if m.contains("llama-3.1-8b") || m.contains("llama-3p1-8b") {
+        (Fast, Some(128_000))
+    } else if m.contains("llama") {
+        // The catalogue's remaining Llama entries are 70B-class.
+        (Standard, Some(128_000))
+    } else if m.contains("qwen") && m.contains("coder") {
+        (Standard, Some(256_000))
+    } else if m.contains("sonar-pro") {
+        (Standard, Some(200_000))
+    } else if m.contains("sonar") {
+        (Fast, Some(128_000))
+    } else {
+        return None;
+    };
+    // A local server's real window is the user's configuration, not
+    // the catalogue's business: keep the tier, drop the window.
+    let context_window = if provider == "ollama" { None } else { window };
+    Some(ModelCaps { tier, context_window })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +422,33 @@ mod tests {
         assert_eq!(model_family("openrouter", "openai/gpt-5"), "openai");
         assert_eq!(model_family("anthropic", "claude-sonnet-4-5"), "anthropic");
         assert_eq!(model_family("openai", "gpt-5"), "openai");
+    }
+
+    #[test]
+    fn caps_cover_catalogue_models_conservatively() {
+        use CapabilityTier::*;
+        let caps = |p: &str, m: &str| model_caps(p, m).map(|c| (c.tier, c.context_window));
+        assert_eq!(caps("anthropic", "claude-opus-4-5"), Some((Frontier, Some(200_000))));
+        assert_eq!(caps("anthropic", "claude-sonnet-4-5"), Some((Strong, Some(200_000))));
+        assert_eq!(caps("anthropic", "claude-haiku-4-5"), Some((Fast, Some(200_000))));
+        assert_eq!(caps("openai", "gpt-5.1-codex"), Some((Strong, Some(400_000))));
+        assert_eq!(caps("openai", "gpt-5"), Some((Frontier, Some(400_000))));
+        assert_eq!(caps("openai", "gpt-5-mini"), Some((Standard, Some(400_000))));
+        assert_eq!(caps("google", "gemini-2.5-pro"), Some((Frontier, Some(1_000_000))));
+        assert_eq!(caps("google", "gemini-2.5-flash"), Some((Standard, Some(1_000_000))));
+        assert_eq!(caps("google", "gemini-2.5-flash-lite"), Some((Fast, Some(1_000_000))));
+        assert_eq!(caps("xai", "grok-3-mini"), Some((Fast, Some(131_072))));
+        assert_eq!(caps("deepseek", "deepseek-reasoner"), Some((Strong, Some(128_000))));
+        // Router-style and Bedrock-style ids normalize to the model.
+        assert_eq!(caps("openrouter", "anthropic/claude-sonnet-4.5"), Some((Strong, Some(200_000))));
+        assert_eq!(
+            caps("bedrock", "anthropic.claude-sonnet-4-5-v1:0"),
+            Some((Strong, Some(200_000)))
+        );
+        // Local models: tier by name, window honestly unknown.
+        assert_eq!(caps("ollama", "llama3.3"), Some((Standard, None)));
+        // Models outside the catalogue: no invented metadata.
+        assert_eq!(model_caps("custom", "muse-spark-1.3"), None);
+        assert_eq!(model_caps("fake", "fake-1"), None);
     }
 }

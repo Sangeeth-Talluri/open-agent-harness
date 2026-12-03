@@ -200,3 +200,9 @@ pub fn estimate_tokens(messages: &[Message]) -> u64 {
     }
     (chars / 4) as u64 + messages.len() as u64 * 4
 }
+
+/// Rough token estimate for a bare text (the router classifies a
+/// task before it is a message). Same chars/4 rule of thumb.
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    (text.len() / 4) as u64 + 4
+}
