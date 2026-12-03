@@ -1,0 +1,213 @@
+# Discovery & Self-Improvement
+
+The harness improves the longer it runs on a machine: it finds the
+tools and instructions the user already has, remembers what it
+learns, and — carefully, with evidence — gets better at not
+repeating mistakes. This document is the exact contract: what is
+scanned, what is copied, what is learned, and what is *not*
+claimed.
+
+Four pieces:
+
+1. **Ecosystem discovery** (`oah discover`, `--import`) — MCP
+   servers, skills, and instruction files from other tools.
+2. **Graph-recorded discoveries** — everything found is written
+   to the Agent Graph as `discovery` nodes.
+3. **Lessons** (`oah learn`) — a candidate → established learning
+   loop over hard trace signals.
+4. **The `remember` tool** — the agent's own memory write path.
+
+## 1. What is scanned
+
+### MCP server configs
+
+| Source | File | Format notes |
+|---|---|---|
+| Claude Code | `~/.claude.json` | top-level `mcpServers`, plus each project's `mcpServers` under `projects` |
+| Project MCP file | `./.mcp.json` | `mcpServers` |
+| VS Code / GitHub Copilot | `./.vscode/mcp.json` | servers under `servers` (current) or `mcpServers` (older files); both are read |
+| Codex | `~/.codex/config.toml` | `[mcp_servers.<name>]` tables: `command`/`args`/`env`, or `url` + `bearer_token_env_var` |
+| Cursor | `~/.cursor/mcp.json` | `mcpServers` |
+
+Each entry is normalised to oah's `[[mcp.servers]]` shape: a
+stdio server (`command` + `args` + `env`) or an HTTP server
+(`url`, plus `bearer_env` when the source names a token variable —
+Codex's `bearer_token_env_var`, or an
+`Authorization: Bearer ${VAR}` header). Entries with neither a
+command nor a URL are skipped with a warning. Malformed files are
+skipped with a warning; a missing file is normal and silent.
+
+`oah discover` scans these sources read-only. Separately, at
+every run/chat/loop/orchestrate start, the servers configured in
+oah's own `oah.toml` are also recorded as discoveries (source
+`oah-config`).
+
+### Skill roots
+
+Skills are `SKILL.md` directories (the same format everywhere).
+Discovery scans, in precedence order — first definition of a name
+wins, later ones are reported as shadowed:
+
+1. `./.oah/skills/` (project, oah)
+2. `./skills/` (project, oah)
+3. `./.claude/skills/` (project, Claude Code)
+4. `./.agents/skills/` (project, shared agents dir)
+5. `~/.config/oah/skills/` (user, oah)
+6. `~/.claude/skills/` (user, Claude Code)
+7. `~/.agents/skills/` (user, shared agents dir)
+
+`oah skills list` prints each skill with its source root.
+
+### Instruction files
+
+At run/chat/orchestrate/loop start, the first present file wins:
+
+1. `./AGENTS.md`
+2. `./CLAUDE.md`
+3. `./GEMINI.md`
+
+Its content is appended to the system prompt as a delimited
+section (`--- Project instructions (AGENTS.md) ---` …), bounded
+to 8,000 characters with any truncation explicitly marked in the
+section. The loaded file's name is recorded in the trace meta as
+`instructions_file`. An unreadable file warns and is skipped — it
+never fails a run.
+
+## 2. Import safety rules
+
+`oah discover --import` appends newly found MCP servers to
+`./oah.toml` (created when absent). The rules are strict:
+
+- **Append-only.** Existing content is never modified. A server
+  whose name is already configured — or already imported earlier
+  in the same run from another source — is skipped (first source
+  wins). Importing twice changes nothing the second time.
+- **Env values are classified per entry:**
+  - A `${VAR}` reference in the source stays a reference,
+    verbatim. It is never resolved or copied as a literal at
+    import time. (At spawn time, the MCP client expands `${VAR}`
+    from the process environment — new in this milestone; an
+    unknown variable expands to empty.)
+  - A value that *looks like a secret* is never copied. Signals:
+    the key name (contains `TOKEN`, `SECRET`, `PASSWORD`,
+    `PASSWD`, `API_KEY`, `APIKEY`, `AUTH`, `CREDENTIAL`,
+    `PRIVATE`, `ACCESS_KEY`), or the value's shape (≥24 chars, no
+    whitespace, ≥3 character classes, not a path or URL). The
+    import writes `${KEY}` — a reference to a variable of the same
+    name — and the report tells the user to set that variable.
+    The literal stays only in the source config, where its owner
+    put it.
+  - A VS Code `${input:...}` prompt cannot be resolved by oah;
+    it is imported as a `${KEY}` reference with a note, like a
+    secret.
+  - Plain literals (paths, URLs, simple words) are copied.
+- **Reports never print env values** — `oah discover` shows env
+  variable *names* only, and import notes name variables, never
+  values.
+- A malformed existing `./oah.toml` is a hard error: import
+  refuses rather than appending to a file oah cannot parse.
+
+## 3. Graph-recorded discoveries
+
+Every discovery — an MCP server found or imported, a skill found,
+an instruction file loaded — is upserted into the Agent Graph as
+a node of type `discovery` (an oah extension beyond the Agent
+Graph paper's Table 1, marked as such in `graph.rs`). The node id
+is stable — `discovery:<kind>:<source>:<name>` — so re-discovery
+updates the same node: `first_seen` is preserved, `last_seen`,
+the session ref, and the `imported` flag update. Recording happens
+in `oah discover` and at every run setup. It is best-effort: a
+graph failure warns and never fails a run.
+
+## 4. The lessons lifecycle
+
+Lessons live in `lessons.jsonl` in the oah data dir (next to
+sessions and `memory.jsonl`), with a companion observation log,
+`check_failures.jsonl`. A lesson is
+`{id, kind, key, text, evidence: [trace refs], status, created,
+last_confirmed}`.
+
+**Capture is deterministic.** At run end, hard signals already in
+the trace are extracted by rule — never summarised by a model:
+
+| Kind | Signal | Lesson text |
+|---|---|---|
+| `check_fix` | a check span (or loop check) failed, then passed after a fix — in the same run, or fixed by a later run | names the check and its failure line |
+| `critic_block` | a critic span with `VERDICT: BLOCK` | the task id and the block reason from the verdict line |
+| `gate_denial` | a tool span carrying the registry's human-only denial | the blocked pattern and the attempted subject |
+| `eval_failure` | the run's eval verdict failed (or an in-trace eval span says so) | the task id and the resolved/total counts |
+
+**Promotion needs positive evidence from a later run.** A
+candidate becomes `established` only when a *different, later*
+trace confirms it:
+
+- `check_fix`: the same check passes with no preceding failure
+  in that run (a first-try pass). The pass that fixed the check
+  never counts as its own confirmation.
+- `critic_block`: a later run of the same task id whose critic
+  returns `VERDICT: PASS`.
+- `eval_failure`: a later eval of the same task id passes.
+- `gate_denial`: **never promoted — candidate-only by design.**
+  "The pattern was not attempted again" is the absence of
+  evidence, not positive evidence, and no honest signal in a
+  trace can confirm it. The lesson still records the blocked
+  pattern for the user (see `oah learn --candidates`).
+
+**Injection is conservative.** Only established lessons enter the
+system prompt, in a `Lessons from past runs` section: at most 5,
+most recently confirmed first, within a 1,600-character budget (a
+lesson that does not fit is skipped whole, never cut
+mid-sentence). Candidates are never injected. `oah learn` prints
+established lessons with status and evidence; `oah learn
+--candidates` includes candidates.
+
+Capture runs at the end of `oah run` (with the eval verdict when
+graded), at chat exit, per `oah loop` cycle, and after
+`oah verify`. It is best-effort: a lessons-store failure warns
+and never fails a run.
+
+## 5. The `remember` tool
+
+Before this milestone the agent could *recall* memory but not
+write it — records were written only by the harness at run end.
+The `remember` tool closes that: `remember {"fact": "…"}` appends
+a record to the memory store (source `remember-tool`) and adds
+the graph Memory node immediately, with a `derived-from` edge to
+a stable provenance node `run:remember-tool` — an honestly
+labelled anchor, since the tool is not itself a run — so paper
+invariant 2 (every Memory is derived from a Run) holds for
+remembered facts too.
+
+The tool goes through the registry's human-only gate review like
+every other tool, and is deliberately **not** human-only: its
+gate subject is the tool name itself, never the fact text, so a
+fact *about* a gated action ("never run git push without asking")
+cannot trip the gate. A user who wants remembering gated can add
+`remember` to the `human_only` list in `oah.toml`, like any tool.
+
+## Honest limits
+
+- **Orchestrate runs do not capture lessons yet.** The
+  orchestrator path never used the run-recording path
+  (`record_run_in_graph_and_memory`), and lesson capture is wired
+  alongside it; orchestrate traces are written but not yet mined.
+  Run/chat/loop/verify are covered.
+- **Team-member (subagent) discoveries are not separately
+  recorded.** Setup-level recording covers the session's
+  configured servers, skills, and instructions; per-member
+  provisioning records remain the teams feature's own files.
+- **Discovery is a point-in-time scan.** There is no file
+  watching: a config changed mid-session is picked up at the
+  next run setup or the next `oah discover`.
+- **Lessons match on exact keys** (check name, task id, gate
+  pattern). Two tasks with different ids never confirm each
+  other's lessons, and a renamed check starts a new lesson —
+  fuzzy matching was rejected as dishonest confirmation.
+- **The secret heuristic is a heuristic.** It errs toward not
+  copying (a false positive costs the user one env var to set),
+  but a secret in an innocuously-named, short, or spaced value
+  can still look like a plain literal. Review imported `env`
+  blocks before committing `oah.toml`.
+- **`${VAR}` expansion applies to stdio server env only**,
+  matching where imported references land; HTTP bearer tokens
+  already worked by env-var name (`bearer_env`).

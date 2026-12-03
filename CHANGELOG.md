@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+- **Discovery & Self-Improvement milestone** (see
+  `docs/DISCOVERY.md`):
+  - `oah discover [--import]`: finds MCP servers in Claude Code
+    (`~/.claude.json`, `./.mcp.json`), VS Code / Copilot
+    (`.vscode/mcp.json`), Codex (`~/.codex/config.toml`), and
+    Cursor configs, and reports them (env names only, never
+    values). `--import` appends new servers to `./oah.toml` —
+    deduped by name, append-only, and secret-looking env values
+    are imported as `${VAR}` name references, never copied. The
+    stdio MCP client now expands `${VAR}` env references at
+    spawn, so imported servers run as configured.
+  - Skill discovery also scans `./.claude/skills`,
+    `./.agents/skills`, `~/.claude/skills`, and `~/.agents/skills`
+    (oah's roots keep precedence; `oah skills list` shows each
+    skill's source root).
+  - AGENTS.md support: `./AGENTS.md` (fallback `./CLAUDE.md`,
+    then `./GEMINI.md`) is loaded into the system prompt as a
+    bounded project-instructions section and recorded in the
+    trace meta (`instructions_file`). `oah doctor` reports the
+    instruction file and ecosystem counts.
+  - Discoveries (MCP servers, skills, instruction files) are
+    recorded in the Agent Graph as `discovery` nodes with stable
+    ids — re-discovery updates in place.
+  - Lessons loop (`oah learn`): candidate lessons are extracted
+    deterministically from run traces (check failed-then-fixed,
+    critic BLOCK, gate denial, eval failure) and promoted to
+    established only on positive confirming evidence from a later
+    run; gate-denial lessons stay candidate-only by design. Only
+    established lessons (max 5, bounded) are injected into
+    prompts.
+  - New `remember` tool: the agent can store a durable fact to
+    the memory store + Agent Graph (provenance-held), through the
+    normal gate review but never human-only.
+
 ## 0.2.4 — 2026-12-03
 
 - **Security fix: human-only gate evasion.** The gate matched
