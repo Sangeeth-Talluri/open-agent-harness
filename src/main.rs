@@ -122,6 +122,14 @@ enum Command {
         #[command(subcommand)]
         action: SkillsAction,
     },
+    /// Wayfinder maps: named decision maps in the Agent Graph
+    /// (destination, decision tickets, fog, out-of-scope). A map
+    /// has no build verb — it hands off to a contract when its
+    /// frontier empties. See docs/KARPATHY-POCOCK.md.
+    Map {
+        #[command(subcommand)]
+        action: MapAction,
+    },
     /// Discover the ecosystem: MCP servers, skills, and instruction
     /// files that other tools (Claude Code, VS Code / Copilot,
     /// Codex, Cursor) already configured on this machine. Prints a
@@ -171,6 +179,58 @@ enum SkillsAction {
     /// description, completion criteria in the body, and no
     /// listing/body duplication (see skills.rs `lint_skill`).
     Lint,
+}
+
+/// Subcommands for `oah map`.
+#[derive(Subcommand)]
+enum MapAction {
+    /// Create a map with a destination: `oah map create <name> <destination...>`.
+    Create {
+        name: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        destination: Vec<String>,
+    },
+    /// Add a decision ticket: `oah map add <map> [--type research|prototype|grilling|task]
+    /// [--mode HITL|AFK] [--blocked-by <ticket-id>]... <question...>`.
+    Add {
+        map: String,
+        #[arg(long = "type", default_value = "task")]
+        ticket_type: String,
+        #[arg(long, default_value = "HITL")]
+        mode: String,
+        #[arg(long = "blocked-by")]
+        blocked_by: Vec<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        question: Vec<String>,
+    },
+    /// Add a fog node (too fuzzy to schedule): `oah map fog <map> <text...>`.
+    Fog {
+        map: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    /// Add an out-of-scope node: `oah map out-of-scope <map> <text...>`.
+    OutOfScope {
+        map: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    /// Show a map (destination, generated decisions, frontier, fog).
+    Show { map: String },
+    /// List all maps.
+    List,
+    /// Claim a frontier ticket for this session: `oah map claim <ticket-id>`.
+    Claim {
+        ticket: String,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Resolve a ticket with its decision: `oah map resolve <ticket-id> <answer...>`.
+    Resolve {
+        ticket: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        answer: Vec<String>,
+    },
 }
 
 /// Subcommands for `oah memory`.
@@ -1404,6 +1464,19 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             }
             if line == "/exit" || line == "/quit" {
                 break;
+            }
+            // Grilling: /grill <topic> settles a decision tree
+            // frontier by frontier and writes a BuildContract.
+            if let Some(topic) = line.strip_prefix("/grill") {
+                let topic = topic.trim();
+                if topic.is_empty() {
+                    eprintln!("[oah] usage: /grill <topic>");
+                    continue;
+                }
+                if let Err(e) = run_grill(&mut agent, &mut writer, &mut lines, topic).await {
+                    eprintln!("[oah] grill: {e}");
+                }
+                continue;
             }
             // Agent-team commands: /agents, /board, /focus, /ask,
             // /teamstop (parsed in team.rs; anything else falls
@@ -4033,6 +4106,185 @@ fn cmd_skills_list() -> Result<i32> {
 /// every discovered skill. Advisory only — findings print, the
 /// exit code is 0 unless a skill is malformed (already a
 /// discovery warning, printed above the findings).
+fn cmd_map(action: MapAction) -> Result<i32> {
+    use open_agent_harness::map as wmap;
+    let dir = open_agent_harness::graph::default_dir()?;
+    let mut g = open_agent_harness::graph::Graph::open_at(&dir)?;
+    match action {
+        MapAction::Create { name, destination } => {
+            let destination = destination.join(" ");
+            if destination.trim().is_empty() {
+                return Err(anyhow::anyhow!("map create needs a destination"));
+            }
+            wmap::create_map(&mut g, &name, &destination)?;
+            println!("map '{name}' created — destination: {destination}");
+        }
+        MapAction::Add {
+            map,
+            ticket_type,
+            mode,
+            blocked_by,
+            question,
+        } => {
+            let question = question.join(" ");
+            if question.trim().is_empty() {
+                return Err(anyhow::anyhow!("map add needs a question"));
+            }
+            let id = wmap::add_ticket(&mut g, &map, &ticket_type, &mode, &question, &blocked_by)?;
+            println!("ticket {id} added to map '{map}'");
+        }
+        MapAction::Fog { map, text } => {
+            let id = wmap::add_fog(&mut g, &map, &text.join(" "))?;
+            println!("fog {id} added to map '{map}'");
+        }
+        MapAction::OutOfScope { map, text } => {
+            let id = wmap::add_out_of_scope(&mut g, &map, &text.join(" "))?;
+            println!("out-of-scope {id} added to map '{map}'");
+        }
+        MapAction::Show { map } => {
+            print!("{}", wmap::render_map(&g, &map));
+        }
+        MapAction::List => {
+            let mut names: Vec<String> = g
+                .nodes()
+                .iter()
+                .filter(|n| n.attrs.get("kind").and_then(|v| v.as_str()) == Some("map"))
+                .filter_map(|n| {
+                    n.attrs
+                        .get("map")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .collect();
+            names.sort();
+            names.dedup();
+            if names.is_empty() {
+                println!("no maps yet — create one with: oah map create <name> <destination>");
+            }
+            for n in names {
+                let open = wmap::frontier(&g, &n).len();
+                println!("{n} — {open} ticket(s) on the frontier");
+            }
+        }
+        MapAction::Claim { ticket, session } => {
+            let session = session
+                .or_else(|| std::env::var("OAH_SESSION").ok())
+                .unwrap_or_else(|| "cli".to_string());
+            wmap::claim_ticket(&mut g, &dir, &ticket, &session)?;
+            println!("claimed {ticket} for session '{session}'");
+        }
+        MapAction::Resolve { ticket, answer } => {
+            let answer = answer.join(" ");
+            if answer.trim().is_empty() {
+                return Err(anyhow::anyhow!("map resolve needs the decision as its answer"));
+            }
+            wmap::resolve_ticket(&mut g, &dir, &ticket, &answer)?;
+            println!("resolved {ticket}: {answer}");
+        }
+    }
+    Ok(0)
+}
+
+/// The `/grill` chat mode: build a decision tree with the model,
+/// then settle it frontier by frontier — fact decisions are
+/// delegated to subagent runs, decision questions go to the user
+/// with the recommended answer attached (empty reply accepts
+/// it). Ends by writing the settled tree as a BuildContract
+/// file in the current directory.
+async fn run_grill<'a>(
+    agent: &mut Agent,
+    writer: &mut SessionWriter,
+    lines: &mut std::io::Lines<std::io::StdinLock<'a>>,
+    topic: &str,
+) -> Result<()> {
+    use open_agent_harness::grill::{grill_prompt, parse_tree, slugify};
+    let mut events = PrintEvents { streamed: false };
+    let out = agent
+        .run(
+            "chat/grill",
+            vec![Message::user_text(grill_prompt(topic))],
+            Some(&mut *writer),
+            &mut events,
+        )
+        .await?;
+    let mut tree = parse_tree(topic, &out.final_text)?;
+    eprintln!(
+        "[oah] grill: {} decision(s) mapped for '{topic}'",
+        tree.decisions.len()
+    );
+    loop {
+        // Facts on the frontier are delegated, never asked.
+        let facts: Vec<(String, String)> = tree
+            .frontier()
+            .into_iter()
+            .filter(|d| d.kind == "fact")
+            .map(|d| (d.id.clone(), d.question.clone()))
+            .collect();
+        for (id, question) in &facts {
+            eprintln!("[oah] grill: finding out — {question}");
+            let mut ev = PrintEvents { streamed: false };
+            let out = agent
+                .run(
+                    "chat/grill-fact",
+                    vec![Message::user_text(format!(
+                        "Find out the answer to this factual question. Reply with the answer in one or two sentences, no preamble.\n\n{question}"
+                    ))],
+                    Some(&mut *writer),
+                    &mut ev,
+                )
+                .await?;
+            let answer = out.final_text.trim().to_string();
+            tree.settle(id, &answer)?;
+            eprintln!("[oah] grill: {question} → {answer}");
+        }
+        let round: Vec<(String, String, String)> = tree
+            .frontier()
+            .into_iter()
+            .filter(|d| d.kind == "decision")
+            .map(|d| (d.id.clone(), d.question.clone(), d.recommended.clone()))
+            .collect();
+        if round.is_empty() {
+            break;
+        }
+        eprintln!("[oah] grill: {} decision(s) on the frontier this round", round.len());
+        for (id, question, recommended) in &round {
+            eprintln!("\n[grill] {question}");
+            if !recommended.is_empty() {
+                eprintln!("[grill] recommended: {recommended}  (Enter accepts)");
+            }
+            eprint!("[grill:{id}]> ");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            let answer = match lines.next() {
+                Some(Ok(l)) => l.trim().to_string(),
+                _ => {
+                    eprintln!("[oah] grill: input ended — writing the tree as it stands");
+                    let path = format!("./grill-{}-contract.md", slugify(topic));
+                    std::fs::write(&path, tree.render_contract())?;
+                    eprintln!("[oah] grill: partial contract written to {path}");
+                    return Ok(());
+                }
+            };
+            let answer = if answer.is_empty() {
+                if recommended.is_empty() {
+                    eprintln!("[oah] grill: no recommendation to accept — type an answer");
+                    continue;
+                }
+                recommended.clone()
+            } else {
+                answer
+            };
+            tree.settle(id, &answer)?;
+        }
+    }
+    let path = format!("./grill-{}-contract.md", slugify(topic));
+    std::fs::write(&path, tree.render_contract())?;
+    println!(
+        "[oah] grill complete: {} decision(s) settled — contract written to {path}",
+        tree.decisions.len()
+    );
+    Ok(())
+}
+
 fn cmd_skills_lint() -> Result<i32> {
     let catalog = discover_skill_catalog();
     for w in &catalog.warnings {
@@ -4369,6 +4621,7 @@ async fn main() {
             SkillsAction::List => cmd_skills_list(),
             SkillsAction::Lint => cmd_skills_lint(),
         },
+        Command::Map { action } => cmd_map(action),
         Command::Discover { import } => cmd_discover(import),
         Command::Learn { candidates } => cmd_learn(candidates),
         Command::Agents {
