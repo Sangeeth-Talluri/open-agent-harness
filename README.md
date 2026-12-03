@@ -1,16 +1,123 @@
-# OpenAgentHarness
+<p align="center">
+  <img src="assets/logo.png" alt="OpenAgentHarness logo" width="180">
+</p>
 
-**A Rust agent harness for every major LLM — with the harness-engineering
-safety practices the field is missing.**
+<h1 align="center">OpenAgentHarness</h1>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+<p align="center">
+  <strong>The agent harness that learns.</strong><br>
+  Memory · Lessons · Outcome-fed routing.
+</p>
 
-`oah` runs an agent loop (model → tool calls → results → repeat) against
-any major provider, and wraps it in the controls that keep an unattended
-agent honest and bounded: **attempt limits and a circuit breaker, honest
-checks that cannot pass vacuously, a revert test, a human-only boundary,
-a spec gate, a cross-family critic, and hard token/cost budgets** — plus
-OpenAgentEval-compatible traces for every run.
+<p align="center">
+  <a href="https://github.com/Sangeeth-Talluri/open-agent-harness/releases"><img src="https://img.shields.io/github/v/release/Sangeeth-Talluri/open-agent-harness" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://github.com/Sangeeth-Talluri/open-agent-harness/actions/workflows/release.yml"><img src="https://github.com/Sangeeth-Talluri/open-agent-harness/actions/workflows/release.yml/badge.svg" alt="Release workflow"></a>
+  <a href="https://github.com/Sangeeth-Talluri/open-agent-harness/stargazers"><img src="https://img.shields.io/github/stars/Sangeeth-Talluri/open-agent-harness" alt="GitHub stars"></a>
+</p>
+
+`oah` is a single-binary Rust harness that runs an agent loop (model →
+tool calls → results → repeat) against any major LLM provider — and
+remembers what happened. Every run feeds three learning loops: a
+**memory** of past work, **lessons** that are only trusted once a later
+run confirms them, and **outcome-fed routing** that picks models by
+their measured track record on each kind of task. Around the loop sit
+the controls that keep an unattended agent honest and bounded: checks
+that cannot pass vacuously, a revert test, a human-only boundary for
+actions an agent may never do alone, hard token/cost budgets, and a
+knowledge graph that records what was decided, built, and verified.
+
+## Why it's different
+
+- **Three learning loops** — memory recall across sessions; a lessons
+  loop where a lesson starts as a *candidate* and is only injected
+  into future prompts after confirming evidence from a later run
+  (gate-denial lessons never self-promote); and a model router whose
+  picks are adjusted by per-model, per-task-class outcome records —
+  with the evidence quoted in every decision.
+- **Honest checks** — a check that reports zero items checked is a
+  *vacuous pass* and fails; a canary self-test proves the machinery
+  can fail things before any real check is trusted; the revert test
+  requires at least one check to fail without the change.
+- **A human-only gate that survived an evasion attempt** — actions
+  like `git push` are denied in the tool layer. Live testing found a
+  wrapper-based evasion (the command re-issued as data through
+  another tool); the matcher now normalizes separators, and
+  adversarial re-runs are all denied. The full record is in
+  [docs/live-verification-2026-12-03.md](docs/live-verification-2026-12-03.md).
+- **Ecosystem discovery** — `oah discover` reads the MCP servers and
+  skills you already configured for other tools (Claude, GitHub
+  Copilot, Codex, Cursor config formats), imports them without ever
+  copying a secret value (env-var name references only), and loads
+  `AGENTS.md` as project instructions.
+- **Two-axis review** — orchestrate's review phase runs two separate
+  fresh-context reviewers, Standards and Spec, reported side by side
+  and never merged; the ship gate requires both.
+- **The Agent Graph** — every run, verdict, discovery, and lesson
+  lands in a JSONL knowledge graph with checkable invariants, so
+  "what did the harness change about itself, and which failures
+  caused it" is one query.
+
+## Quick start
+
+```bash
+# Install (macOS / Linux, one line)
+curl -fsSL https://raw.githubusercontent.com/Sangeeth-Talluri/open-agent-harness/main/install.sh | sh
+
+# Connect a provider (OAuth or API key; any one is enough)
+oah auth login anthropic        # or gemini, openai-codex, ...
+
+# First run
+oah run "Find the TODO comments in src/ and summarise them by file"
+
+# See the interface without running anything
+oah ui preview
+```
+
+No credential handy? `oah init` writes a config with a built-in
+scripted demo provider, so a fresh clone runs end to end with no key.
+
+## What it looks like
+
+Rich rendering is a TTY-only dress over the same facts — piped
+output stays plain and parseable. From `oah ui preview` and
+`oah map show`:
+
+```
+╭── oah · OpenAgentHarness ──────────────────────────────╮
+│ model    anthropic / claude-sonnet-4-5                  │
+│ tools    24 (9 external)                                │
+│ skills   8 discovered                                   │
+╰─────────────────────────────────────────────────────────╯
+
+◆ map 'launch' — destination:
+  ship the payments rework
+├─ ✓ decisions so far (1) — generated from closed tickets
+│  └─ which queue should jobs use?
+│     → durable queue
+├─ ● frontier (1 claimable)
+│  └─ [task · HITL] pick the retry policy
+├─ ○ blocked (1)
+│  └─ wire the dead-letter alert — waiting on a decision ticket
+├─ ░ fog (1) — too fuzzy to schedule, sharpen into tickets
+└─ ⊘ out of scope (1) — never on the frontier
+```
+
+The full design language is in [docs/UI.md](docs/UI.md).
+
+## Documentation
+
+| Doc | What it covers |
+|---|---|
+| [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md) | Orchestrate, swarm, teams, routing (incl. outcome-fed routing), MCP, browser access |
+| [docs/DISCOVERY.md](docs/DISCOVERY.md) | `oah discover`, imports and their safety rules, the lessons lifecycle |
+| [docs/SKILLS-AND-WORKFLOW.md](docs/SKILLS-AND-WORKFLOW.md) | The built-in skills and the workflow adaptations behind them |
+| [docs/UI.md](docs/UI.md) | The CLI design language and the plain-when-piped contract |
+| [docs/AUTH.md](docs/AUTH.md) | Provider auth: API keys, OAuth flows, AWS chain, ADC |
+| [docs/GAPS.md](docs/GAPS.md) | The field's missing safety practices, mapped to the features that close them |
+| [docs/LANDSCAPE.md](docs/LANDSCAPE.md) | The survey of harnesses and factories behind the design |
+| [docs/live-verification-2026-12-03.md](docs/live-verification-2026-12-03.md) | The 24-item live feature-verification matrix, including the bugs it found |
+| [docs/code-smells.md](docs/code-smells.md) | The smell baseline the Standards review axis judges against |
 
 It is the fourth piece of a small open-source stack:
 
@@ -60,12 +167,10 @@ cd open-agent-harness
 cargo build --release          # binary lands in target/release/oah
 ```
 
-**Supported platforms, honestly:** the v0.1.0 release ships a prebuilt
-binary for **Linux x86_64**. macOS (Apple Silicon and Intel) and
-Windows x86_64 binaries are produced by the project's release
-workflow on each new version tag; until those assets land, macOS and
-Windows users can install with `cargo install --git` or from source
-above.
+**Supported platforms:** every release ships prebuilt binaries for
+**Linux x86_64, macOS (Apple Silicon and Intel), and Windows x86_64**,
+built by the project's release workflow on each version tag and
+verified against the release's `SHA256SUMS` at install time.
 
 ## Quickstart
 
@@ -189,9 +294,14 @@ each credential comes from (never the secret).
   [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md).
 - **Skills** — a general `SKILL.md` system: skills are directories
   with a `SKILL.md` (frontmatter `name` + `description`, body =
-  instructions), discovered from `./.oah/skills/`, `./skills/`, and
-  `~/.config/oah/skills/` in that precedence order — the built-in
-  `release-check` skill is discovered by the same mechanism. The
+  instructions), discovered from `./.oah/skills/`, `./skills/`,
+  `~/.config/oah/skills/`, and the skill roots other tools use
+  (`./.claude/skills/`, `./.agents/skills/`, `~/.claude/skills/`,
+  `~/.agents/skills/`) — the eight built-in skills (including
+  `release-check`, `coding-discipline`, `diagnosing-bugs`, and
+  `tdd`) are discovered by the same mechanism. Skills may declare
+  `disable-model-invocation: true` to stay out of the prompt listing
+  until named; `oah skills lint` checks skill documents. The
   system prompt carries only names + one-line descriptions; the
   `skill` tool loads a body on demand through the same gate and
   budgets, and each load is a trace span. `[skills]` in `oah.toml`
@@ -222,6 +332,16 @@ each credential comes from (never the secret).
   shows a pick without running anything. Unknown fit never outranks
   known fit; unknown prices are never treated as free. Manual mode
   is the default.
+- **Outcome-fed routing** — every finished run records an outcome
+  (checks, critic verdict, eval result, provider-error switches)
+  against the model and task class that ran it. Once a model has at
+  least three strong outcomes on a class, the router reorders
+  equally-fitting candidates by proven success rate, and demotes
+  models that repeatedly force provider-error switches. An unproven
+  model stands at a neutral rate; outcomes never override a pin,
+  never lift an unknown-fit model above a known-fit one, and with
+  an empty ledger the decisions are identical to the static router.
+  `oah models` shows each model's track record.
 - **Lifecycle hooks** — the loop emits ten events (`run_started`,
   `run_finished`, `pre_tool`, `post_tool`, `pre_compaction`,
   `budget_warning`, `budget_stopped`, `eval_finished`,
@@ -238,7 +358,20 @@ each credential comes from (never the secret).
 - **Memory + knowledge graph** — token-overlap recall before planning
   (failures rank first) and a JSONL knowledge graph in the Agent Graph
   paper's schema. Every run records its trace and appends a memory;
-  `oah graph check` verifies the paper's three invariants.
+  `oah graph check` verifies the paper's three invariants. A
+  `remember` tool lets an agent store a fact deliberately, as a
+  memory record and a graph node.
+- **Discovery + lessons** — `oah discover` inventories MCP servers
+  and skills from other tools' configs (Claude, Copilot, Codex,
+  Cursor) and records each discovery as a graph node; `--import`
+  appends new servers to `oah.toml` with secret-looking values
+  written as `${VAR}` name references only. The lessons loop
+  captures candidate lessons deterministically from trace facts
+  (check failed→fixed, critic block, gate denial, eval failure),
+  promotes them only on confirming evidence from a later run, and
+  gives each established lesson a disposition (become a check, a
+  review standard, a documentation pointer, or a prune flag) via
+  `oah learn --apply`.
 - **Honest checks** — `oah verify` runs your `[[checks]]` from
   `oah.toml`. A check must report how many items it checked; exiting 0
   with zero checked is a *vacuous pass* and fails. A canary self-test
@@ -251,6 +384,10 @@ each credential comes from (never the secret).
   alone (`git push`, `git merge`, `rm -rf`, `terraform destroy`, …),
   enforced in the tool layer: denied non-interactively, asked about
   interactively, allowed only with an explicit `--approve-all`.
+  Pattern matching normalizes separators, so a gated command
+  re-issued as data through a wrapper tool is still caught — a fix
+  made after live testing proved the wrapped form could evade the
+  original matcher.
 - **Spec gate** — with `require_spec`, a run refuses to start without a
   spec; a provided spec governs the run via the system prompt.
 - **Cross-family critic** — an optional second-model review (advisory or
@@ -375,16 +512,18 @@ min_checked = 1
 
 ## Honest limits
 
-- **No real model calls were made while building this.** No API keys
-  exist in the development environment. Provider adapters are verified
-  against local mock HTTP servers (wire formats, streaming parsers,
-  SigV4 against AWS's documented test vector, OAuth refresh, ADC
-  exchange), and the loop against a scripted fake provider. That
-  verifies *plumbing*, not model skill — expect the first live runs to
-  teach us things mocks cannot. The same applies to the orchestrator
-  phases: roles, gates, budgets, MCP, evals, memory, and the graph are
-  all exercised against the scripted provider and mock servers; no live
-  model has run them yet.
+- **Live verification is partial, and labelled.** The core paths were
+  exercised end to end against a real model in the 24-item live
+  campaign of 2026-12-03 (MCP servers, routing and fallback, swarm,
+  teams, compaction, resume, gates, hooks, verify, evals — all
+  passing, with four real bugs found and fixed along the way; see
+  [docs/live-verification-2026-12-03.md](docs/live-verification-2026-12-03.md)).
+  Provider adapters are additionally verified against local mock
+  HTTP servers (wire formats, streaming parsers, SigV4 against AWS's
+  documented test vector, OAuth refresh, ADC exchange). Some paths
+  remain mock-only — notably the Bedrock and Azure wire formats and
+  chat over an OAuth subscription on a corporate SSO machine — and
+  the docs say so where it applies.
 - **Not a sandbox.** Tools run with your permissions. The human-only
   gate is a policy boundary, not OS isolation — run untrusted tasks in
   a container or VM. Hooks are your own shell commands and run with
@@ -395,8 +534,9 @@ min_checked = 1
   mid-flight by cost, and subagents do not inherit a mid-run
   switch. Up-front selection is the separate, opt-in router: a
   keyword heuristic over the task text with curated tiers for
-  catalogue models only, static catalogue prices, and no
-  live-cost learning yet (see docs/ORCHESTRATOR.md).
+  catalogue models only and static catalogue prices; outcome-fed
+  routing adjusts picks by measured track record, but it does not
+  learn prices (see docs/ORCHESTRATOR.md).
 - **Compaction is extractive by default** — deterministic, cannot
   hallucinate, but less rich than a model-written summary. Opt in
   with `[compaction] mode = "model"`: the run's own model writes
@@ -407,15 +547,14 @@ min_checked = 1
 - **Azure streaming** is not implemented; Azure uses the documented
   single-response path. (Bedrock ConverseStream and Responses-API
   streaming are implemented and mock-tested.)
-- **No CI workflow yet**: the maintainer's `gh` token lacks the
-  `workflow` scope, so `.github/workflows` cannot be pushed from here —
-  the same known blocker as the sister repos. `cargo test` is the gate;
-  221 tests pass locally (174 unit + 47 integration, 1 ignored).
+- **CI is a release workflow, not a test gate**: version tags build
+  the four platform binaries and publish the release; there is no
+  per-push CI. `cargo test` is the gate — 378 tests pass.
 
 ## Development
 
 ```bash
-cargo test            # 221 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, routing, router, hooks
+cargo test            # 378 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI
 cargo run --example demo
 ```
 
