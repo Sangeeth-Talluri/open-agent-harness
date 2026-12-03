@@ -332,6 +332,9 @@ struct Setup {
     registry: Arc<ToolRegistry>,
     agent_config: AgentConfig,
     critic: Option<CriticConfig>,
+    /// Model routing fallback (provider, model) from `[models]`,
+    /// built at setup; `None` when unconfigured or unbuildable.
+    fallback: Option<(Arc<dyn Provider>, String)>,
     eval_config: open_agent_harness::eval::EvalConfig,
 }
 
@@ -343,15 +346,27 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     // default provider, fall back to the scripted fake provider with
     // its built-in demo script — no key, no account, no model skill.
     // Behaviour is unchanged whenever a real provider/key is configured.
+    // [models] primary, parsed up front: it feeds provider/model
+    // resolution below (below the CLI flags and the top-level
+    // provider/model fields in precedence). A malformed spec is a
+    // hard config error — silently ignoring it would run a
+    // different model than the user configured.
+    let models_primary = match cfg.models.as_ref().and_then(|m| m.primary.as_deref()) {
+        Some(spec) => Some(open_agent_harness::config::parse_model_spec(spec)?),
+        None => None,
+    };
+
     let provider_arg = args.provider.clone();
     let mut provider_id = provider_arg
         .clone()
         .or_else(|| cfg.provider.clone())
+        .or_else(|| models_primary.as_ref().map(|(p, _)| p.clone()))
         .unwrap_or_else(|| "anthropic".to_string());
     let mut demo_fallback = false;
     let has_config_key = cfg.api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false);
     if provider_arg.is_none()
         && cfg.provider.is_none()
+        && models_primary.is_none()
         && !has_config_key
         && static_source(&provider_id, &store) == Source::None
     {
@@ -362,6 +377,12 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         .model
         .clone()
         .or_else(|| cfg.model.clone())
+        .or_else(|| {
+            models_primary
+                .as_ref()
+                .filter(|(p, _)| *p == provider_id)
+                .map(|(_, m)| m.clone())
+        })
         .or_else(|| {
             spec::spec(&provider_id)
                 .and_then(|s| s.models.first().map(|m| m.to_string()))
@@ -513,6 +534,9 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         agent_config.require_spec = true;
     }
     agent_config.skills_prompt = skills_prompt;
+    if let Some(m) = &cfg.models {
+        agent_config.escalate_after_failures = m.escalate_after_failures.unwrap_or(0);
+    }
     agent_config.stream = args.stream;
     agent_config.single_model = args.single_model;
     if args.single_model {
@@ -548,6 +572,32 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         None
     };
 
+    // [models] fallback: build the routing target now, so a broken
+    // fallback is loud at startup instead of being discovered
+    // mid-run. A build failure warns and disables routing; the run
+    // proceeds on the primary alone. A malformed spec is a hard
+    // config error, like a malformed primary.
+    let mut fallback = None;
+    if let Some(spec) = cfg.models.as_ref().and_then(|m| m.fallback.as_deref()) {
+        let (fb_provider_id, fb_model) = open_agent_harness::config::parse_model_spec(spec)?;
+        match build_named_provider(&fb_provider_id, &args.script, cfg.api_key.as_deref()).await {
+            Ok(p) => {
+                eprintln!(
+                    "[oah] models: fallback {fb_provider_id}/{fb_model} armed (switch after {} consecutive provider errors, or on critic rejection)",
+                    agent_config.escalate_after_failures
+                );
+                fallback = Some((p, fb_model));
+            }
+            Err(e) => eprintln!(
+                "[oah] models: WARNING fallback '{spec}' could not be built ({e}); routing disabled"
+            ),
+        }
+    } else if agent_config.escalate_after_failures > 0 {
+        eprintln!(
+            "[oah] models: WARNING escalate_after_failures is set but no [models] fallback is configured; routing disabled"
+        );
+    }
+
     Ok(Setup {
         provider,
         provider_id,
@@ -555,6 +605,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         registry: Arc::new(registry),
         agent_config,
         critic,
+        fallback,
         eval_config: cfg
             .eval
             .as_ref()
@@ -564,6 +615,34 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
             })
             .unwrap_or_default(),
     })
+}
+
+/// Build a provider by id, outside the main setup path — used for
+/// the `[models]` routing fallback and the chat `/model` command.
+/// Mirrors `setup`'s construction: the fake provider runs the given
+/// script (or the built-in demo script), real providers resolve
+/// credentials through the same chain as the primary.
+async fn build_named_provider(
+    provider_id: &str,
+    script: &Option<PathBuf>,
+    cfg_api_key: Option<&str>,
+) -> Result<Arc<dyn Provider>> {
+    if provider_id == "fake" {
+        let script_text = match script {
+            Some(p) => std::fs::read_to_string(p)
+                .with_context(|| format!("reading script {}", p.display()))?,
+            None => DEMO_SCRIPT_JSON.to_string(),
+        };
+        return Ok(Arc::new(FakeProvider::from_json(&script_text)?));
+    }
+    let store = CredentialStore::load()?;
+    let mut resolver = Resolver::new(store);
+    let resolved = resolver.resolve(provider_id, cfg_api_key).await?;
+    Ok(Arc::from(build_provider(
+        provider_id,
+        &ProviderConfig::new(),
+        &resolved,
+    )?))
 }
 
 fn make_agent(setup: &Setup, args: &RunArgs) -> Agent {
@@ -580,6 +659,7 @@ fn make_agent(setup: &Setup, args: &RunArgs) -> Agent {
         };
     }
     agent.critic = setup.critic.clone();
+    agent.fallback = setup.fallback.clone();
     agent
 }
 
@@ -624,6 +704,11 @@ fn print_outcome(
         "[oah] spend: {}",
         outcome.spend_ledger.spent_vs_budget(budget_cost_usd)
     );
+    // Model routing: when more than one model served the run, show
+    // what each cost (an unknown price stays "cost unknown").
+    if let Some(line) = outcome.spend_ledger.spend_by_model_line() {
+        eprintln!("[oah] spend by model: {line}");
+    }
     let cache = outcome.spend_ledger.cache_report(
         outcome
             .trace
@@ -653,9 +738,26 @@ fn print_outcome(
 
 // ---------------- commands ----------------
 
+/// Chat only: after a run that routing switched to the fallback,
+/// keep later turns on the fallback — the switch is sticky for the
+/// session — and say so. (A provider-error switch already finished
+/// the turn on the fallback; a critic-rejection switch takes effect
+/// from the next turn.)
+fn apply_sticky_switch(agent: &mut Agent, outcome: &open_agent_harness::agent::RunOutcome) {
+    if outcome.model_switched.is_some() {
+        if let Some((p, m)) = agent.fallback.take() {
+            agent.provider = p;
+            agent.model = m;
+            eprintln!(
+                "[oah] chat: routing switched this session to the fallback model; later turns stay on it"
+            );
+        }
+    }
+}
+
 async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     let setup = setup(&args, interactive).await?;
-    let agent = make_agent(&setup, &args);
+    let mut agent = make_agent(&setup, &args);
     let session_path = match args.session.clone().or_else(|| args.resume.clone()) {
         Some(p) => p,
         None => session::default_session_path()?,
@@ -669,7 +771,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     if interactive {
         // chat REPL
         eprintln!(
-            "[oah] chat with {} / {} — type /exit to quit. Session: {}",
+            "[oah] chat with {} / {} — /model <provider>:<model> switches model, /exit quits. Session: {}",
             setup.provider_id,
             setup.model,
             session_path.display()
@@ -687,6 +789,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                 .run("chat", messages.clone(), Some(&mut writer), &mut events)
                 .await?;
             print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
+            apply_sticky_switch(&mut agent, &outcome);
             messages = outcome.messages.clone();
             last_trace = Some(outcome.trace);
         }
@@ -704,6 +807,34 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             if line == "/exit" || line == "/quit" {
                 break;
             }
+            if line == "/model" {
+                eprintln!("[oah] current model: {} / {}", agent.provider.id(), agent.model);
+                continue;
+            }
+            if let Some(spec_str) = line.strip_prefix("/model ") {
+                // Manual mid-session switch: parse
+                // "<provider>:<model>", build that provider through
+                // the same credential chain, and swap it in. The
+                // configured routing fallback (if any) is kept.
+                match open_agent_harness::config::parse_model_spec(spec_str.trim()) {
+                    Ok((pid, m)) => {
+                        match build_named_provider(&pid, &args.script, None).await {
+                            Ok(p) => {
+                                agent.provider = p;
+                                agent.model = m.clone();
+                                eprintln!("[oah] model switched to {pid} / {m}");
+                            }
+                            Err(e) => {
+                                eprintln!("[oah] /model: could not build provider '{pid}': {e}")
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[oah] /model: {e} (usage: /model <provider>:<model>)")
+                    }
+                }
+                continue;
+            }
             messages.push(Message::user_text(line));
             let mut events = PrintEvents { streamed: false };
             match agent
@@ -712,6 +843,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             {
                 Ok(outcome) => {
                     print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
+                    apply_sticky_switch(&mut agent, &outcome);
                     messages = outcome.messages.clone();
                     last_trace = Some(outcome.trace);
                 }
@@ -1147,6 +1279,16 @@ human_only = [
 # [skills]
 # enabled = true
 # allowlist = ["release-check"]
+
+# Model routing (failure-triggered, not cost-based): after
+# escalate_after_failures consecutive provider errors — or when the
+# critic rejects the run's work — the loop switches to the fallback
+# model for the rest of the run and records the switch. In `oah
+# chat`, /model <provider>:<model> switches manually.
+# [models]
+# primary = "anthropic:claude-sonnet-4-5"
+# fallback = "openai:gpt-5"
+# escalate_after_failures = 2
 
 # One MCP server slot (commented out — no MCP server is picked yet;
 # see docs/ORCHESTRATOR.md, section "MCP (stub)").

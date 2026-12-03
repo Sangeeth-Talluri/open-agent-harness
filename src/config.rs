@@ -34,6 +34,7 @@ pub struct Config {
     pub critic: Option<CriticSection>,
     pub eval: Option<EvalSection>,
     pub skills: Option<SkillsSection>,
+    pub models: Option<ModelsSection>,
     pub azure: Option<AzureSection>,
     #[serde(default)]
     pub checks: Vec<CheckDef>,
@@ -65,6 +66,52 @@ pub struct CriticSection {
     pub blocking: bool,
     #[serde(default)]
     pub allow_same_family: bool,
+}
+
+/// Model adaptability: primary / fallback routing (`[models]`).
+///
+/// ```toml
+/// [models]
+/// primary = "anthropic:claude-sonnet-4-5"
+/// fallback = "openai:gpt-5"
+/// escalate_after_failures = 2
+/// ```
+///
+/// Routing is failure-triggered only: after
+/// `escalate_after_failures` *consecutive provider errors* (or a
+/// critic rejection), the loop switches to the fallback for the
+/// rest of the run. It is not cost-based routing. When the section
+/// is absent, behaviour is exactly the pre-routing behaviour.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelsSection {
+    /// `"<provider>:<model>"` — used when neither the CLI flags nor
+    /// the top-level `provider`/`model` fields name a model.
+    #[serde(default)]
+    pub primary: Option<String>,
+    /// `"<provider>:<model>"` — the model to switch to on failure.
+    #[serde(default)]
+    pub fallback: Option<String>,
+    /// Consecutive provider errors that trigger the switch.
+    /// Absent or 0 = routing disabled.
+    #[serde(default)]
+    pub escalate_after_failures: Option<usize>,
+}
+
+/// Parse a `"<provider>:<model>"` spec (the `[models]` values and
+/// the chat `/model` command). Splits on the FIRST colon: provider
+/// ids never contain one; everything after it is the model name.
+pub fn parse_model_spec(spec: &str) -> Result<(String, String)> {
+    let (provider, model) = spec
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("model spec '{spec}' must be '<provider>:<model>'"))?;
+    let provider = provider.trim();
+    let model = model.trim();
+    if provider.is_empty() || model.is_empty() {
+        return Err(anyhow::anyhow!(
+            "model spec '{spec}' must be '<provider>:<model>' with both parts non-empty"
+        ));
+    }
+    Ok((provider.to_string(), model.to_string()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +237,35 @@ command = "server-fs"
         assert_eq!(srv.timeout_secs, 30);
         let empty: Config = toml::from_str("").unwrap();
         assert!(empty.mcp.servers.is_empty());
+    }
+
+    #[test]
+    fn models_section_and_spec_parsing() {
+        let cfg: Config = toml::from_str(
+            "[models]\nprimary = \"anthropic:claude-sonnet-4-5\"\nfallback = \"openai:gpt-5\"\nescalate_after_failures = 2\n",
+        )
+        .unwrap();
+        let m = cfg.models.unwrap();
+        assert_eq!(m.primary.as_deref(), Some("anthropic:claude-sonnet-4-5"));
+        assert_eq!(m.fallback.as_deref(), Some("openai:gpt-5"));
+        assert_eq!(m.escalate_after_failures, Some(2));
+        // Absent section stays absent (behaviour unchanged).
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.models.is_none());
+
+        assert_eq!(
+            parse_model_spec("anthropic:claude-sonnet-4-5").unwrap(),
+            ("anthropic".to_string(), "claude-sonnet-4-5".to_string())
+        );
+        // Model names may contain further colons; only the first splits.
+        assert_eq!(
+            parse_model_spec("bedrock:anthropic.claude:extra").unwrap(),
+            ("bedrock".to_string(), "anthropic.claude:extra".to_string())
+        );
+        assert!(parse_model_spec("no-colon").is_err());
+        assert!(parse_model_spec(":model-only").is_err());
+        assert!(parse_model_spec("provider-only:").is_err());
+        assert!(parse_model_spec("").is_err());
     }
 
     #[test]

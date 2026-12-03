@@ -30,6 +30,17 @@ pub enum SessionEvent {
     Checkpoint {
         checkpoint: crate::orchestrator::Checkpoint,
     },
+    /// The run switched models mid-flight (model routing: provider
+    /// failures or a critic rejection moved the run to the fallback
+    /// model). Recorded so a session shows which model produced
+    /// what, and the switch is never silent.
+    ModelSwitched {
+        from_provider: String,
+        from_model: String,
+        to_provider: String,
+        to_model: String,
+        reason: String,
+    },
     Stop {
         reason: String,
     },

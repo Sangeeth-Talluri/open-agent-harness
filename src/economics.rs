@@ -164,6 +164,64 @@ impl SpendLedger {
         CacheReport::from_usage(provider, model, &self.totals().0)
     }
 
+    /// Spend grouped by (provider, model), in first-seen order.
+    /// Every entry already records its provider and model, so a run
+    /// that switched models mid-flight (routing) can show exactly
+    /// what each model cost. The honest-cost rule applies per
+    /// group: a group's cost is `None` when ANY of its steps had an
+    /// unknown price.
+    pub fn spend_by_model(&self) -> Vec<ModelSpend> {
+        let mut out: Vec<ModelSpend> = Vec::new();
+        for e in &self.entries {
+            let group = match out
+                .iter_mut()
+                .find(|g| g.provider == e.provider && g.model == e.model)
+            {
+                Some(g) => g,
+                None => {
+                    out.push(ModelSpend {
+                        provider: e.provider.clone(),
+                        model: e.model.clone(),
+                        steps: 0,
+                        usage: Usage::default(),
+                        cost_usd: Some(0.0),
+                    });
+                    out.last_mut().unwrap()
+                }
+            };
+            group.steps += 1;
+            group.usage.add(&e.usage());
+            group.cost_usd = match (group.cost_usd, e.cost_usd) {
+                (Some(acc), Some(c)) => Some(acc + c),
+                _ => None,
+            };
+        }
+        out
+    }
+
+    /// One-line per-model spend summary, e.g.
+    /// `"anthropic/claude-sonnet-4-5: $0.0030 (2 steps) · openai/gpt-5: cost unknown (1 step)"`.
+    /// `None` when zero or one model was used — the plain
+    /// spent-vs-budget line already covers that case.
+    pub fn spend_by_model_line(&self) -> Option<String> {
+        let groups = self.spend_by_model();
+        if groups.len() < 2 {
+            return None;
+        }
+        let parts: Vec<String> = groups
+            .iter()
+            .map(|g| {
+                let cost = match g.cost_usd {
+                    Some(c) => format!("${c:.4}"),
+                    None => "cost unknown".to_string(),
+                };
+                let noun = if g.steps == 1 { "step" } else { "steps" };
+                format!("{}/{}: {} ({} {})", g.provider, g.model, cost, g.steps, noun)
+            })
+            .collect();
+        Some(parts.join(" · "))
+    }
+
     /// Human-readable spend line for step boundaries and the end of
     /// a run, e.g. `"$0.0123 spent / $0.5000 budget (2.5%)"`.
     ///
@@ -186,6 +244,19 @@ impl SpendLedger {
             None => format!("{spent_s} spent / no budget set"),
         }
     }
+}
+
+/// Spend for one (provider, model) pair within a run — see
+/// [`SpendLedger::spend_by_model`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelSpend {
+    pub provider: String,
+    pub model: String,
+    pub steps: usize,
+    pub usage: Usage,
+    /// Total cost for this model, or `None` when any of its steps
+    /// had an unknown price — never a partial sum.
+    pub cost_usd: Option<f64>,
 }
 
 /// The next step, projected before it runs, for the budget gate.
@@ -624,6 +695,39 @@ mod tests {
         let l = SpendLedger::new();
         assert_eq!(l.totals(), (Usage::default(), Some(0.0)));
         assert!(l.is_empty());
+    }
+
+    #[test]
+    fn spend_by_model_groups_and_keeps_unknown_unknown() {
+        let mut l = SpendLedger::new();
+        let mut u = Usage::default();
+        u.input_tokens = 100;
+        u.output_tokens = 50;
+        l.record(SpendEntry::new("anthropic", "claude-sonnet-4-5", StepKind::Executor, &u, Some(0.001), 1.0));
+        l.record(SpendEntry::new("anthropic", "claude-sonnet-4-5", StepKind::Executor, &u, Some(0.002), 1.0));
+        l.record(SpendEntry::new("openai", "gpt-5", StepKind::Executor, &u, Some(0.004), 1.0));
+        // One unknown-price step on the second model poisons only
+        // that model's group, not the first model's known total.
+        l.record(SpendEntry::new("openai", "gpt-5", StepKind::Critic, &u, None, 1.0));
+        let groups = l.spend_by_model();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].model, "claude-sonnet-4-5");
+        assert_eq!(groups[0].steps, 2);
+        assert_eq!(groups[0].cost_usd, Some(0.003));
+        assert_eq!(groups[1].model, "gpt-5");
+        assert_eq!(groups[1].steps, 2);
+        assert_eq!(groups[1].cost_usd, None, "unknown must stay unknown per model");
+        let line = l.spend_by_model_line().unwrap();
+        assert!(line.contains("anthropic/claude-sonnet-4-5: $0.0030 (2 steps)"), "{line}");
+        assert!(line.contains("openai/gpt-5: cost unknown (2 steps)"), "{line}");
+    }
+
+    #[test]
+    fn spend_by_model_line_is_none_for_a_single_model() {
+        let l = known_ledger();
+        assert_eq!(l.spend_by_model().len(), 1);
+        assert_eq!(l.spend_by_model_line(), None);
+        assert_eq!(SpendLedger::new().spend_by_model_line(), None);
     }
 
     #[test]

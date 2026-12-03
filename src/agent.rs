@@ -72,6 +72,12 @@ pub struct AgentConfig {
     pub tool_allowlist: Option<Vec<String>>,
     pub spec: Option<String>,
     pub require_spec: bool,
+    /// Model routing: after this many *consecutive provider
+    /// errors*, the loop switches to the agent's fallback model for
+    /// the rest of the run (see `Agent::fallback`). 0 = routing
+    /// disabled (the default; behaviour is then exactly the
+    /// pre-routing behaviour). Tool errors never count.
+    pub escalate_after_failures: usize,
     /// `--single-model`: builder and critic/verifier share a model
     /// family. The critic is then advisory-only, not an independent
     /// check; runs must print a visible warning (see main.rs).
@@ -100,6 +106,7 @@ impl Default for AgentConfig {
             tool_allowlist: None,
             spec: None,
             require_spec: false,
+            escalate_after_failures: 0,
             single_model: false,
         }
     }
@@ -137,6 +144,64 @@ impl AgentStop {
     }
 }
 
+/// One mid-run model switch (routing). Recorded in the session
+/// file, in `trace.meta.model_switches`, and on the run outcome so
+/// callers (chat) can keep later turns on the new model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSwitch {
+    pub from_provider: String,
+    pub from_model: String,
+    pub to_provider: String,
+    pub to_model: String,
+    /// What triggered the switch: `"provider_errors"` (the
+    /// consecutive-provider-error threshold was reached) or
+    /// `"critic_rejected"` (the critic returned VERDICT: BLOCK).
+    pub reason: String,
+}
+
+impl ModelSwitch {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "from_provider": self.from_provider,
+            "from_model": self.from_model,
+            "to_provider": self.to_provider,
+            "to_model": self.to_model,
+            "reason": self.reason,
+        })
+    }
+}
+
+/// Record a model switch everywhere it must be visible: the
+/// session file, the trace-meta switch list, a user-facing notice,
+/// and the run's warnings. A switch is never silent.
+fn record_model_switch(
+    switch: &ModelSwitch,
+    session: &mut Option<&mut SessionWriter>,
+    events: &mut dyn EventSink,
+    switches: &mut Vec<Value>,
+    warnings: &mut Vec<String>,
+) {
+    switches.push(switch.to_json());
+    if let Some(w) = session.as_deref_mut() {
+        let _ = w.write_event(&SessionEvent::ModelSwitched {
+            from_provider: switch.from_provider.clone(),
+            from_model: switch.from_model.clone(),
+            to_provider: switch.to_provider.clone(),
+            to_model: switch.to_model.clone(),
+            reason: switch.reason.clone(),
+        });
+    }
+    events.notice(&format!(
+        "model switched: {}/{} -> {}/{} ({})",
+        switch.from_provider, switch.from_model, switch.to_provider, switch.to_model,
+        switch.reason
+    ));
+    warnings.push(format!(
+        "model switched to fallback {}/{} ({})",
+        switch.to_provider, switch.to_model, switch.reason
+    ));
+}
+
 #[derive(Debug)]
 pub struct RunOutcome {
     pub final_text: String,
@@ -152,6 +217,12 @@ pub struct RunOutcome {
     pub critic_review: Option<String>,
     pub warnings: Vec<String>,
     pub compactions: usize,
+    /// Set when routing switched this run to the fallback model.
+    /// For a provider-error switch the run already continued on the
+    /// fallback; for a critic rejection the run was over, and this
+    /// tells the caller (chat) to use the fallback from the next
+    /// turn on.
+    pub model_switched: Option<ModelSwitch>,
     /// The full conversation at the end of the run (for chat resume).
     pub messages: Vec<Message>,
 }
@@ -212,6 +283,11 @@ pub struct Agent {
     pub config: AgentConfig,
     pub critic: Option<CriticConfig>,
     pub depth: usize,
+    /// Model routing fallback: (provider, model) to switch to when
+    /// `config.escalate_after_failures` consecutive provider errors
+    /// occur, or when the critic rejects the run's work. `None` =
+    /// no fallback configured; routing is then inert.
+    pub fallback: Option<(Arc<dyn Provider>, String)>,
 }
 
 struct SinkAdapter<'a> {
@@ -242,6 +318,7 @@ impl Agent {
             config,
             critic: None,
             depth: 0,
+            fallback: None,
         }
     }
 
@@ -338,6 +415,13 @@ impl Agent {
         let mut compactions = 0usize;
         let mut stop = AgentStop::Completed;
         let mut final_text = String::new();
+        // Model routing state: the active provider/model start as
+        // the configured ones and change only on a recorded switch.
+        let mut active_provider = self.provider.clone();
+        let mut active_model = self.model.clone();
+        let mut provider_error_streak = 0usize;
+        let mut model_switched: Option<ModelSwitch> = None;
+        let mut model_switch_events: Vec<Value> = Vec::new();
 
         // Memory recall (design doc §9, paper §4): before planning,
         // query the memory store for this task and put the shortlist
@@ -395,7 +479,7 @@ impl Agent {
             }
             steps += 1;
             let req = ChatRequest {
-                model: self.model.clone(),
+                model: active_model.clone(),
                 system: self.system_prompt(),
                 messages: messages.clone(),
                 tools: self.tool_defs(),
@@ -403,20 +487,68 @@ impl Agent {
                 temperature: None,
             };
             let started = std::time::Instant::now();
-            let resp = if self.config.stream && self.provider.supports_streaming() {
+            let resp = if self.config.stream && active_provider.supports_streaming() {
                 let mut adapter = SinkAdapter { events };
-                self.provider.chat_stream(&req, &mut adapter).await
+                active_provider.chat_stream(&req, &mut adapter).await
             } else {
-                self.provider.chat(&req).await
+                active_provider.chat(&req).await
             };
             let resp = match resp {
-                Ok(r) => r,
+                Ok(r) => {
+                    provider_error_streak = 0;
+                    r
+                }
                 Err(e) => {
-                    stop = AgentStop::ProviderError(e.to_string());
+                    provider_error_streak += 1;
                     let mut span = Span::new("llm", "chat");
                     span.error = Some(e.to_string());
                     span.latency_ms = started.elapsed().as_secs_f64() * 1000.0;
                     builder.push(span);
+                    // Model routing: while routing is active
+                    // (threshold set + fallback configured + not
+                    // yet switched), a provider error is retried on
+                    // the primary — errors only count "in a row" if
+                    // the loop survives them. When the streak
+                    // reaches the threshold, the loop switches to
+                    // the fallback for the rest of the run. Tool
+                    // errors never reach this path. With routing
+                    // inactive, a provider error stops the run,
+                    // exactly as before routing existed.
+                    let routing_active = model_switched.is_none()
+                        && self.config.escalate_after_failures > 0
+                        && self.fallback.is_some();
+                    if routing_active
+                        && provider_error_streak < self.config.escalate_after_failures
+                    {
+                        warnings.push(format!(
+                            "provider error {}/{} before fallback switch: {e}",
+                            provider_error_streak, self.config.escalate_after_failures
+                        ));
+                        continue;
+                    }
+                    if routing_active {
+                        let (fb_provider, fb_model) = self.fallback.clone().unwrap();
+                        let switch = ModelSwitch {
+                            from_provider: active_provider.id().to_string(),
+                            from_model: active_model.clone(),
+                            to_provider: fb_provider.id().to_string(),
+                            to_model: fb_model.clone(),
+                            reason: "provider_errors".to_string(),
+                        };
+                        record_model_switch(
+                            &switch,
+                            &mut session,
+                            events,
+                            &mut model_switch_events,
+                            &mut warnings,
+                        );
+                        active_provider = fb_provider;
+                        active_model = fb_model;
+                        provider_error_streak = 0;
+                        model_switched = Some(switch);
+                        continue;
+                    }
+                    stop = AgentStop::ProviderError(e.to_string());
                     break;
                 }
             };
@@ -431,8 +563,8 @@ impl Agent {
             // records StepKind::Critic, subagent runs record
             // StepKind::Subagent in the task-tool arm below.
             ledger.record(SpendEntry::new(
-                self.provider.id(),
-                &self.model,
+                active_provider.id(),
+                &active_model,
                 StepKind::Executor,
                 &resp.usage,
                 resp.cost_usd,
@@ -486,8 +618,8 @@ impl Agent {
                         && self.config.enable_subagents
                         && self.depth < self.config.max_subagent_depth;
                 let mut projected = ProjectedStep::new(
-                    self.provider.id(),
-                    &self.model,
+                    active_provider.id(),
+                    &active_model,
                     StepKind::Executor,
                 );
                 projected.estimated_input_tokens = crate::types::estimate_tokens(&messages);
@@ -735,10 +867,39 @@ impl Agent {
                         span.tokens_out = usage.output_tokens;
                         span.outputs = json!(review);
                         builder.push(span);
-                        if critic.blocking
-                            && review.to_uppercase().contains("VERDICT: BLOCK")
-                        {
+                        let blocked_verdict =
+                            review.to_uppercase().contains("VERDICT: BLOCK");
+                        if critic.blocking && blocked_verdict {
                             stop = AgentStop::CriticBlocked(review.clone());
+                        }
+                        // Model routing on critic rejection: the
+                        // critic judged this model's work wanting,
+                        // so the fallback takes over. This run is
+                        // finished — the switch is recorded here and
+                        // carried on the outcome, and callers (chat)
+                        // apply it from the next turn on.
+                        if blocked_verdict && model_switched.is_none() {
+                            if let Some((fb_provider, fb_model)) = &self.fallback {
+                                if fb_provider.id() != active_provider.id()
+                                    || fb_model != &active_model
+                                {
+                                    let switch = ModelSwitch {
+                                        from_provider: active_provider.id().to_string(),
+                                        from_model: active_model.clone(),
+                                        to_provider: fb_provider.id().to_string(),
+                                        to_model: fb_model.clone(),
+                                        reason: "critic_rejected".to_string(),
+                                    };
+                                    record_model_switch(
+                                        &switch,
+                                        &mut session,
+                                        events,
+                                        &mut model_switch_events,
+                                        &mut warnings,
+                                    );
+                                    model_switched = Some(switch);
+                                }
+                            }
                         }
                         critic_review = Some(review);
                     }
@@ -753,6 +914,13 @@ impl Agent {
             let _ = w.write_event(&SessionEvent::Stop {
                 reason: stop.as_str().to_string(),
             });
+        }
+        // Model routing: the switch record lands in trace meta so a
+        // graded trace shows which model produced the end of the
+        // run (and `final_model` names it directly).
+        if !model_switch_events.is_empty() {
+            builder.trace.meta["model_switches"] = json!(model_switch_events);
+            builder.trace.meta["final_model"] = json!(active_model);
         }
         debug_assert_eq!(ledger.totals().0, total_usage);
         debug_assert_eq!(ledger.spent_usd(), total_cost);
@@ -773,6 +941,7 @@ impl Agent {
             critic_review,
             warnings,
             compactions,
+            model_switched,
             messages,
         })
     }
@@ -795,6 +964,9 @@ impl Agent {
             config: child_config,
             critic: None,
             depth: self.depth + 1,
+            // Subagents stay on the configured models (they do not
+            // inherit a mid-run switch); routing applies per run.
+            fallback: self.fallback.clone(),
         };
         events.notice("subagent spawned");
         // Boxed: the subagent call makes `run` recursive.
@@ -1116,6 +1288,149 @@ mod tests {
         let tool_span = out.trace.spans.iter().find(|s| s.kind == "tool").unwrap();
         assert_eq!(tool_span.children.len(), 1);
         assert_eq!(tool_span.children[0].kind, "agent");
+    }
+
+    /// A provider that always fails — for routing tests.
+    struct ErrProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for ErrProvider {
+        fn id(&self) -> &str {
+            "errprov"
+        }
+        async fn chat(
+            &self,
+            _req: &crate::types::ChatRequest,
+        ) -> Result<crate::types::ChatResponse> {
+            Err(anyhow::anyhow!("simulated provider outage"))
+        }
+    }
+
+    fn fallback_agent(escalate: usize) -> Agent {
+        let mut cfg = AgentConfig::default();
+        cfg.escalate_after_failures = escalate;
+        let mut agent = Agent::new(
+            Arc::new(ErrProvider),
+            "err-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            cfg,
+        );
+        agent.fallback = Some((
+            Arc::new(FakeProvider::new(vec![ScriptStep {
+                text: Some("recovered".into()),
+                tool_calls: vec![],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            }])),
+            "fake-2".to_string(),
+        ));
+        agent
+    }
+
+    #[tokio::test]
+    async fn routing_switches_to_fallback_after_n_provider_errors() {
+        let agent = fallback_agent(2);
+        let out = agent
+            .run("route-1", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        // Two provider errors, then the fallback answers.
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.final_text, "recovered");
+        let switch = out.model_switched.expect("a switch must be recorded");
+        assert_eq!(switch.reason, "provider_errors");
+        assert_eq!(switch.from_model, "err-1");
+        assert_eq!(switch.to_model, "fake-2");
+        // The switch is in trace meta, with the final model named.
+        let switches = out.trace.meta["model_switches"].as_array().unwrap();
+        assert_eq!(switches.len(), 1);
+        assert_eq!(switches[0]["reason"], "provider_errors");
+        assert_eq!(out.trace.meta["final_model"], "fake-2");
+        // Successful spend is attributed to the fallback model.
+        assert!(out
+            .spend_ledger
+            .entries()
+            .iter()
+            .all(|e| e.model == "fake-2"));
+        // Two failed llm spans precede the successful one.
+        let llm_errors = out
+            .trace
+            .spans
+            .iter()
+            .filter(|s| s.kind == "llm" && s.error.is_some())
+            .count();
+        assert_eq!(llm_errors, 2);
+    }
+
+    #[tokio::test]
+    async fn routing_disabled_means_provider_error_stops_as_before() {
+        // escalate = 0: routing off, even with a fallback configured —
+        // the first provider error stops the run, as before routing.
+        let agent = fallback_agent(0);
+        let out = agent
+            .run("route-2", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert!(matches!(out.stop, AgentStop::ProviderError(_)));
+        assert!(out.model_switched.is_none());
+        // A higher threshold needs that many errors in a row first:
+        // escalate = 5 tolerates 4 retries, switches on the 5th.
+        let agent = fallback_agent(5);
+        let out = agent
+            .run("route-3", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.final_text, "recovered");
+        let llm_errors = out
+            .trace
+            .spans
+            .iter()
+            .filter(|s| s.kind == "llm" && s.error.is_some())
+            .count();
+        assert_eq!(llm_errors, 5);
+    }
+
+    #[tokio::test]
+    async fn critic_rejection_records_a_switch_for_the_next_run() {
+        let provider = Arc::new(FakeProvider::new(vec![ScriptStep {
+            text: Some("the work".into()),
+            tool_calls: vec![],
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd: Some(0.001),
+        }]));
+        let mut agent = Agent::new(
+            provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        agent.fallback = Some((
+            Arc::new(FakeProvider::new(vec![])),
+            "fake-2".to_string(),
+        ));
+        agent.critic = Some(CriticConfig {
+            provider: Arc::new(FakeProvider::new(vec![ScriptStep {
+                text: Some("Weak. VERDICT: BLOCK".into()),
+                tool_calls: vec![],
+                input_tokens: 5,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            }])),
+            model: "fake-critic".to_string(),
+            blocking: false, // advisory: the run still completes
+        });
+        let out = agent
+            .run("route-4", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        let switch = out.model_switched.expect("critic rejection must record a switch");
+        assert_eq!(switch.reason, "critic_rejected");
+        assert_eq!(switch.to_model, "fake-2");
+        assert_eq!(out.trace.meta["model_switches"].as_array().unwrap().len(), 1);
     }
 
     #[test]
