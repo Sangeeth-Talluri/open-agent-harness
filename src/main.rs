@@ -107,6 +107,14 @@ enum Command {
         #[command(subcommand)]
         action: SkillsAction,
     },
+    /// Inspect a session's agent team (roster, task board,
+    /// blackboard) from its persisted files. Read-only; no model
+    /// calls.
+    Agents {
+        /// Session file (default: the most recent session).
+        #[arg(long)]
+        session: Option<PathBuf>,
+    },
 }
 
 /// Subcommands for `oah skills`.
@@ -354,6 +362,8 @@ struct Setup {
     /// Lifecycle hooks from `[[hooks]]` (empty runner when none).
     hooks: Arc<open_agent_harness::hooks::HookRunner>,
     eval_config: open_agent_harness::eval::EvalConfig,
+    /// Agent teams settings from `[team]`; `None` = teams off.
+    team: Option<open_agent_harness::team::TeamSettings>,
 }
 
 async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
@@ -730,6 +740,19 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     }
     let hooks = Arc::new(open_agent_harness::hooks::HookRunner::new(hook_defs));
 
+    // [team]: resolve fail-closed (a zero cap or budget is a
+    // startup error, never a silent default).
+    let team_settings = cfg.team_settings()?;
+    if let Some(t) = &team_settings {
+        eprintln!(
+            "[oah] teams: enabled (max {} agent(s){})",
+            t.max_agents,
+            t.default_agent_budget_tokens
+                .map(|b| format!(", {b} tokens per agent"))
+                .unwrap_or_default()
+        );
+    }
+
     Ok(Setup {
         provider,
         provider_id,
@@ -748,6 +771,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
                 oae_path: s.oae_path.clone(),
             })
             .unwrap_or_default(),
+        team: team_settings,
     })
 }
 
@@ -845,6 +869,11 @@ fn print_outcome(
     if let Some(line) = outcome.spend_ledger.spend_by_model_line() {
         eprintln!("[oah] spend by model: {line}");
     }
+    // Agent teams: per-agent spend, when member spend was rolled
+    // into this run's ledger.
+    if let Some(line) = outcome.spend_ledger.spend_by_agent_line() {
+        eprintln!("[oah] spend by agent: {line}");
+    }
     let cache = outcome.spend_ledger.cache_report(
         outcome
             .trace
@@ -936,6 +965,68 @@ fn prepare_chat_turn(
     }
 }
 
+/// `oah agents [--session <file>]`: inspect a session's agent
+/// team from its persisted files (roster, task board, blackboard).
+/// Read-only — no model calls, nothing is resumed or mutated.
+fn cmd_agents(session: Option<PathBuf>) -> Result<i32> {
+    let session_path = match session {
+        Some(p) => p,
+        None => {
+            let dir = session::sessions_dir()?;
+            let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .with_context(|| format!("reading sessions dir {}", dir.display()))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|e| e == "jsonl").unwrap_or(false))
+                .collect();
+            files.sort_by_key(|p| {
+                std::fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            });
+            files
+                .last()
+                .cloned()
+                .ok_or_else(|| anyhow!("no sessions found in {}", dir.display()))?
+        }
+    };
+    if !session_path.exists() {
+        return Err(anyhow!(
+            "session file not found: {}",
+            session_path.display()
+        ));
+    }
+    let team_dir = open_agent_harness::team::team_dir_for_session(&session_path);
+    if !team_dir.join("team.json").exists() {
+        println!(
+            "no agent team was recorded for session {}",
+            session_path.display()
+        );
+        return Ok(0);
+    }
+    let files = open_agent_harness::team::load_team_files(&team_dir)?;
+    println!("session: {}", session_path.display());
+    println!(
+        "{}",
+        open_agent_harness::team::render_roster(&files.session_id, &files.agents)
+    );
+    println!("{}", open_agent_harness::team::render_board(&files.board));
+    if files.blackboard.is_empty() {
+        println!("blackboard: empty");
+    } else {
+        println!("blackboard ({} keys):", files.blackboard.len());
+        for (k, e) in &files.blackboard {
+            let first = e.value.lines().next().unwrap_or("");
+            println!(
+                "- {k} (by {}): {}",
+                e.writer,
+                open_agent_harness::team::preview(first, 120)
+            );
+        }
+    }
+    Ok(0)
+}
+
 /// `oah route "<task>"`: the router's dry run. Prints the
 /// classification, the ranked candidates with fit/cost (or
 /// "unknown"), and the pick + reason. Builds no providers, runs
@@ -1006,6 +1097,31 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         None => session::default_session_path()?,
     };
     let mut writer = SessionWriter::create(&session_path)?;
+    // Agent teams ([team] enabled = true): the team belongs to
+    // this session, and its dir sits beside the session file, so
+    // `oah agents --session <file>` can inspect it later. Members
+    // spawned during the run or chat register there.
+    let team: Option<Arc<open_agent_harness::team::Team>> = match &setup.team {
+        Some(settings) => {
+            let dir = open_agent_harness::team::team_dir_for_session(&session_path);
+            let session_id = session_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "session".to_string());
+            let graph_dir = open_agent_harness::graph::default_dir().ok();
+            let t = open_agent_harness::team::Team::create(
+                session_id,
+                dir,
+                settings.clone(),
+                agent.depth,
+                graph_dir,
+            )?;
+            eprintln!("[oah] teams: team dir {}", t.dir.display());
+            Some(t)
+        }
+        None => None,
+    };
+    agent.team = team.clone();
     let mut messages = Vec::new();
     if let Some(resume) = &args.resume {
         messages = session::load_messages(resume)?;
@@ -1030,6 +1146,15 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         // Router mode: a `/model` pin wins over the router until
         // changed; each pinned turn is recorded as a manual decision.
         let mut manual_pin: Option<(String, String)> = None;
+        // Agent teams: the chat focus. When set, plain lines go to
+        // that agent as follow-ups instead of to the lead. Focus
+        // is a chat-UI concept only — it changes no permissions.
+        let mut focus: Option<String> = None;
+        if team.is_some() {
+            eprintln!(
+                "[oah] teams on — /agents lists the team, /focus <name> talks to an agent, /ask <name> <q> asks one, /board shows the task board, /teamstop <name> stops one"
+            );
+        }
         let stdin = std::io::stdin();
         let mut lines = stdin.lock().lines();
         // The chat path keeps only the last turn's trace (each turn
@@ -1046,16 +1171,24 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                 &messages,
             );
             let mut events = PrintEvents { streamed: false };
-            let outcome = agent
+            let mut outcome = agent
                 .run("chat", messages.clone(), Some(&mut writer), &mut events)
                 .await?;
             print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
             apply_sticky_switch(&mut agent, &outcome);
             messages = outcome.messages.clone();
+            if let Some(team) = &team {
+                if let Some(span) = team.collect_span() {
+                    outcome.trace.spans.push(span);
+                }
+            }
             last_trace = Some(outcome.trace);
         }
         loop {
-            eprint!("\n> ");
+            match &focus {
+                Some(f) => eprint!("\n[{f}]> "),
+                None => eprint!("\n> "),
+            }
             let _ = std::io::stderr().flush();
             let line = match lines.next() {
                 Some(Ok(l)) => l,
@@ -1067,6 +1200,100 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             }
             if line == "/exit" || line == "/quit" {
                 break;
+            }
+            // Agent-team commands: /agents, /board, /focus, /ask,
+            // /teamstop (parsed in team.rs; anything else falls
+            // through to the normal handling below).
+            match open_agent_harness::team::parse_chat_command(&line) {
+                open_agent_harness::team::ChatCommand::NotTeam => {}
+                cmd => {
+                    let Some(team) = &team else {
+                        eprintln!("[oah] teams are off — set [team] enabled = true in oah.toml to use team commands");
+                        continue;
+                    };
+                    match cmd {
+                        open_agent_harness::team::ChatCommand::Agents => {
+                            eprintln!("[oah] {}", team.roster_text());
+                        }
+                        open_agent_harness::team::ChatCommand::Board => {
+                            eprintln!("[oah] {}", team.board_text());
+                        }
+                        open_agent_harness::team::ChatCommand::Focus(name) => {
+                            if name == "lead" || name == "main" {
+                                focus = None;
+                                eprintln!("[oah] focus: lead — your messages go to the lead agent");
+                            } else if team.snapshot(&name).is_some() {
+                                eprintln!("[oah] focus: {name} — your messages go to {name} as follow-ups (/focus lead returns)");
+                                focus = Some(name);
+                            } else {
+                                eprintln!("[oah] focus: no team agent named '{name}' (see /agents)");
+                            }
+                        }
+                        open_agent_harness::team::ChatCommand::Ask { name, question } => {
+                            match agent.team_ask(team, "user", &name, &question, 120).await {
+                                Ok(reply) => println!("{name}: {reply}"),
+                                Err(e) => eprintln!("[oah] ask: {e}"),
+                            }
+                        }
+                        open_agent_harness::team::ChatCommand::TeamStop(name) => {
+                            match team.request_stop("user", &name) {
+                                Ok(s) => eprintln!("[oah] {s}"),
+                                Err(e) => eprintln!("[oah] teamstop: {e}"),
+                            }
+                            if focus.as_deref() == Some(name.as_str()) {
+                                focus = None;
+                            }
+                        }
+                        open_agent_harness::team::ChatCommand::NotTeam => unreachable!(),
+                    }
+                    continue;
+                }
+            }
+            // Focused on a team agent: the line is a follow-up to
+            // that agent, not a lead turn. An idle agent resumes
+            // and its answer prints when its run ends; a working
+            // agent gets the message at its next step boundary.
+            if let (Some(team), Some(fname)) = (&team, &focus) {
+                let fname = fname.clone();
+                let was_running = team.is_running(&fname);
+                let msg = open_agent_harness::team::TeamMessage::new(
+                    "user",
+                    &fname,
+                    open_agent_harness::team::MessageKind::FollowUp,
+                    line.clone(),
+                );
+                match team.deliver(msg) {
+                    Ok(_) => {
+                        if was_running {
+                            eprintln!("[oah] queued for {fname} (still working — it lands at their next step boundary)");
+                        } else {
+                            match agent.launch_member(team, &fname) {
+                                Ok(_) => {
+                                    if let Some(snap) = team.wait_idle(&fname).await {
+                                        let reply = team
+                                            .bb_read(&format!("result:{fname}"))
+                                            .map(|e| e.value)
+                                            .filter(|v| !v.trim().is_empty())
+                                            .unwrap_or_else(|| snap.last_result.clone());
+                                        if !reply.is_empty() {
+                                            println!("{reply}");
+                                        }
+                                        eprintln!(
+                                            "[oah] {fname}: {} ({} tokens)",
+                                            snap.state.as_str(),
+                                            snap.input_tokens + snap.output_tokens
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[oah] focus: could not resume {fname}: {e}")
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("[oah] focus: {e}"),
+                }
+                continue;
             }
             if line == "/model" {
                 eprintln!("[oah] current model: {} / {}", agent.provider.id(), agent.model);
@@ -1110,13 +1337,33 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                 .run("chat", messages.clone(), Some(&mut writer), &mut events)
                 .await
             {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
                     print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
                     apply_sticky_switch(&mut agent, &outcome);
                     messages = outcome.messages.clone();
+                    if let Some(team) = &team {
+                        if let Some(span) = team.collect_span() {
+                            outcome.trace.spans.push(span);
+                        }
+                    }
                     last_trace = Some(outcome.trace);
                 }
                 Err(e) => eprintln!("[oah] error: {e}"),
+            }
+        }
+        // Leaving chat: stop the team (bounded wait), and fold any
+        // remaining team spans into the session's trace.
+        if let Some(team) = &team {
+            team.stop_all("user");
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                team.wait_all_idle(),
+            )
+            .await;
+            if let Some(span) = team.collect_span() {
+                if let Some(trace) = &mut last_trace {
+                    trace.spans.push(span);
+                }
             }
         }
         if let Some(trace) = last_trace {
@@ -1136,6 +1383,30 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     let mut outcome = agent
         .run(&task, messages, Some(&mut writer), &mut events)
         .await?;
+    // Agent teams: the run is not over until the team is — wait
+    // for members (their own budgets bound the wait), then roll
+    // their traces and spend into the lead's record before it is
+    // written or graded, so the exported trace and the eval see
+    // the whole team's work.
+    if let Some(team) = &team {
+        team.wait_all_idle().await;
+        if let Some(span) = team.collect_span() {
+            outcome.trace.spans.push(span);
+        }
+        let entries = team.collect_entries();
+        if !entries.is_empty() {
+            for e in entries {
+                outcome.spend_ledger.record(e);
+            }
+            let (u, c) = outcome.spend_ledger.totals();
+            outcome.usage = u;
+            outcome.cost_usd = c;
+            if c.is_none() {
+                outcome.trace.meta["cost_unknown"] = json!(true);
+            }
+        }
+        outcome.trace.meta["team"] = team.meta_json();
+    }
     let tp = trace_path(&args)?;
     std::fs::write(&tp, outcome.trace.to_json())?;
     print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd);
@@ -2199,6 +2470,16 @@ human_only = [
 # candidates = ["anthropic:claude-sonnet-4-5", "anthropic:claude-haiku-4-5", "openai:gpt-5-mini"]
 # router_budget_per_task = 0.05
 
+# Agent teams: named agents that run concurrently inside a session,
+# with mailboxes (note / ask / follow-up / stop), a shared blackboard
+# (the `context` tool), and a task board. The lead drives them with
+# the `team` tool; in `oah chat`, /agents, /focus <name>, /ask,
+# /board and /teamstop work with the team directly. Off by default.
+# [team]
+# enabled = true
+# max_agents = 8
+# default_agent_budget_tokens = 50000
+
 # Lifecycle hooks: shell commands fired on loop events (run_started,
 # run_finished, pre_tool, post_tool, pre_compaction, budget_warning,
 # budget_stopped, eval_finished, model_switched, skill_loaded). The
@@ -2841,6 +3122,7 @@ async fn main() {
         Command::Skills { action } => match action {
             SkillsAction::List => cmd_skills_list(),
         },
+        Command::Agents { session } => cmd_agents(session),
     };
     match result {
         Ok(code) => std::process::exit(code),
