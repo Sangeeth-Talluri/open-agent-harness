@@ -67,6 +67,9 @@ oah graph check                   # the paper's three invariants
 
 # MCP: serve the built-in tools, or connect a server from oah.toml
 oah mcp serve
+
+# Skills: list the skills this project can load (SKILL.md discovery)
+oah skills list
 ```
 
 No API key handy? Run the scripted end-to-end demo — it drives the real
@@ -128,6 +131,37 @@ each credential comes from (never the secret).
   human-only gate, budgets, and trace spans apply with no second path.
   Discovery fails closed; a broken server warns and is skipped.
   `oah mcp serve` exposes the built-in tools over stdio.
+- **Skills** — a general `SKILL.md` system: skills are directories
+  with a `SKILL.md` (frontmatter `name` + `description`, body =
+  instructions), discovered from `./.oah/skills/`, `./skills/`, and
+  `~/.config/oah/skills/` in that precedence order — the built-in
+  `release-check` skill is discovered by the same mechanism. The
+  system prompt carries only names + one-line descriptions; the
+  `skill` tool loads a body on demand through the same gate and
+  budgets, and each load is a trace span. `[skills]` in `oah.toml`
+  can disable the system or allowlist names. A malformed `SKILL.md`
+  warns and is skipped, never fails a run. `oah skills list` shows
+  what was discovered and where from.
+- **Model routing** — `[models]` in `oah.toml`: a `primary`, an
+  optional `fallback`, and `escalate_after_failures = N`. After N
+  consecutive *provider* errors the loop switches to the fallback
+  for the rest of the run; a critic rejection records a switch that
+  chat applies from the next turn. Switches are recorded in the
+  session, the trace meta, and a per-model spend split in the run
+  summary (unknown prices stay unknown per model). In `oah chat`,
+  `/model <provider>:<model>` switches mid-session. Routing is
+  failure-triggered only — not cost-based — and with no `[models]`
+  section, behaviour is exactly as before.
+- **Lifecycle hooks** — the loop emits ten events (`run_started`,
+  `run_finished`, `pre_tool`, `post_tool`, `pre_compaction`,
+  `budget_warning`, `budget_stopped`, `eval_finished`,
+  `model_switched`, `skill_loaded`), each recorded as a trace span
+  so evals can grade them. `[[hooks]]` entries in `oah.toml` run a
+  shell command per event with the event JSON on stdin; stdout is
+  captured into the span. A failing or slow hook warns and never
+  crashes the run — except a `pre_tool` hook exiting with code 2,
+  which denies that tool call (the model sees the denial, the run
+  continues).
 - **Auto-evals** — `oah run --eval` grades the run's own trace with
   `oae replay` and exits 2 when the eval fails. When OpenAgentEval is
   not installed the verdict is an honest skip, never a fake grade.
@@ -191,6 +225,20 @@ blocking = false
 auto_eval = false
 # oae_path = "/path/to/open-agent-eval"  # or set OAH_OAE_PATH
 
+[skills]
+enabled = true
+allowlist = ["release-check"]   # optional; absent = all discovered
+
+[models]
+primary = "anthropic:claude-sonnet-4-5"
+fallback = "openai:gpt-5"
+escalate_after_failures = 2     # switch after 2 provider errors in a row
+
+[[hooks]]
+event = "pre_tool"
+command = "./scripts/guard.sh"  # exit 2 denies the tool call
+timeout_secs = 5
+
 [[mcp.servers]]
 name = "filesystem"
 command = "npx"
@@ -216,7 +264,12 @@ min_checked = 1
   model has run them yet.
 - **Not a sandbox.** Tools run with your permissions. The human-only
   gate is a policy boundary, not OS isolation — run untrusted tasks in
-  a container or VM.
+  a container or VM. Hooks are your own shell commands and run with
+  your permissions too; the harness only bounds them (timeout, output
+  cap, `pre_tool` deny).
+- **Model routing is failure-triggered only.** It switches on
+  provider errors or a critic rejection — it does not pick models by
+  cost, and subagents do not inherit a mid-run switch.
 - **Compaction is extractive, not an LLM summary** — it cannot
   hallucinate, but it is less rich than a model-written summary.
 - **Bedrock streaming** (Converse event-stream) and **Responses-API
@@ -225,12 +278,12 @@ min_checked = 1
 - **No CI workflow yet**: the maintainer's `gh` token lacks the
   `workflow` scope, so `.github/workflows` cannot be pushed from here —
   the same known blocker as the sister repos. `cargo test` is the gate;
-  146 tests pass locally (115 unit + 31 integration, 1 ignored).
+  173 tests pass locally (142 unit + 31 integration, 1 ignored).
 
 ## Development
 
 ```bash
-cargo test            # 146 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals
+cargo test            # 173 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, routing, hooks
 cargo run --example demo
 ```
 
