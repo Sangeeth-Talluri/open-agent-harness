@@ -2500,10 +2500,30 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         }
         None => None,
     };
-    eprintln!(
-        "[oah] loop {loop_id}: task: {task} | check: {check_desc} | max cycles: {max_cycles} | session: {}",
-        session_path.display()
-    );
+    if ui::err().rich {
+        let lu = ui::err();
+        eprintln!(
+            "{}",
+            lu.rule(Some(&format!("loop {loop_id} · check: {check_desc}")))
+        );
+        eprintln!(
+            "{} {} {}",
+            lu.paint(ui::Role::Faint, "task:"),
+            task,
+            lu.paint(
+                ui::Role::Faint,
+                &format!(
+                    "| max cycles: {max_cycles} | session: {}",
+                    session_path.display()
+                )
+            )
+        );
+    } else {
+        eprintln!(
+            "[oah] loop {loop_id}: task: {task} | check: {check_desc} | max cycles: {max_cycles} | session: {}",
+            session_path.display()
+        );
+    }
 
     let mut cycles: Vec<CycleRecord> = Vec::new();
     // Cycle 1 sees the preflight's red output in the same format
@@ -2522,6 +2542,12 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         if let Some(why) = budget.exhausted() {
             stop = LoopStop::Budget(why);
             break;
+        }
+        if ui::err().rich {
+            eprintln!(
+                "\n{}",
+                ui::err().rule(Some(&format!("cycle {cycle} of {max_cycles}")))
+            );
         }
         let cycle_setup =
             setup_with_budgets(&setup, budget.remaining_tokens(), budget.remaining_cost());
@@ -2836,11 +2862,23 @@ async fn run_swarm_build(
     single_model: bool,
     events: &mut PrintEvents,
 ) -> Result<SwarmBuild> {
-    println!(
-        "[oah orchestrate] swarm: {} worker(s), {} verifier(s)",
-        plan.worker_count(),
-        plan.verifier_count()
-    );
+    let su = ui::out();
+    if su.rich {
+        println!(
+            "{}",
+            su.rule(Some(&format!(
+                "swarm · {} worker(s), {} verifier(s)",
+                plan.worker_count(),
+                plan.verifier_count()
+            )))
+        );
+    } else {
+        println!(
+            "[oah orchestrate] swarm: {} worker(s), {} verifier(s)",
+            plan.worker_count(),
+            plan.verifier_count()
+        );
+    }
     // The coordinator is an executor-phase agent that never runs
     // its own loop — it exists so every worker is a delegated
     // child run with the subagent caps and depth rules, and so
@@ -2870,12 +2908,25 @@ async fn run_swarm_build(
     for t in &plan.tracks {
         if t.human_only {
             human_blocked.insert(t.name.clone());
-            println!(
-                "[oah orchestrate] swarm track '{}': human-only — waiting on a human, no worker spawned",
-                t.name
-            );
+            if su.rich {
+                println!(
+                    "  {} track '{}': {}",
+                    su.mark(ui::Glyph::Blocked, ui::Role::Warn),
+                    t.name,
+                    su.paint(
+                        ui::Role::Warn,
+                        "human-only — waiting on a human, no worker spawned"
+                    )
+                );
+            } else {
+                println!(
+                    "[oah orchestrate] swarm track '{}': human-only — waiting on a human, no worker spawned",
+                    t.name
+                );
+            }
         }
     }
+    let mut wave = 0usize;
     let mut total_usage = Usage::default();
     let mut total_cost: Option<f64> = Some(0.0);
     let mut total_steps = 0usize;
@@ -2893,6 +2944,16 @@ async fn run_swarm_build(
             .collect();
         if ready.is_empty() {
             break;
+        }
+        wave += 1;
+        let wave_started = std::time::Instant::now();
+        if su.rich {
+            let names: Vec<&str> = ready.iter().map(|&i| plan.tracks[i].name.as_str()).collect();
+            println!(
+                "  {} wave {wave}: {}",
+                su.mark(ui::Glyph::Dot, ui::Role::Accent),
+                su.paint(ui::Role::Dim, &names.join(", "))
+            );
         }
         let mut handles = Vec::new();
         for &i in &ready {
@@ -2935,23 +2996,52 @@ async fn run_swarm_build(
                         _ => total_cost = None,
                     }
                     total_steps += o.steps;
-                    println!(
-                        "[oah orchestrate] swarm worker '{}': {} ({} steps)",
-                        track.name,
-                        o.stop.as_str(),
-                        o.steps
-                    );
+                    if su.rich {
+                        let (glyph, role) =
+                            if o.stop == open_agent_harness::agent::AgentStop::Completed {
+                                (ui::Glyph::Check, ui::Role::Success)
+                            } else {
+                                (ui::Glyph::Warn, ui::Role::Warn)
+                            };
+                        println!(
+                            "    {} worker '{}': {} ({} steps) {}",
+                            su.mark(glyph, role),
+                            track.name,
+                            o.stop.as_str(),
+                            o.steps,
+                            su.paint(
+                                ui::Role::Faint,
+                                &format!("· {}", ui::human_duration(wave_started.elapsed()))
+                            )
+                        );
+                    } else {
+                        println!(
+                            "[oah orchestrate] swarm worker '{}': {} ({} steps)",
+                            track.name,
+                            o.stop.as_str(),
+                            o.steps
+                        );
+                    }
                     if o.stop == open_agent_harness::agent::AgentStop::Completed {
                         done.insert(track.name.clone());
                     } else {
                         let blocks = human_only_blocks_in_trace(&o.trace);
                         if !blocks.is_empty() {
                             human_blocked.insert(track.name.clone());
-                            println!(
-                                "[oah orchestrate] swarm worker '{}': blocked on human-only action(s): {}",
-                                track.name,
-                                blocks.join(", ")
-                            );
+                            if su.rich {
+                                println!(
+                                    "    {} worker '{}': blocked on human-only action(s): {}",
+                                    su.mark(ui::Glyph::Blocked, ui::Role::Warn),
+                                    track.name,
+                                    blocks.join(", ")
+                                );
+                            } else {
+                                println!(
+                                    "[oah orchestrate] swarm worker '{}': blocked on human-only action(s): {}",
+                                    track.name,
+                                    blocks.join(", ")
+                                );
+                            }
                         } else {
                             failed.insert(track.name.clone());
                         }
@@ -2971,7 +3061,16 @@ async fn run_swarm_build(
                     }
                 }
                 Err(e) => {
-                    println!("[oah orchestrate] swarm worker '{}': FAILED — {e}", track.name);
+                    if su.rich {
+                        println!(
+                            "    {} worker '{}': {}",
+                            su.mark(ui::Glyph::Cross, ui::Role::Danger),
+                            track.name,
+                            su.paint(ui::Role::Danger, &format!("FAILED — {e}"))
+                        );
+                    } else {
+                        println!("[oah orchestrate] swarm worker '{}': FAILED — {e}", track.name);
+                    }
                     failed.insert(track.name.clone());
                     if stopped.is_none() {
                         stop_detail = format!("worker '{}' failed: {e}", track.name);
@@ -3179,6 +3278,46 @@ async fn run_swarm_build(
     })
 }
 
+/// The orchestrate phase timeline: plan → build → test →
+/// review → ship, with phases before `current` checked, the
+/// current one dotted in accent, and the rest hollow. Used by
+/// the phase-plan print and each phase header (rich mode only).
+fn phase_timeline(u: ui::Ui, current: Option<usize>) -> String {
+    const PHASES: [&str; 5] = ["plan", "build", "test", "review", "ship"];
+    let mut parts: Vec<String> = Vec::new();
+    for (i, name) in PHASES.iter().enumerate() {
+        let cell = match current {
+            Some(c) if i < c => format!(
+                "{} {}",
+                u.mark(ui::Glyph::Check, ui::Role::Success),
+                u.paint(ui::Role::Success, name)
+            ),
+            Some(c) if i == c => format!(
+                "{} {}",
+                u.mark(ui::Glyph::Dot, ui::Role::Accent),
+                u.paint(ui::Role::Accent, name)
+            ),
+            _ => format!(
+                "{} {}",
+                u.mark(ui::Glyph::HollowDot, ui::Role::Faint),
+                u.paint(ui::Role::Faint, name)
+            ),
+        };
+        parts.push(cell);
+    }
+    parts.join(&u.paint(ui::Role::Faint, " ── "))
+}
+
+/// A phase header for orchestrate (rich mode): a rule naming
+/// the phase plus the timeline strip beneath it.
+fn phase_header(u: ui::Ui, idx: usize, name: &str, note: &str) -> String {
+    format!(
+        "{}\n{}",
+        u.rule(Some(&format!("phase {}/5 · {name}{note}", idx + 1))),
+        phase_timeline(u, Some(idx))
+    )
+}
+
 async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     let task = args.task.clone();
 
@@ -3307,23 +3446,82 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     };
 
     // Phase plan.
-    println!("\n[oah orchestrate] phase plan for: {task}");
-    println!("  roles: planner {}/{} · executor {}/{} · verifier {}/{}",
-        roles.planner.provider, roles.planner.model,
-        roles.executor.provider, roles.executor.model,
-        roles.verifier.provider, roles.verifier.model);
-    if let Some(c) = &roles.critic {
-        println!("  critic: {}/{} (reviews the build; a BLOCK stops the run)", c.provider, c.model);
-    }
-    for phase in [Phase::Spec, Phase::Plan, Phase::Build, Phase::Test, Phase::Review, Phase::Ship] {
-        println!("  {:<6} tools: {}", phase.as_str(), ToolPolicy::allowed_tools(phase).join(", "));
+    let ou = ui::out();
+    if ou.rich {
+        let mut rows: Vec<(String, String)> = vec![
+            (
+                "planner".to_string(),
+                format!("{}/{}", roles.planner.provider, roles.planner.model),
+            ),
+            (
+                "executor".to_string(),
+                format!("{}/{}", roles.executor.provider, roles.executor.model),
+            ),
+            (
+                "verifier".to_string(),
+                format!("{}/{}", roles.verifier.provider, roles.verifier.model),
+            ),
+        ];
+        if let Some(c) = &roles.critic {
+            rows.push((
+                "critic".to_string(),
+                format!(
+                    "{}/{} {}",
+                    c.provider,
+                    c.model,
+                    ou.paint(
+                        ui::Role::Faint,
+                        "(reviews the build; a BLOCK stops the run)"
+                    )
+                ),
+            ));
+        }
+        let mut body = ou.kv(&rows);
+        body.push(phase_timeline(ou, None));
+        println!(
+            "\n{}",
+            ou.panel(
+                &format!("orchestrate · {}", ui::truncate(&task, 48)),
+                &body,
+                ui::Role::Accent
+            )
+        );
+        for phase in [Phase::Spec, Phase::Plan, Phase::Build, Phase::Test, Phase::Review, Phase::Ship] {
+            println!(
+                "  {}",
+                ou.paint(
+                    ui::Role::Faint,
+                    &format!(
+                        "{:<6} tools: {}",
+                        phase.as_str(),
+                        ToolPolicy::allowed_tools(phase).join(", ")
+                    )
+                )
+            );
+        }
+    } else {
+        println!("\n[oah orchestrate] phase plan for: {task}");
+        println!("  roles: planner {}/{} · executor {}/{} · verifier {}/{}",
+            roles.planner.provider, roles.planner.model,
+            roles.executor.provider, roles.executor.model,
+            roles.verifier.provider, roles.verifier.model);
+        if let Some(c) = &roles.critic {
+            println!("  critic: {}/{} (reviews the build; a BLOCK stops the run)", c.provider, c.model);
+        }
+        for phase in [Phase::Spec, Phase::Plan, Phase::Build, Phase::Test, Phase::Review, Phase::Ship] {
+            println!("  {:<6} tools: {}", phase.as_str(), ToolPolicy::allowed_tools(phase).join(", "));
+        }
     }
     println!("\n{}", contract.to_markdown());
 
     let mut events = PrintEvents::new();
 
     // 3. Plan phase — planner agent, read-only tools.
-    println!("[oah orchestrate] phase: plan (read-only)");
+    if ui::out().rich {
+        println!("\n{}", phase_header(ui::out(), 0, "plan", " (read-only)"));
+    } else {
+        println!("[oah orchestrate] phase: plan (read-only)");
+    }
     let planner = phase_agent(
         &setup,
         &run_args,
@@ -3421,7 +3619,11 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     // when a swarm plan is in play. Either way the rest of the
     // flow consumes the same products: the build's text, its stop
     // label and step count, and (swarm only) the fan-out record.
-    println!("[oah orchestrate] phase: build");
+    if ui::out().rich {
+        println!("\n{}", phase_header(ui::out(), 1, "build", ""));
+    } else {
+        println!("[oah orchestrate] phase: build");
+    }
     let tp = trace_path(&run_args)?;
     let mut swarm_build: Option<SwarmBuild> = None;
     // Surgical scope (the surgical-changes principle, mechanized): the build's diff
@@ -3467,14 +3669,41 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
                 stop.as_str(),
                 swarm.stop_detail
             );
-            println!("[oah orchestrate] phase report");
-            println!("  plan:    {} ({} steps)", plan_outcome.stop.as_str(), plan_outcome.steps);
-            println!(
-                "  build:   swarm stopped — {}{}",
-                swarm.stop_detail,
-                if swarm.budget_stop { " (budget stop)" } else { "" }
-            );
-            println!("  result:  NOT SHIPPED (build incomplete)");
+            if ui::out().rich {
+                let ou = ui::out();
+                let body = ou.kv(&[
+                    (
+                        "plan".to_string(),
+                        format!(
+                            "{} ({} steps)",
+                            plan_outcome.stop.as_str(),
+                            plan_outcome.steps
+                        ),
+                    ),
+                    (
+                        "build".to_string(),
+                        format!(
+                            "swarm stopped — {}{}",
+                            swarm.stop_detail,
+                            if swarm.budget_stop { " (budget stop)" } else { "" }
+                        ),
+                    ),
+                    (
+                        "result".to_string(),
+                        ou.chip("NOT SHIPPED", ui::Role::Danger),
+                    ),
+                ]);
+                println!("{}", ou.panel("phase report", &body, ui::Role::Danger));
+            } else {
+                println!("[oah orchestrate] phase report");
+                println!("  plan:    {} ({} steps)", plan_outcome.stop.as_str(), plan_outcome.steps);
+                println!(
+                    "  build:   swarm stopped — {}{}",
+                    swarm.stop_detail,
+                    if swarm.budget_stop { " (budget stop)" } else { "" }
+                );
+                println!("  result:  NOT SHIPPED (build incomplete)");
+            }
             return Ok(2);
         }
         let steps = swarm.total_steps;
@@ -3595,7 +3824,11 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     // configured there is no Test evidence: the gate blocks Ship
     // (add [[checks]] to oah.toml to pass it) — except in the
     // scripted-demo mode, where there is nothing real to verify.
-    println!("[oah orchestrate] phase: test");
+    if ui::out().rich {
+        println!("\n{}", phase_header(ui::out(), 2, "test", ""));
+    } else {
+        println!("[oah orchestrate] phase: test");
+    }
     let cwd = run_args
         .cwd
         .clone()
@@ -3624,7 +3857,11 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     // blocks; all PASS passes; anything else is no verdict), and
     // a pinned critic, when set, adds one independent pass over
     // the combined swarm output.
-    println!("[oah orchestrate] phase: review");
+    if ui::out().rich {
+        println!("\n{}", phase_header(ui::out(), 3, "review", ""));
+    } else {
+        println!("[oah orchestrate] phase: review");
+    }
     let (critic_passed, review_stop_label) = if let Some(swarm) = &swarm_build {
         let mut combined = if swarm.verdicts.iter().any(|v| *v == Some(false)) {
             Some(false)
@@ -3720,42 +3957,143 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
 
     // 8. Phase report: walk the gates with the collected evidence.
     let evidence = PhaseEvidence { verify_passed, critic_passed };
-    println!("\n[oah orchestrate] phase report");
-    println!("  plan:    {} ({} steps)", plan_outcome.stop.as_str(), plan_outcome.steps);
-    println!("  build:   {} ({} steps)", build_stop_label, build_steps);
-    println!("  test:    verify_passed={verify_passed}");
-    match &scope_report {
-        Some(scope) => {
-            println!("  scope:   {}", scope.summary());
+    let ou = ui::out();
+    let rich = ou.rich;
+    if rich {
+        let mut rows: Vec<(String, String)> = vec![
+            (
+                "plan".to_string(),
+                format!(
+                    "{} ({} steps)",
+                    plan_outcome.stop.as_str(),
+                    plan_outcome.steps
+                ),
+            ),
+            (
+                "build".to_string(),
+                format!("{} ({} steps)", build_stop_label, build_steps),
+            ),
+            (
+                "test".to_string(),
+                if verify_passed {
+                    ou.chip("checks pass", ui::Role::Success)
+                } else {
+                    ou.chip("checks fail", ui::Role::Danger)
+                },
+            ),
+        ];
+        match &scope_report {
+            Some(scope) => rows.push(("scope".to_string(), scope.summary())),
+            None => rows.push((
+                "scope".to_string(),
+                ou.paint(ui::Role::Faint, "not measured (no ownership declared)"),
+            )),
+        }
+        rows.push((
+            "review".to_string(),
+            format!("{} (critic_passed={:?})", review_stop_label, critic_passed),
+        ));
+        let mut body = ou.kv(&rows);
+        if let Some(scope) = &scope_report {
             for f in &scope.out_of_scope {
-                println!("           out-of-scope: {f}");
+                body.push(format!(
+                    "{} {}",
+                    ou.paint(ui::Role::Danger, "out-of-scope:"),
+                    ou.paint(ui::Role::Danger, f)
+                ));
             }
         }
-        None => println!("  scope:   not measured (no ownership declared)"),
+        body.push(phase_timeline(ou, Some(4)));
+        println!("\n{}", ou.panel("phase report", &body, ui::Role::Accent));
+    } else {
+        println!("\n[oah orchestrate] phase report");
+        println!("  plan:    {} ({} steps)", plan_outcome.stop.as_str(), plan_outcome.steps);
+        println!("  build:   {} ({} steps)", build_stop_label, build_steps);
+        println!("  test:    verify_passed={verify_passed}");
+        match &scope_report {
+            Some(scope) => {
+                println!("  scope:   {}", scope.summary());
+                for f in &scope.out_of_scope {
+                    println!("           out-of-scope: {f}");
+                }
+            }
+            None => println!("  scope:   not measured (no ownership declared)"),
+        }
+        println!("  review:  {} (critic_passed={:?})", review_stop_label, critic_passed);
     }
-    println!("  review:  {} (critic_passed={:?})", review_stop_label, critic_passed);
     let mut current = Phase::Spec;
     let mut shipped = false;
     for next in [Phase::Plan, Phase::Build, Phase::Test, Phase::Review, Phase::Ship] {
         match can_advance(current, next, &evidence) {
             Ok(()) => {
-                println!("  gate {current} -> {next}: pass");
+                if rich {
+                    println!(
+                        "  {} gate {current} {} {next}: {}",
+                        ou.mark(ui::Glyph::Check, ui::Role::Success),
+                        ou.glyph(ui::Glyph::Arrow),
+                        ou.chip("pass", ui::Role::Success)
+                    );
+                } else {
+                    println!("  gate {current} -> {next}: pass");
+                }
                 current = next;
                 if next == Phase::Ship {
                     shipped = true;
                 }
             }
             Err(e) => {
-                println!("  gate {current} -> {next}: BLOCKED — {e}");
+                if rich {
+                    println!(
+                        "  {} gate {current} {} {next}: {} — {e}",
+                        ou.mark(ui::Glyph::Cross, ui::Role::Danger),
+                        ou.glyph(ui::Glyph::Arrow),
+                        ou.chip("BLOCKED", ui::Role::Danger)
+                    );
+                } else {
+                    println!("  gate {current} -> {next}: BLOCKED — {e}");
+                }
                 break;
             }
         }
     }
     if shipped {
-        println!("[oah orchestrate] SHIP: all phase gates pass");
+        if rich {
+            println!(
+                "{}",
+                ou.panel(
+                    "verdict",
+                    &[format!(
+                        "{} {}",
+                        ou.mark(ui::Glyph::Check, ui::Role::Success),
+                        ou.paint(ui::Role::Bold, "SHIP — all phase gates pass")
+                    )],
+                    ui::Role::Success
+                )
+            );
+        } else {
+            println!("[oah orchestrate] SHIP: all phase gates pass");
+        }
         Ok(0)
     } else {
-        eprintln!("[oah orchestrate] NOT SHIPPED: a phase gate blocked the run");
+        if rich {
+            eprintln!(
+                "{}",
+                ou.panel(
+                    "verdict",
+                    &[format!(
+                        "{} {}",
+                        ou.mark(ui::Glyph::Cross, ui::Role::Danger),
+                        ou.paint(
+                            ui::Role::Bold,
+                            "NOT SHIPPED — a phase gate blocked the run"
+                        )
+                    )],
+                    ui::Role::Danger
+                )
+            );
+        } else {
+            eprintln!("[oah orchestrate] NOT SHIPPED: a phase gate blocked the run");
+        }
         Ok(2)
     }
 }
@@ -5547,10 +5885,22 @@ async fn run_grill<'a>(
         )
         .await?;
     let mut tree = parse_tree(topic, &out.final_text)?;
-    eprintln!(
-        "[oah] grill: {} decision(s) mapped for '{topic}'",
-        tree.decisions.len()
-    );
+    let gu = ui::err();
+    if gu.rich {
+        eprintln!(
+            "{}",
+            gu.rule(Some(&format!(
+                "grill · {} decision(s) mapped for '{topic}'",
+                tree.decisions.len()
+            )))
+        );
+    } else {
+        eprintln!(
+            "[oah] grill: {} decision(s) mapped for '{topic}'",
+            tree.decisions.len()
+        );
+    }
+    let mut round_no = 0usize;
     loop {
         // Facts on the frontier are delegated, never asked.
         let facts: Vec<(String, String)> = tree
@@ -5560,7 +5910,15 @@ async fn run_grill<'a>(
             .map(|d| (d.id.clone(), d.question.clone()))
             .collect();
         for (id, question) in &facts {
-            eprintln!("[oah] grill: finding out — {question}");
+            if gu.rich {
+                eprintln!(
+                    "  {} {}",
+                    gu.mark(ui::Glyph::Arrow, ui::Role::Accent),
+                    gu.paint(ui::Role::Dim, &format!("finding out — {question}"))
+                );
+            } else {
+                eprintln!("[oah] grill: finding out — {question}");
+            }
             let mut ev = PrintEvents::new();
             let out = agent
                 .run(
@@ -5574,7 +5932,15 @@ async fn run_grill<'a>(
                 .await?;
             let answer = out.final_text.trim().to_string();
             tree.settle(id, &answer)?;
-            eprintln!("[oah] grill: {question} → {answer}");
+            if gu.rich {
+                eprintln!(
+                    "  {} {question} {} {answer}",
+                    gu.mark(ui::Glyph::Check, ui::Role::Success),
+                    gu.glyph(ui::Glyph::Arrow)
+                );
+            } else {
+                eprintln!("[oah] grill: {question} → {answer}");
+            }
         }
         let round: Vec<(String, String, String)> = tree
             .frontier()
@@ -5585,13 +5951,44 @@ async fn run_grill<'a>(
         if round.is_empty() {
             break;
         }
-        eprintln!("[oah] grill: {} decision(s) on the frontier this round", round.len());
-        for (id, question, recommended) in &round {
-            eprintln!("\n[grill] {question}");
-            if !recommended.is_empty() {
-                eprintln!("[grill] recommended: {recommended}  (Enter accepts)");
+        round_no += 1;
+        if gu.rich {
+            eprintln!(
+                "\n{}",
+                gu.rule(Some(&format!(
+                    "round {round_no} · {} decision(s) on the frontier",
+                    round.len()
+                )))
+            );
+        } else {
+            eprintln!("[oah] grill: {} decision(s) on the frontier this round", round.len());
+        }
+        for (n, (id, question, recommended)) in round.iter().enumerate() {
+            if gu.rich {
+                eprintln!(
+                    "\n{} {}",
+                    gu.paint(ui::Role::Accent, &format!("{}.", n + 1)),
+                    gu.paint(ui::Role::Bold, question)
+                );
+                if !recommended.is_empty() {
+                    eprintln!(
+                        "   {} {} {}",
+                        gu.chip("recommended", ui::Role::Accent),
+                        recommended,
+                        gu.paint(ui::Role::Faint, "(Enter accepts)")
+                    );
+                }
+                eprint!(
+                    "{} ",
+                    gu.paint(ui::Role::Accent, &format!("[grill:{id}] ›"))
+                );
+            } else {
+                eprintln!("\n[grill] {question}");
+                if !recommended.is_empty() {
+                    eprintln!("[grill] recommended: {recommended}  (Enter accepts)");
+                }
+                eprint!("[grill:{id}]> ");
             }
-            eprint!("[grill:{id}]> ");
             let _ = std::io::Write::flush(&mut std::io::stderr());
             let answer = match lines.next() {
                 Some(Ok(l)) => l.trim().to_string(),
@@ -6208,7 +6605,41 @@ async fn run_two_axis_review(
         standards: to_report("Standards", standards_out),
         spec,
     };
-    print!("{}", report.render());
+    let u = ui::out();
+    if u.rich {
+        // Two clearly separated axis panels — reported side by
+        // side, never merged (the axes' whole point).
+        println!(
+            "{}",
+            u.rule(Some("two-axis review · axes reported separately, never merged"))
+        );
+        for axis in [&report.standards, &report.spec] {
+            let (chip, accent) = match &axis.verdict {
+                rev::AxisVerdict::Pass => (u.chip("PASS", ui::Role::Success), ui::Role::Success),
+                rev::AxisVerdict::Block => {
+                    (u.chip("BLOCK", ui::Role::Danger), ui::Role::Danger)
+                }
+                rev::AxisVerdict::NotRun(why) => (
+                    u.chip(&format!("NOT RUN — {why}"), ui::Role::Warn),
+                    ui::Role::Warn,
+                ),
+            };
+            let mut body: Vec<String> = Vec::new();
+            if axis.findings.trim().is_empty() {
+                body.push(u.paint(ui::Role::Faint, "(no findings text)"));
+            } else {
+                for line in axis.findings.lines() {
+                    body.extend(ui::wrap(line, u.width.saturating_sub(6)));
+                }
+            }
+            println!(
+                "{}",
+                u.panel(&format!("{} axis · {}", axis.axis, chip), &body, accent)
+            );
+        }
+    } else {
+        print!("{}", report.render());
+    }
     if let Ok(mut g) = open_agent_harness::graph::Graph::open() {
         let _ = rev::record_in_graph(&mut g, &report, "two-axis review");
     }
