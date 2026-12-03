@@ -23,11 +23,23 @@
 //! text the user wrote, nothing more, and it will sometimes be
 //! wrong. `/model` in chat overrides it, and the override is
 //! recorded as a manual decision.
+//!
+//! **Outcome-fed adjustment** (`decide_with_outcomes`): when the
+//! caller supplies the run-outcome aggregates (`crate::outcomes`),
+//! a candidate's recorded track record may reorder candidates
+//! WITHIN a fit group — never across fit groups, never past the
+//! budget/window filters, never onto the throne alone. A track
+//! record speaks only with at least
+//! `outcomes::MIN_STRONG_OUTCOMES` strong outcomes behind it;
+//! below that the record says "insufficient history" and the
+//! catalogue ranking stands. The evidence for every candidate is
+//! attached to the decision, so the pick stays fully explainable.
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::outcomes::OutcomeBook;
 use crate::pricing;
 use crate::provider::Provider;
 use crate::spec::{self, CapabilityTier};
@@ -221,6 +233,32 @@ pub struct Candidate {
     pub model: String,
 }
 
+/// One candidate's recorded track record for the decision's task
+/// class, attached by `decide_with_outcomes` (never by plain
+/// `decide`, and never when the ledger is empty — a decision made
+/// without history serializes exactly as it always has).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutcomeEvidence {
+    /// Recorded runs of this model on this task class.
+    pub runs: u32,
+    pub strong_successes: u32,
+    pub strong_failures: u32,
+    /// Strong success rate — present only when the evidence
+    /// threshold was met; below it there is no rate to quote.
+    pub success_rate: Option<f64>,
+    /// Provider-error switches in the model's last 10 runs (any
+    /// class): the reliability signal, which is per-model.
+    pub recent_switches: u32,
+    /// Enough recent provider-error switches to demote the model
+    /// below equally-fitting reliable candidates.
+    pub unreliable: bool,
+    /// The threshold was met, so this evidence was allowed to
+    /// move rankings within the fit group.
+    pub applied: bool,
+    /// The evidence, in words (also what `oah route` prints).
+    pub note: String,
+}
+
 /// How one candidate scored for a task class. Every field that the
 /// catalogue cannot answer is `None` and renders as "unknown" —
 /// never as zero.
@@ -244,6 +282,11 @@ pub struct CandidateScore {
     pub eligible: bool,
     /// Why it was filtered out, when it was.
     pub note: Option<String>,
+    /// The candidate's outcome history for this class, when the
+    /// decision was made with an outcome book. Absent (and absent
+    /// from the serialized record) otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<OutcomeEvidence>,
 }
 
 impl CandidateScore {
@@ -264,6 +307,15 @@ impl CandidateScore {
             None => "window unknown".to_string(),
         };
         let mut line = format!("{}/{} — {fit} · {price} · {window}", self.provider, self.model);
+        if let Some(o) = &self.outcome {
+            line.push_str(&format!(" · history: {}", o.note));
+            if o.unreliable {
+                line.push_str(&format!(
+                    " · UNRELIABLE: {} provider-error switches in its last 10 runs",
+                    o.recent_switches
+                ));
+            }
+        }
         if !self.eligible {
             line.push_str(&format!(
                 " · NOT ELIGIBLE{}",
@@ -396,6 +448,7 @@ pub fn score_candidate(
         context_window: caps.and_then(|c| c.context_window),
         eligible: true,
         note,
+        outcome: None,
     }
 }
 
@@ -422,8 +475,9 @@ fn cmp_candidates(
         .then(a.0.cmp(&b.0))
 }
 
-/// Decide which candidate runs a task. Returns `None` only for an
-/// empty pool (a caller bug — setup guarantees a non-empty pool).
+/// Decide which candidate runs a task, from the catalogue alone.
+/// Returns `None` only for an empty pool (a caller bug — setup
+/// guarantees a non-empty pool).
 ///
 /// Order of operations: score everyone; apply the long-context
 /// window filter (only when at least one candidate's window is
@@ -435,6 +489,36 @@ pub fn decide(
     prompt_tokens: u64,
     candidates: &[Candidate],
     budget_per_task: Option<f64>,
+) -> Option<ModelDecision> {
+    decide_impl(task, prompt_tokens, candidates, budget_per_task, None)
+}
+
+/// Decide with the run-outcome ledger applied
+/// (`crate::outcomes`): the catalogue decision, adjusted by
+/// recorded track records under the rules on
+/// [`apply_outcome_history`]. A missing or empty book is exactly
+/// [`decide`] — same pick, same reason, no evidence attached.
+pub fn decide_with_outcomes(
+    task: &str,
+    prompt_tokens: u64,
+    candidates: &[Candidate],
+    budget_per_task: Option<f64>,
+    book: Option<&OutcomeBook>,
+) -> Option<ModelDecision> {
+    match book {
+        Some(book) if !book.is_empty() => {
+            decide_impl(task, prompt_tokens, candidates, budget_per_task, Some(book))
+        }
+        _ => decide_impl(task, prompt_tokens, candidates, budget_per_task, None),
+    }
+}
+
+fn decide_impl(
+    task: &str,
+    prompt_tokens: u64,
+    candidates: &[Candidate],
+    budget_per_task: Option<f64>,
+    book: Option<&OutcomeBook>,
 ) -> Option<ModelDecision> {
     if candidates.is_empty() {
         return None;
@@ -545,7 +629,14 @@ pub fn decide(
     // Rank: eligible candidates first, each group in rank order.
     let mut indexed: Vec<(usize, CandidateScore)> = scores.into_iter().enumerate().collect();
     indexed.sort_by(cmp_candidates);
-    let ranked: Vec<CandidateScore> = indexed.into_iter().map(|(_, s)| s).collect();
+    let mut ranked: Vec<CandidateScore> = indexed.into_iter().map(|(_, s)| s).collect();
+
+    // Outcome history (when a book was supplied): attach the
+    // evidence to every candidate, then let proven track records
+    // reorder WITHIN fit groups. With no book this is skipped
+    // entirely and the decision is the catalogue's alone.
+    let outcome_note = book.map(|book| apply_outcome_history(class, &mut ranked, book));
+
     let winner = ranked.iter().find(|s| s.eligible).cloned()?;
 
     let reason = build_reason(
@@ -554,6 +645,7 @@ pub fn decide(
         &ranked,
         window_note.as_deref(),
         budget_note.as_deref(),
+        outcome_note.as_deref(),
         prompt_tokens,
     );
     Some(ModelDecision {
@@ -567,12 +659,192 @@ pub fn decide(
     })
 }
 
+/// The success rate an unproven candidate is treated as having
+/// when proven and unproven candidates share a fit group: no
+/// evidence is neutral — a proven candidate must beat a coin
+/// flip to outrank an unproven one, and falls below it when its
+/// record is worse than that.
+const NEUTRAL_RATE: f64 = 0.5;
+
+/// Build one candidate's outcome evidence for this class from
+/// the book. The note is the words the decision record (and
+/// `oah route`) shows.
+fn evidence_for(book: &OutcomeBook, class: TaskClass, cand: &CandidateScore) -> OutcomeEvidence {
+    let stats = book.stats_for(&cand.provider, &cand.model, class.as_str());
+    let recent_switches = book.recent_switches(&cand.provider, &cand.model) as u32;
+    let unreliable = book.is_unreliable(&cand.provider, &cand.model);
+    match stats {
+        None => OutcomeEvidence {
+            runs: 0,
+            strong_successes: 0,
+            strong_failures: 0,
+            success_rate: None,
+            recent_switches,
+            unreliable,
+            applied: false,
+            note: format!("no recorded history for {} tasks", class.as_str()),
+        },
+        Some(s) => {
+            let strong = s.strong_outcomes();
+            let applied = s.meets_threshold();
+            let note = if applied {
+                format!(
+                    "track record: {}/{} strong successes ({:.2}) over {} runs",
+                    s.strong_successes,
+                    strong,
+                    s.success_rate().unwrap_or(0.0),
+                    s.runs
+                )
+            } else {
+                format!(
+                    "insufficient history ({} strong outcomes in {} runs)",
+                    strong, s.runs
+                )
+            };
+            OutcomeEvidence {
+                runs: s.runs,
+                strong_successes: s.strong_successes,
+                strong_failures: s.strong_failures,
+                success_rate: if applied { s.success_rate() } else { None },
+                recent_switches,
+                unreliable,
+                applied,
+                note,
+            }
+        }
+    }
+}
+
+/// One candidate's evidence as a sentence for the decision
+/// reason.
+fn evidence_sentence(c: &CandidateScore, class: TaskClass) -> String {
+    match &c.outcome {
+        Some(o) if o.applied => format!(
+            "{}/{} has {}/{} strong successes ({:.2}) on {} tasks",
+            c.provider,
+            c.model,
+            o.strong_successes,
+            o.strong_successes + o.strong_failures,
+            o.success_rate.unwrap_or(0.0),
+            class.as_str()
+        ),
+        Some(o) => format!(
+            "{}/{} has insufficient history ({} strong outcomes)",
+            c.provider,
+            c.model,
+            o.strong_successes + o.strong_failures
+        ),
+        None => format!("{}/{} has no recorded history", c.provider, c.model),
+    }
+}
+
+/// Apply the outcome book to a catalogue-ranked candidate list:
+/// attach evidence to everyone, then reorder ELIGIBLE candidates
+/// within each fit group (equal `fit_rank`; unknown-fit is its
+/// own group, so history can never lift a model across the
+/// known/unknown fit line). Within a group: reliable candidates
+/// first (a model with ≥ `outcomes::UNRELIABLE_SWITCHES`
+/// provider-error switches in its last 10 runs is demoted below
+/// equally-fitting reliable ones), then proven candidates by
+/// strong success rate, with unproven candidates standing at
+/// [`NEUTRAL_RATE`]. The sort is stable, so full ties keep the
+/// catalogue order. Eligibility is never changed — outcomes
+/// cannot filter anyone in or out, rescue an over-budget
+/// candidate, or move the only eligible candidate. Returns the
+/// reason sentence describing what the history did.
+fn apply_outcome_history(
+    class: TaskClass,
+    ranked: &mut Vec<CandidateScore>,
+    book: &OutcomeBook,
+) -> String {
+    for cand in ranked.iter_mut() {
+        cand.outcome = Some(evidence_for(book, class, cand));
+    }
+    let catalogue_winner = ranked.iter().find(|s| s.eligible).cloned();
+    let eligible = ranked.iter().filter(|s| s.eligible).count();
+    if eligible > 1 {
+        // Segments of eligible candidates sharing a fit_rank are
+        // contiguous in the catalogue ranking (eligible first,
+        // then fit known-before-unknown, then fit descending).
+        let mut start = 0;
+        while start < ranked.len() {
+            if !ranked[start].eligible {
+                break;
+            }
+            let fit = ranked[start].fit_rank;
+            let mut end = start + 1;
+            while end < ranked.len() && ranked[end].eligible && ranked[end].fit_rank == fit {
+                end += 1;
+            }
+            if end - start > 1 {
+                ranked[start..end].sort_by(|a, b| {
+                    let (ea, eb) = (a.outcome.as_ref(), b.outcome.as_ref());
+                    let rate = |e: Option<&OutcomeEvidence>| -> f64 {
+                        e.and_then(|e| if e.applied { e.success_rate } else { None })
+                            .unwrap_or(NEUTRAL_RATE)
+                    };
+                    let unreliable =
+                        |e: Option<&OutcomeEvidence>| e.map(|e| e.unreliable).unwrap_or(false);
+                    unreliable(ea)
+                        .cmp(&unreliable(eb))
+                        .then(
+                            rate(eb)
+                                .partial_cmp(&rate(ea))
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                        )
+                });
+            }
+            start = end;
+        }
+    }
+    let winner = ranked.iter().find(|s| s.eligible);
+    match (catalogue_winner, winner) {
+        (Some(old), Some(new))
+            if old.provider != new.provider || old.model != new.model =>
+        {
+            let mut note = format!(
+                "outcome history moved the pick from {}/{} to {}/{}: {}; {}",
+                old.provider,
+                old.model,
+                new.provider,
+                new.model,
+                evidence_sentence(new, class),
+                evidence_sentence(&old, class)
+            );
+            if old.outcome.as_ref().map(|o| o.unreliable).unwrap_or(false)
+                && !new.outcome.as_ref().map(|o| o.unreliable).unwrap_or(false)
+            {
+                note.push_str(&format!(
+                    "; {}/{} was demoted for reliability ({} provider-error switches in its last 10 runs)",
+                    old.provider,
+                    old.model,
+                    old.outcome.as_ref().map(|o| o.recent_switches).unwrap_or(0)
+                ));
+            }
+            note
+        }
+        (_, Some(new)) => match &new.outcome {
+            Some(o) if o.applied => format!(
+                "outcome history confirms the pick: {}",
+                evidence_sentence(new, class)
+            ),
+            Some(o) => format!(
+                "insufficient history ({} strong outcomes) for the pick — ranked on the catalogue alone",
+                o.strong_successes + o.strong_failures
+            ),
+            None => "ranked on the catalogue alone".to_string(),
+        },
+        _ => "ranked on the catalogue alone".to_string(),
+    }
+}
+
 fn build_reason(
     class: TaskClass,
     winner: &CandidateScore,
     ranked: &[CandidateScore],
     window_note: Option<&str>,
     budget_note: Option<&str>,
+    outcome_note: Option<&str>,
     prompt_tokens: u64,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -622,6 +894,9 @@ fn build_reason(
         parts.push(n.to_string());
     }
     if let Some(n) = budget_note {
+        parts.push(n.to_string());
+    }
+    if let Some(n) = outcome_note {
         parts.push(n.to_string());
     }
     parts.join("; ")
@@ -675,6 +950,10 @@ pub fn spawn_decision(provider: &str, model: &str, task_class: TaskClass) -> Mod
 pub struct RouterPool {
     pub candidates: Vec<RouterCandidate>,
     pub budget_per_task: Option<f64>,
+    /// The run-outcome aggregates loaded at setup, when any:
+    /// decisions over this pool are outcome-fed. `None` (tests,
+    /// embedding) is the catalogue alone.
+    pub outcomes: Option<OutcomeBook>,
 }
 
 /// One pool entry: the identity the router scores, plus the built
@@ -864,6 +1143,179 @@ mod tests {
         .unwrap();
         assert_eq!(d.chosen_model, "llama-3.1-8b-instant");
         assert!(d.reason.contains("no candidate has a verified context window"), "{}", d.reason);
+    }
+
+    fn outcome_rec(
+        provider: &str,
+        model: &str,
+        class: &str,
+        eval_passed: Option<bool>,
+        provider_error_switch: bool,
+    ) -> crate::outcomes::OutcomeRecord {
+        crate::outcomes::OutcomeRecord {
+            ts: 100.0,
+            provider: provider.to_string(),
+            model: model.to_string(),
+            task_class: class.to_string(),
+            completed: true,
+            checks_passed: None,
+            checks_failed: None,
+            critic: None,
+            eval_passed,
+            provider_error_switch,
+            stop_reason: "completed".to_string(),
+        }
+    }
+
+    fn book_with(records: Vec<crate::outcomes::OutcomeRecord>) -> OutcomeBook {
+        OutcomeBook::aggregate(&records)
+    }
+
+    fn strong(provider: &str, model: &str, class: &str, passed: bool, n: usize) -> Vec<crate::outcomes::OutcomeRecord> {
+        (0..n).map(|_| outcome_rec(provider, model, class, Some(passed), false)).collect()
+    }
+
+    #[test]
+    fn empty_book_decides_exactly_like_no_book() {
+        let pool = &[
+            cand("anthropic", "claude-sonnet-4-5"),
+            cand("cohere", "command-a"),
+            cand("openai", "gpt-4.1"),
+        ];
+        let plain = decide("draft the weekly update", 4_000, pool, None).unwrap();
+        let with_none =
+            decide_with_outcomes("draft the weekly update", 4_000, pool, None, None).unwrap();
+        let with_empty = decide_with_outcomes(
+            "draft the weekly update",
+            4_000,
+            pool,
+            None,
+            Some(&OutcomeBook::default()),
+        )
+        .unwrap();
+        assert_eq!(plain, with_none);
+        assert_eq!(plain, with_empty);
+        assert!(plain.candidates.iter().all(|c| c.outcome.is_none()));
+    }
+
+    #[test]
+    fn below_threshold_history_changes_nothing() {
+        // Sonnet has 2 strong successes on general tasks — below
+        // the threshold of 3, so the catalogue pick stands.
+        let book = book_with(strong("anthropic", "claude-sonnet-4-5", "general", true, 2));
+        let pool = &[cand("anthropic", "claude-sonnet-4-5"), cand("openai", "gpt-4.1")];
+        let d = decide_with_outcomes("draft the weekly update", 4_000, pool, None, Some(&book))
+            .unwrap();
+        assert_eq!(d.chosen_model, "gpt-4.1", "cheapest in fit still wins: {}", d.reason);
+        let sonnet = d.candidates.iter().find(|c| c.model == "claude-sonnet-4-5").unwrap();
+        let ev = sonnet.outcome.as_ref().unwrap();
+        assert!(!ev.applied);
+        assert_eq!(ev.success_rate, None);
+        assert!(ev.note.contains("insufficient history (2 strong outcomes"), "{}", ev.note);
+        assert!(
+            d.reason.contains("insufficient history (0 strong outcomes)"),
+            "reason: {}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn proven_history_reorders_within_the_fit_group() {
+        // Same fit (all Strong for a general task): today the
+        // cheapest (gpt-4.1) wins. Sonnet is 5/5, gpt-4.1 is 0/5 —
+        // the track record moves the pick to sonnet.
+        let mut records = strong("anthropic", "claude-sonnet-4-5", "general", true, 5);
+        records.extend(strong("openai", "gpt-4.1", "general", false, 5));
+        let book = book_with(records);
+        let pool = &[
+            cand("anthropic", "claude-sonnet-4-5"),
+            cand("cohere", "command-a"),
+            cand("openai", "gpt-4.1"),
+        ];
+        let d = decide_with_outcomes("draft the weekly update", 4_000, pool, None, Some(&book))
+            .unwrap();
+        assert_eq!(d.chosen_model, "claude-sonnet-4-5", "reason: {}", d.reason);
+        assert!(d.reason.contains("outcome history moved the pick"), "reason: {}", d.reason);
+        assert!(d.reason.contains("5/5 strong successes (1.00)"), "reason: {}", d.reason);
+        let winner = &d.candidates[0];
+        let ev = winner.outcome.as_ref().unwrap();
+        assert!(ev.applied);
+        assert_eq!(ev.success_rate, Some(1.0));
+        assert!(winner.summary_line().contains("history: track record"), "{}", winner.summary_line());
+        let loser = d.candidates.iter().find(|c| c.model == "gpt-4.1").unwrap();
+        assert_eq!(loser.outcome.as_ref().unwrap().success_rate, Some(0.0));
+    }
+
+    #[test]
+    fn history_never_crosses_fit_groups() {
+        // Reasoning: opus (frontier fit) is 0/5, haiku (fast fit)
+        // is 5/5. Fit still decides — history only orders WITHIN
+        // a fit group.
+        let mut records = strong("anthropic", "claude-opus-4-5", "reasoning", false, 5);
+        records.extend(strong("anthropic", "claude-haiku-4-5", "reasoning", true, 5));
+        let book = book_with(records);
+        let pool = &[cand("anthropic", "claude-sonnet-4-5"), cand("anthropic", "claude-opus-4-5"), cand("anthropic", "claude-haiku-4-5")];
+        let d = decide_with_outcomes(
+            "Analyze these results and explain why the latency regressed",
+            4_000,
+            pool,
+            None,
+            Some(&book),
+        )
+        .unwrap();
+        assert_eq!(d.chosen_model, "claude-opus-4-5", "reason: {}", d.reason);
+    }
+
+    #[test]
+    fn unknown_fit_is_never_rescued_by_history() {
+        // A perfect record cannot lift an unknown-fit model above
+        // a known-fit one.
+        let book = book_with(strong("custom", "mystery-1", "general", true, 6));
+        let pool = &[cand("custom", "mystery-1"), cand("anthropic", "claude-haiku-4-5")];
+        let d = decide_with_outcomes("draft the weekly update", 4_000, pool, None, Some(&book))
+            .unwrap();
+        assert_eq!(d.chosen_model, "claude-haiku-4-5", "reason: {}", d.reason);
+        let mystery = d.candidates.iter().find(|c| c.model == "mystery-1").unwrap();
+        assert!(mystery.outcome.as_ref().unwrap().applied, "its evidence is real, just outranked on fit");
+    }
+
+    #[test]
+    fn reliability_demotion_within_the_fit_group() {
+        // gpt-4.1 is the cheapest in its fit group but its runs
+        // keep switching away over provider errors (2 in its last
+        // 10, weak-evidence runs — reliability needs no verdicts).
+        let switches: Vec<_> = (0..2)
+            .map(|_| outcome_rec("openai", "gpt-4.1", "general", None, true))
+            .collect();
+        let book = book_with(switches);
+        let pool = &[cand("anthropic", "claude-sonnet-4-5"), cand("openai", "gpt-4.1")];
+        let plain = decide("draft the weekly update", 4_000, pool, None).unwrap();
+        assert_eq!(plain.chosen_model, "gpt-4.1");
+        let d = decide_with_outcomes("draft the weekly update", 4_000, pool, None, Some(&book))
+            .unwrap();
+        assert_eq!(d.chosen_model, "claude-sonnet-4-5", "reason: {}", d.reason);
+        assert!(d.reason.contains("demoted for reliability"), "reason: {}", d.reason);
+        let gpt = d.candidates.iter().find(|c| c.model == "gpt-4.1").unwrap();
+        assert!(gpt.outcome.as_ref().unwrap().unreliable);
+    }
+
+    #[test]
+    fn the_only_candidate_is_never_demoted_away() {
+        let mut records = strong("openai", "gpt-4.1", "general", false, 5);
+        records[0].provider_error_switch = true;
+        records[1].provider_error_switch = true;
+        let book = book_with(records);
+        let pool = &[cand("openai", "gpt-4.1")];
+        let d = decide_with_outcomes("draft the weekly update", 4_000, pool, None, Some(&book))
+            .unwrap();
+        assert_eq!(d.chosen_model, "gpt-4.1");
+        assert!(d.candidates[0].eligible);
+    }
+
+    #[test]
+    fn manual_decision_carries_no_outcome_evidence() {
+        let d = manual_decision("anthropic", "claude-sonnet-4-5", TaskClass::Code);
+        assert!(d.candidates[0].outcome.is_none());
     }
 
     #[test]

@@ -591,11 +591,12 @@ impl Agent {
         } else if let Some(pool) = &self.router {
             if !pool.candidates.is_empty() {
                 let prompt_tokens = crate::types::estimate_tokens(&messages);
-                if let Some(decision) = crate::router::decide(
+                if let Some(decision) = crate::router::decide_with_outcomes(
                     &task_text,
                     prompt_tokens,
                     &pool.specs(),
                     pool.budget_per_task,
+                    pool.outcomes.as_ref(),
                 ) {
                     if let Some(p) =
                         pool.provider_for(&decision.chosen_provider, &decision.chosen_model)
@@ -1539,11 +1540,12 @@ impl Agent {
         if let Some(pool) = &self.router {
             if !pool.candidates.is_empty() {
                 let prompt_tokens = crate::types::estimate_text_tokens(task);
-                if let Some(decision) = crate::router::decide(
+                if let Some(decision) = crate::router::decide_with_outcomes(
                     task,
                     prompt_tokens,
                     &pool.specs(),
                     pool.budget_per_task,
+                    pool.outcomes.as_ref(),
                 ) {
                     if let Some(p) =
                         pool.provider_for(&decision.chosen_provider, &decision.chosen_model)
@@ -1869,11 +1871,12 @@ impl Agent {
         if let Some(pool) = &self.router {
             if !pool.candidates.is_empty() {
                 let prompt_tokens = crate::types::estimate_text_tokens(task);
-                if let Some(decision) = crate::router::decide(
+                if let Some(decision) = crate::router::decide_with_outcomes(
                     task,
                     prompt_tokens,
                     &pool.specs(),
                     pool.budget_per_task,
+                    pool.outcomes.as_ref(),
                 ) {
                     if let Some(p) =
                         pool.provider_for(&decision.chosen_provider, &decision.chosen_model)
@@ -3445,6 +3448,7 @@ mod tests {
                 })
                 .collect(),
             budget_per_task: None,
+            outcomes: None,
         }
     }
 

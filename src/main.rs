@@ -1074,6 +1074,10 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         Some(open_agent_harness::router::RouterPool {
             candidates: pool,
             budget_per_task: m.router_budget_per_task,
+            // Outcome-fed routing: the aggregated run-outcome
+            // ledger, loaded once at setup. An empty book (no
+            // ledger yet) decides exactly as the catalogue alone.
+            outcomes: Some(open_agent_harness::outcomes::OutcomeBook::load_default()),
         })
     } else {
         None
@@ -1470,11 +1474,12 @@ fn prepare_chat_turn(
             Some(open_agent_harness::router::manual_decision(pid, mdl, class));
         return;
     }
-    if let Some(decision) = open_agent_harness::router::decide(
+    if let Some(decision) = open_agent_harness::router::decide_with_outcomes(
         line,
         prompt_tokens,
         &pool.specs(),
         pool.budget_per_task,
+        pool.outcomes.as_ref(),
     ) {
         if let Some(p) = pool.provider_for(&decision.chosen_provider, &decision.chosen_model) {
             agent.provider = p;
@@ -1716,7 +1721,13 @@ fn cmd_route(task: &str) -> Result<i32> {
     let budget = cfg.models.as_ref().and_then(|m| m.router_budget_per_task);
     let prompt_tokens = open_agent_harness::types::estimate_text_tokens(task);
     let classification = router::classify(task, prompt_tokens);
-    let Some(decision) = router::decide(task, prompt_tokens, &candidates, budget) else {
+    // The dry run shows what a real run would decide, outcome
+    // history included (each candidate's line carries its
+    // evidence when the ledger has any).
+    let book = open_agent_harness::outcomes::OutcomeBook::load_default();
+    let Some(decision) =
+        router::decide_with_outcomes(task, prompt_tokens, &candidates, budget, Some(&book))
+    else {
         eprintln!("oah route: no decision (empty pool)");
         return Ok(1);
     };
