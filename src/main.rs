@@ -4391,19 +4391,47 @@ fn cmd_discover(import: bool) -> Result<i32> {
     for w in &report.warnings {
         eprintln!("[oah] discover: {w}");
     }
+    let u = ui::out();
+    let rich = u.rich;
+    // Section header: a rule with a title when rich, the legacy
+    // plain header line when not.
+    let section = |plain: &str, title: &str| {
+        if rich {
+            println!("{}", u.rule(Some(title)));
+        } else {
+            println!("{plain}");
+        }
+    };
+    let dim = |s: &str| u.paint(ui::Role::Faint, s);
 
-    println!("MCP servers found in other tools' configs:");
+    section(
+        "MCP servers found in other tools' configs:",
+        "MCP servers in other tools' configs",
+    );
     if report.servers.is_empty() {
         println!("  (none)");
     }
     let mut current_label: Option<&str> = None;
     for s in &report.servers {
         if current_label != Some(s.source_label.as_str()) {
-            println!("  {}:", s.source_label);
+            if rich {
+                let n = report
+                    .servers
+                    .iter()
+                    .filter(|x| x.source_label == s.source_label)
+                    .count();
+                println!(
+                    "  {} {}",
+                    u.paint(ui::Role::Bold, &s.source_label),
+                    dim(&format!("· {n} server(s)"))
+                );
+            } else {
+                println!("  {}:", s.source_label);
+            }
             current_label = Some(s.source_label.as_str());
         }
-        let transport = if let Some(u) = &s.url {
-            format!("http {u}")
+        let transport = if let Some(url) = &s.url {
+            format!("http {url}")
         } else {
             let mut t = format!("stdio {}", s.command.as_deref().unwrap_or(""));
             if !s.args.is_empty() {
@@ -4412,13 +4440,30 @@ fn cmd_discover(import: bool) -> Result<i32> {
             }
             t
         };
-        println!("    {} — {}", s.name, transport);
+        if rich {
+            println!(
+                "    {} {} {}",
+                u.mark(ui::Glyph::Dot, ui::Role::Accent),
+                s.name,
+                dim(&format!("— {transport}"))
+            );
+        } else {
+            println!("    {} — {}", s.name, transport);
+        }
         if !s.env.is_empty() {
             let names: Vec<&str> = s.env.iter().map(|e| e.key.as_str()).collect();
-            println!("      env (names only): {}", names.join(", "));
+            if rich {
+                println!("      {}", dim(&format!("env (names only): {}", names.join(", "))));
+            } else {
+                println!("      env (names only): {}", names.join(", "));
+            }
         }
         if let Some(b) = &s.bearer_env {
-            println!("      bearer token from env: {b}");
+            if rich {
+                println!("      {}", dim(&format!("bearer <redacted> from env: {b}")));
+            } else {
+                println!("      bearer <redacted> from env: {b}");
+            }
         }
     }
 
@@ -4429,20 +4474,44 @@ fn cmd_discover(import: bool) -> Result<i32> {
     for w in &catalog.warnings {
         eprintln!("[oah] skills: {w}");
     }
-    println!("\nSkills by source root:");
+    section("\nSkills by source root:", "skills by source root");
     if catalog.skills.is_empty() {
         println!("  (none)");
     }
     let mut current_origin: Option<&str> = None;
     for s in &catalog.skills {
         if current_origin != Some(s.origin.label()) {
-            println!("  {}:", s.origin.label());
+            if rich {
+                let n = catalog
+                    .skills
+                    .iter()
+                    .filter(|x| x.origin.label() == s.origin.label())
+                    .count();
+                println!(
+                    "  {} {}",
+                    u.paint(ui::Role::Bold, s.origin.label()),
+                    dim(&format!("· {n} skill(s)"))
+                );
+            } else {
+                println!("  {}:", s.origin.label());
+            }
             current_origin = Some(s.origin.label());
         }
-        println!("    {}", s.name);
+        if rich {
+            println!(
+                "    {} {}",
+                u.mark(ui::Glyph::Dot, ui::Role::Accent),
+                s.name
+            );
+        } else {
+            println!("    {}", s.name);
+        }
     }
 
-    println!("\nInstruction files (first present wins):");
+    section(
+        "\nInstruction files (first present wins):",
+        "instruction files · first present wins",
+    );
     let mut loaded: Option<String> = None;
     for name in discover::INSTRUCTION_FILES {
         let path = cwd.join(name);
@@ -4457,19 +4526,46 @@ fn cmd_discover(import: bool) -> Result<i32> {
         } else {
             String::new()
         };
-        println!(
-            "  {} — {}{}{}",
-            name,
-            if exists { "present" } else { "absent" },
-            if loaded.as_deref() == Some(name) { " (loaded)" } else { "" },
-            size
-        );
+        if rich {
+            let glyph = if exists {
+                u.mark(ui::Glyph::Check, ui::Role::Success)
+            } else {
+                u.mark(ui::Glyph::Cross, ui::Role::Faint)
+            };
+            let state = if exists { "present" } else { "absent" };
+            let loaded_mark = if loaded.as_deref() == Some(name) {
+                format!(" {}", u.chip("loaded", ui::Role::Accent))
+            } else {
+                String::new()
+            };
+            println!("  {glyph} {name} — {state}{loaded_mark}{}", dim(&size));
+        } else {
+            println!(
+                "  {} — {}{}{}",
+                name,
+                if exists { "present" } else { "absent" },
+                if loaded.as_deref() == Some(name) { " (loaded)" } else { "" },
+                size
+            );
+        }
     }
     let hygiene = discover::steering_hygiene(&cwd);
     if !hygiene.is_empty() {
-        println!("\nSteering-file hygiene (advisory — likely no-ops and sediment):");
+        section(
+            "\nSteering-file hygiene (advisory — likely no-ops and sediment):",
+            "steering-file hygiene · advisory",
+        );
         for f in &hygiene {
-            println!("  {}: {}", f.file, f.finding);
+            if rich {
+                println!(
+                    "  {} {}: {}",
+                    u.mark(ui::Glyph::Warn, ui::Role::Warn),
+                    u.paint(ui::Role::Bold, &f.file),
+                    f.finding
+                );
+            } else {
+                println!("  {}: {}", f.file, f.finding);
+            }
         }
     }
     // Lessons flagged for pruning (disposition: prune) surface
@@ -4478,9 +4574,21 @@ fn cmd_discover(import: bool) -> Result<i32> {
     if let Ok(store) = LessonStore::open() {
         let flagged = store.prune_flagged();
         if !flagged.is_empty() {
-            println!("\nLessons flagged for pruning (disposition: prune):");
+            section(
+                "\nLessons flagged for pruning (disposition: prune):",
+                "lessons flagged for pruning",
+            );
             for l in flagged {
-                println!("  [{}] {}", l.id, l.text);
+                if rich {
+                    println!(
+                        "  {} [{}] {}",
+                        u.mark(ui::Glyph::Warn, ui::Role::Warn),
+                        l.id,
+                        l.text
+                    );
+                } else {
+                    println!("  [{}] {}", l.id, l.text);
+                }
             }
         }
     }
@@ -4506,13 +4614,22 @@ fn cmd_discover(import: bool) -> Result<i32> {
         });
     }
     match discover::record_discoveries(&records, "discover") {
-        Ok(n) => println!("\nrecorded {n} discoveries in the Agent Graph"),
+        Ok(n) => {
+            if rich {
+                println!(
+                    "\n{}",
+                    dim(&format!("recorded {n} discoveries in the Agent Graph"))
+                );
+            } else {
+                println!("\nrecorded {n} discoveries in the Agent Graph")
+            }
+        }
         Err(e) => eprintln!("[oah] discover: could not record discoveries in the graph: {e}"),
     }
 
     if import {
         let outcomes = discover::import_servers(&cwd, &report.servers)?;
-        println!("\nImport into ./oah.toml:");
+        section("\nImport into ./oah.toml:", "import into ./oah.toml");
         if outcomes.is_empty() {
             println!("  (nothing found to import)");
         }
@@ -4522,7 +4639,24 @@ fn cmd_discover(import: bool) -> Result<i32> {
                 discover::ImportStatus::Imported => "imported",
                 discover::ImportStatus::SkippedDuplicate => "skipped (already configured)",
             };
-            println!("  {} — {} [{}]", o.name, status, o.source_label);
+            if rich {
+                let chip = match o.status {
+                    discover::ImportStatus::Imported => {
+                        u.chip("imported", ui::Role::Success)
+                    }
+                    discover::ImportStatus::SkippedDuplicate => {
+                        u.chip("skipped", ui::Role::Dim)
+                    }
+                };
+                println!(
+                    "  {} {} {}",
+                    chip,
+                    o.name,
+                    dim(&format!("[{}]", o.source_label))
+                );
+            } else {
+                println!("  {} — {} [{}]", o.name, status, o.source_label);
+            }
             for note in &o.notes {
                 println!("      {note}");
             }
