@@ -601,10 +601,10 @@ fn write_jsonl<T: Serialize>(path: &Path, rows: &[T]) -> Result<()> {
 // Trace signal extraction (deterministic; no model involved)
 // ---------------------------------------------------------------------------
 
-struct CheckObs {
-    key: String,
-    passed: bool,
-    error_line: String,
+pub(crate) struct CheckObs {
+    pub(crate) key: String,
+    pub(crate) passed: bool,
+    pub(crate) error_line: String,
 }
 
 fn first_line(s: &str) -> String {
@@ -616,7 +616,7 @@ fn first_line(s: &str) -> String {
 /// name mentions verify or check; the check's own name comes from
 /// `inputs.check` when the span carries it, as `oah verify`
 /// traces do), plus a loop run's check result from its trace meta.
-fn check_observations(trace: &Trace) -> Vec<CheckObs> {
+pub(crate) fn check_observations(trace: &Trace) -> Vec<CheckObs> {
     fn walk(span: &Span, out: &mut Vec<CheckObs>) {
         let lower = span.name.to_lowercase();
         if (span.kind == "tool" || span.kind == "other")
@@ -661,7 +661,7 @@ fn check_observations(trace: &Trace) -> Vec<CheckObs> {
     out
 }
 
-enum CriticOutcome {
+pub(crate) enum CriticOutcome {
     Block(String),
     Pass,
 }
@@ -670,7 +670,7 @@ enum CriticOutcome {
 /// span (`llm`/`critic`) whose output contains `VERDICT: BLOCK`
 /// (with the reason stated on that line) or `VERDICT: PASS` —
 /// the same markers the agent loop itself reads.
-fn critic_verdict(trace: &Trace) -> Option<CriticOutcome> {
+pub(crate) fn critic_verdict(trace: &Trace) -> Option<CriticOutcome> {
     fn walk(span: &Span) -> Option<CriticOutcome> {
         if span.kind == "llm" && span.name == "critic" {
             let text = match &span.outputs {
@@ -755,7 +755,7 @@ fn gate_denials(trace: &Trace) -> Vec<(String, String)> {
 /// An eval outcome recorded inside the trace itself (the `eval`
 /// span `eval::eval_span` appends), for captures that were not
 /// handed the verdict directly.
-fn eval_outcome_from_trace(trace: &Trace) -> Option<(bool, u32, u32)> {
+pub(crate) fn eval_outcome_from_trace(trace: &Trace) -> Option<(bool, u32, u32)> {
     fn walk(span: &Span) -> Option<(bool, u32, u32)> {
         if span.name == "eval" {
             if let Some(passed) = span.meta.get("passed").and_then(|v| v.as_bool()) {

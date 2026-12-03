@@ -73,6 +73,7 @@ pub mod lessons;
 pub mod looping;
 pub mod memory;
 pub mod orchestrator;
+pub mod outcomes;
 pub mod pricing;
 pub mod provider;
 pub mod providers;
