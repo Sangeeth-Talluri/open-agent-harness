@@ -2255,6 +2255,24 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
             check.output_tail.trim_end()
         );
     }
+    // Gate handoff wizard: a human-only stop whose remainder is
+    // a procedure gets a staged wizard (fixed template; the run
+    // fills only the stages + the resume command).
+    if let LoopStop::HumanOnly(blocks) = &stop {
+        let name = format!("oah-wizard-{loop_id}.sh");
+        match open_agent_harness::wizard::emit_handoff_wizard(
+            blocks,
+            &open_agent_harness::wizard::resume_command(),
+            &cwd,
+            &name,
+        ) {
+            Ok(path) => eprintln!(
+                "[oah] handoff wizard: {} — walk it to do the human stages, then resume",
+                path.display()
+            ),
+            Err(e) => eprintln!("[oah] warning: could not emit handoff wizard: {e}"),
+        }
+    }
     eprintln!(
         "{}",
         render_summary(&loop_id, &check_desc, &cycles, &budget, &stop)
@@ -3148,6 +3166,20 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
         capture_lessons(&build_trace, None);
         if exec_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
+            if !exec_outcome.human_only_blocks.is_empty() {
+                match open_agent_harness::wizard::emit_handoff_wizard(
+                    &exec_outcome.human_only_blocks,
+                    &open_agent_harness::wizard::resume_command(),
+                    &build_cwd,
+                    "oah-wizard-orchestrate.sh",
+                ) {
+                    Ok(path) => eprintln!(
+                        "[oah orchestrate] handoff wizard: {} — walk it to do the human stages, then resume",
+                        path.display()
+                    ),
+                    Err(e) => eprintln!("[oah] warning: could not emit handoff wizard: {e}"),
+                }
+            }
             eprintln!("[oah orchestrate] build phase did not complete (stop: {}); stopping before test", exec_outcome.stop.as_str());
             return Ok(2);
         }
@@ -3157,6 +3189,42 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
             exec_outcome.steps,
         )
     };
+
+    // Swarm handoff wizard: tracks that ended human-blocked (a
+    // declared human-only track, or a worker the gate stopped)
+    // leave a procedure behind — emit the wizard for it.
+    if let Some(swarm) = &swarm_build {
+        let human_blocked: Vec<String> = swarm
+            .trace
+            .meta
+            .get("frontier")
+            .and_then(|f| f.get("human_blocked"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| format!("track '{s}' (see the frontier report)")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !human_blocked.is_empty() {
+            let dir = run_args
+                .cwd
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            match open_agent_harness::wizard::emit_handoff_wizard(
+                &human_blocked,
+                &open_agent_harness::wizard::resume_command(),
+                &dir,
+                "oah-wizard-orchestrate.sh",
+            ) {
+                Ok(path) => eprintln!(
+                    "[oah orchestrate] handoff wizard: {} — walk it to do the human stages, then resume",
+                    path.display()
+                ),
+                Err(e) => eprintln!("[oah] warning: could not emit handoff wizard: {e}"),
+            }
+        }
+    }
 
     // 5. Test phase — honest checks when configured. With no checks
     // configured there is no Test evidence: the gate blocks Ship

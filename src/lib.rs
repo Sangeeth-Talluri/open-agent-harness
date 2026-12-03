@@ -78,6 +78,7 @@ pub mod diagnose;
 pub mod grill;
 pub mod map;
 pub mod review;
+pub mod wizard;
 pub mod skills;
 pub mod spec;
 pub mod surgical;
