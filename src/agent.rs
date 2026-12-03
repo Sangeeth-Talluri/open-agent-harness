@@ -28,10 +28,12 @@ use crate::economics::{
     limit_reached, DelegationEntry, DelegationLog, ProjectedStep, QueryBudget, SpendEntry,
     SpendLedger, StepKind,
 };
+use crate::hooks::HookRunner;
 use crate::memory::{recall_for_task, MemoryStore};
 use crate::orchestrator::Checkpoint;
 use crate::provider::Provider;
 use crate::session::{SessionEvent, SessionWriter};
+use crate::skills::SKILL_TOOL_NAME;
 use crate::tools::{ToolContext, ToolRegistry};
 use crate::trace::{Span, Trace, TraceBuilder};
 use crate::types::*;
@@ -288,6 +290,11 @@ pub struct Agent {
     /// occur, or when the critic rejects the run's work. `None` =
     /// no fallback configured; routing is then inert.
     pub fallback: Option<(Arc<dyn Provider>, String)>,
+    /// Lifecycle event hooks (see `hooks.rs`): the loop emits
+    /// events into the trace and fires the user's configured shell
+    /// hooks for them. An empty runner (the default) still records
+    /// the event spans; it just runs no commands.
+    pub hooks: Arc<HookRunner>,
 }
 
 struct SinkAdapter<'a> {
@@ -319,6 +326,7 @@ impl Agent {
             critic: None,
             depth: 0,
             fallback: None,
+            hooks: Arc::new(HookRunner::default()),
         }
     }
 
@@ -472,6 +480,21 @@ impl Agent {
             }
         }
 
+        // Lifecycle event: the run has started (hooks + trace span).
+        self.emit_event(
+            &mut builder,
+            "run_started",
+            json!({
+                "task": task_text,
+                "provider": self.provider.id(),
+                "model": self.model,
+                "depth": self.depth,
+            }),
+            &mut warnings,
+        );
+        // Set once the run crosses 80% of a known cost budget.
+        let mut budget_warned = false;
+
         loop {
             if steps >= self.config.max_steps {
                 stop = AgentStop::MaxSteps;
@@ -542,6 +565,12 @@ impl Agent {
                             &mut model_switch_events,
                             &mut warnings,
                         );
+                        self.emit_event(
+                            &mut builder,
+                            "model_switched",
+                            switch.to_json(),
+                            &mut warnings,
+                        );
                         active_provider = fb_provider;
                         active_model = fb_model;
                         provider_error_streak = 0;
@@ -570,6 +599,27 @@ impl Agent {
                 resp.cost_usd,
                 latency,
             ));
+            // Lifecycle event: crossing 80% of a *known* cost budget
+            // warns once, before the budget actually stops the run.
+            if !budget_warned {
+                if let (Some(budget), Some(spent)) =
+                    (self.config.cost_budget_usd, ledger.spent_usd())
+                {
+                    if budget > 0.0 && spent >= 0.8 * budget {
+                        budget_warned = true;
+                        self.emit_event(
+                            &mut builder,
+                            "budget_warning",
+                            json!({
+                                "spent_usd": spent,
+                                "budget_usd": budget,
+                                "fraction": spent / budget,
+                            }),
+                            &mut warnings,
+                        );
+                    }
+                }
+            }
             let mut llm_span = Span::new("llm", "chat");
             llm_span.tokens_in = resp.usage.input_tokens;
             llm_span.tokens_out = resp.usage.output_tokens;
@@ -654,7 +704,28 @@ impl Agent {
             for (id, name, input) in &tool_uses {
                 events.tool_call(name, input);
                 let t0 = std::time::Instant::now();
-                let (output, is_error, child_trace) = if name == TASK_TOOL_NAME
+                // Lifecycle event: pre_tool. A pre_tool hook exiting
+                // with code 2 denies this call — the same semantics
+                // as the human-only gate: the model sees a denial
+                // result and the run continues.
+                let pre = self.emit_event(
+                    &mut builder,
+                    "pre_tool",
+                    json!({"tool": name, "input": input}),
+                    &mut warnings,
+                );
+                let (output, is_error, child_trace) = if pre.deny {
+                    (
+                        format!(
+                            "tool call denied by a pre_tool hook: {}",
+                            pre.deny_reason
+                                .clone()
+                                .unwrap_or_else(|| "denied".to_string())
+                        ),
+                        true,
+                        None,
+                    )
+                } else if name == TASK_TOOL_NAME
                     && self.config.enable_subagents
                     && self.depth < self.config.max_subagent_depth
                 {
@@ -724,6 +795,27 @@ impl Agent {
                     let out = self.tools.execute(&self.tool_ctx, name, input).await;
                     (out.content, out.is_error, None)
                 };
+                // Lifecycle events: a successful skill load is its
+                // own event (so hooks and evals can see which skills
+                // a run actually used), then post_tool for the call.
+                if name == SKILL_TOOL_NAME && !is_error {
+                    self.emit_event(
+                        &mut builder,
+                        "skill_loaded",
+                        json!({"name": input.get("name").cloned().unwrap_or(Value::Null)}),
+                        &mut warnings,
+                    );
+                }
+                self.emit_event(
+                    &mut builder,
+                    "post_tool",
+                    json!({
+                        "tool": name,
+                        "is_error": is_error,
+                        "output": output.chars().take(500).collect::<String>(),
+                    }),
+                    &mut warnings,
+                );
                 events.tool_result(name, is_error);
                 if is_error {
                     step_had_error = true;
@@ -805,6 +897,16 @@ impl Agent {
                         checkpoint: checkpoint_from_messages(&messages),
                     });
                 }
+                // Lifecycle event: about to compact the context.
+                self.emit_event(
+                    &mut builder,
+                    "pre_compaction",
+                    json!({
+                        "messages": messages.len(),
+                        "context_tokens": context_tokens,
+                    }),
+                    &mut warnings,
+                );
                 let (compacted, summary, dropped) = compact_messages(
                     &messages,
                     self.config.keep_recent_messages,
@@ -833,6 +935,16 @@ impl Agent {
         // budget, put the event in trace meta so a capped run is
         // distinguishable from one that simply ended.
         if matches!(stop, AgentStop::CostBudget | AgentStop::TokenBudget) {
+            // Lifecycle event: a budget stopped this run.
+            self.emit_event(
+                &mut builder,
+                "budget_stopped",
+                json!({
+                    "stop": stop.as_str(),
+                    "spent_vs_budget": ledger.spent_vs_budget(self.config.cost_budget_usd),
+                }),
+                &mut warnings,
+            );
             if let Some(budget) = self.config.cost_budget_usd {
                 if let Some(event) = limit_reached(task_id, &ledger, budget) {
                     builder.trace.meta["spend_limit"] =
@@ -897,6 +1009,12 @@ impl Agent {
                                         &mut model_switch_events,
                                         &mut warnings,
                                     );
+                                    self.emit_event(
+                                        &mut builder,
+                                        "model_switched",
+                                        switch.to_json(),
+                                        &mut warnings,
+                                    );
                                     model_switched = Some(switch);
                                 }
                             }
@@ -924,6 +1042,19 @@ impl Agent {
         }
         debug_assert_eq!(ledger.totals().0, total_usage);
         debug_assert_eq!(ledger.spent_usd(), total_cost);
+        // Lifecycle event: the run has finished. Emitted before the
+        // trace is sealed so the span is part of the graded record.
+        self.emit_event(
+            &mut builder,
+            "run_finished",
+            json!({
+                "stop": stop.as_str(),
+                "steps": steps,
+                "cost_usd": total_cost,
+                "tokens": total_usage.total(),
+            }),
+            &mut warnings,
+        );
         let cost_unknown = total_cost.is_none();
         let trace = builder.finish(
             stop.trace_status(),
@@ -944,6 +1075,38 @@ impl Agent {
             model_switched,
             messages,
         })
+    }
+
+    /// Emit one lifecycle event (see `hooks.rs`): fire the user's
+    /// hooks for it and append the event span to the trace (kind
+    /// `"other"`, name = the event kind, payload in `inputs`, hook
+    /// stdout in `outputs`), so evals can grade events like any
+    /// other step. Hook warnings join the run's warnings. The hook
+    /// outcome is returned so `pre_tool` can deny a tool call.
+    /// Events are recorded even when no hooks are configured.
+    fn emit_event(
+        &self,
+        builder: &mut TraceBuilder,
+        kind: &str,
+        payload: Value,
+        warnings: &mut Vec<String>,
+    ) -> crate::hooks::HookOutcome {
+        let outcome = self.hooks.fire(kind, &payload);
+        warnings.extend(outcome.warnings.iter().cloned());
+        let mut span = Span::new("other", kind);
+        span.inputs = payload;
+        if !outcome.outputs.is_empty() {
+            span.outputs = json!(outcome
+                .outputs
+                .iter()
+                .map(|o| o.to_json())
+                .collect::<Vec<_>>());
+        }
+        if outcome.deny {
+            span.error = outcome.deny_reason.clone();
+        }
+        builder.push(span);
+        outcome
     }
 
     async fn run_subagent(
@@ -967,6 +1130,7 @@ impl Agent {
             // Subagents stay on the configured models (they do not
             // inherit a mid-run switch); routing applies per run.
             fallback: self.fallback.clone(),
+            hooks: self.hooks.clone(),
         };
         events.notice("subagent spawned");
         // Boxed: the subagent call makes `run` recursive.
@@ -1137,7 +1301,15 @@ mod tests {
         assert_eq!(out.usage.total(), 40);
         assert_eq!(out.cost_usd, Some(0.002));
         // Trace contains one llm span per call and one tool span.
-        let kinds: Vec<&str> = out.trace.spans.iter().map(|s| s.kind.as_str()).collect();
+        // (Lifecycle event spans — run_started, pre_tool, … — are
+        // kind "other" and filtered out of this sequence check.)
+        let kinds: Vec<&str> = out
+            .trace
+            .spans
+            .iter()
+            .map(|s| s.kind.as_str())
+            .filter(|k| *k == "llm" || *k == "tool")
+            .collect();
         assert_eq!(kinds, vec!["llm", "tool", "llm"]);
     }
 
@@ -1431,6 +1603,144 @@ mod tests {
         assert_eq!(switch.reason, "critic_rejected");
         assert_eq!(switch.to_model, "fake-2");
         assert_eq!(out.trace.meta["model_switches"].as_array().unwrap().len(), 1);
+    }
+
+    fn hook_runner(defs: Vec<(&str, &str)>) -> std::sync::Arc<crate::hooks::HookRunner> {
+        std::sync::Arc::new(crate::hooks::HookRunner::new(
+            defs.into_iter()
+                .map(|(event, command)| crate::hooks::HookDef {
+                    event: event.to_string(),
+                    command: command.to_string(),
+                    timeout_secs: 5,
+                })
+                .collect(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn event_spans_are_recorded_even_without_hooks() {
+        let mut agent = agent_with(
+            vec![
+                ScriptStep {
+                    text: Some("working".into()),
+                    tool_calls: vec![ScriptToolCall {
+                        name: "bash".into(),
+                        input: json!({"argv": ["echo", "hi"]}),
+                    }],
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+                ScriptStep {
+                    text: Some("done".into()),
+                    tool_calls: vec![],
+                    input_tokens: 20,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+            ],
+            AgentConfig::default(),
+        );
+        agent.hooks = hook_runner(vec![]); // no hooks: spans only
+        let out = agent
+            .run("ev-1", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        let names: Vec<&str> = out.trace.spans.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names.first().copied(), Some("run_started"));
+        assert_eq!(names.last().copied(), Some("run_finished"));
+        assert!(names.contains(&"pre_tool"), "{names:?}");
+        assert!(names.contains(&"post_tool"), "{names:?}");
+        assert!(out
+            .trace
+            .spans
+            .iter()
+            .filter(|s| s.name == "pre_tool" || s.name == "run_started")
+            .all(|s| s.kind == "other"));
+    }
+
+    #[tokio::test]
+    async fn pre_tool_hook_exit_2_denies_the_call_and_the_run_continues() {
+        let mut agent = agent_with(
+            vec![
+                ScriptStep {
+                    text: Some("working".into()),
+                    tool_calls: vec![ScriptToolCall {
+                        name: "bash".into(),
+                        input: json!({"argv": ["echo", "hi"]}),
+                    }],
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+                ScriptStep {
+                    text: Some("understood, not running it".into()),
+                    tool_calls: vec![],
+                    input_tokens: 20,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+            ],
+            AgentConfig::default(),
+        );
+        agent.hooks = hook_runner(vec![(
+            "pre_tool",
+            "echo 'blocked by policy'; exit 2",
+        )]);
+        let out = agent
+            .run("ev-2", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.final_text, "understood, not running it");
+        // The tool span carries the denial, not the command output.
+        let tool_span = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.kind == "tool")
+            .expect("a tool span exists");
+        let rendered = tool_span.outputs.to_string();
+        assert!(rendered.contains("denied by a pre_tool hook"), "{rendered}");
+        assert!(rendered.contains("blocked by policy"), "{rendered}");
+        // And the pre_tool event span recorded the hook's stdout.
+        let pre_span = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "pre_tool")
+            .expect("a pre_tool event span exists");
+        assert!(pre_span.outputs.to_string().contains("blocked by policy"));
+    }
+
+    #[tokio::test]
+    async fn failing_hooks_warn_but_never_crash_the_run() {
+        let mut agent = agent_with(
+            vec![ScriptStep {
+                text: Some("fine".into()),
+                tool_calls: vec![],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            }],
+            AgentConfig::default(),
+        );
+        agent.hooks = hook_runner(vec![
+            ("run_started", "exit 1"),
+            ("run_finished", "exit 3"),
+        ]);
+        let out = agent
+            .run("ev-3", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.final_text, "fine");
+        assert_eq!(
+            out.warnings.iter().filter(|w| w.contains("hook")).count(),
+            2,
+            "both hook failures surface as warnings: {:?}",
+            out.warnings
+        );
     }
 
     #[test]

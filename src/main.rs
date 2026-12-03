@@ -335,6 +335,8 @@ struct Setup {
     /// Model routing fallback (provider, model) from `[models]`,
     /// built at setup; `None` when unconfigured or unbuildable.
     fallback: Option<(Arc<dyn Provider>, String)>,
+    /// Lifecycle hooks from `[[hooks]]` (empty runner when none).
+    hooks: Arc<open_agent_harness::hooks::HookRunner>,
     eval_config: open_agent_harness::eval::EvalConfig,
 }
 
@@ -598,6 +600,18 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         );
     }
 
+    // Lifecycle hooks ([[hooks]]): validate event names now so a
+    // typo is loud at startup; unknown events are dropped with a
+    // warning, never fatal.
+    let (hook_defs, hook_warnings) = cfg.hook_defs();
+    for w in &hook_warnings {
+        eprintln!("[oah] hooks: {w}");
+    }
+    if !hook_defs.is_empty() {
+        eprintln!("[oah] hooks: {} configured", hook_defs.len());
+    }
+    let hooks = Arc::new(open_agent_harness::hooks::HookRunner::new(hook_defs));
+
     Ok(Setup {
         provider,
         provider_id,
@@ -606,6 +620,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         agent_config,
         critic,
         fallback,
+        hooks,
         eval_config: cfg
             .eval
             .as_ref()
@@ -660,6 +675,7 @@ fn make_agent(setup: &Setup, args: &RunArgs) -> Agent {
     }
     agent.critic = setup.critic.clone();
     agent.fallback = setup.fallback.clone();
+    agent.hooks = setup.hooks.clone();
     agent
 }
 
@@ -897,6 +913,30 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             eval_failed = true;
         }
         outcome.trace.spans.push(eval_span(&verdict));
+        // Lifecycle event: eval_finished. The eval span above is
+        // the grade; this event span (with any hook output) sits
+        // next to it in the trace. The eval never grades either
+        // span: both are appended after grading.
+        let eval_payload = json!({
+            "passed": verdict.passed,
+            "resolved": verdict.resolved,
+            "total": verdict.total,
+            "dollars_per_resolved": verdict.dollars_per_resolved,
+        });
+        let eval_event = setup.hooks.fire("eval_finished", &eval_payload);
+        for w in &eval_event.warnings {
+            eprintln!("[oah] warning: {w}");
+        }
+        let mut event_span = Span::new("other", "eval_finished");
+        event_span.inputs = eval_payload;
+        if !eval_event.outputs.is_empty() {
+            event_span.outputs = json!(eval_event
+                .outputs
+                .iter()
+                .map(|o| o.to_json())
+                .collect::<Vec<_>>());
+        }
+        outcome.trace.spans.push(event_span);
         std::fs::write(&tp, outcome.trace.to_json())?;
     }
     Ok(if eval_failed {
@@ -992,6 +1032,7 @@ fn phase_agent(
             bash_timeout_secs: 120,
         };
     }
+    agent.hooks = setup.hooks.clone();
     agent
 }
 
@@ -1289,6 +1330,17 @@ human_only = [
 # primary = "anthropic:claude-sonnet-4-5"
 # fallback = "openai:gpt-5"
 # escalate_after_failures = 2
+
+# Lifecycle hooks: shell commands fired on loop events (run_started,
+# run_finished, pre_tool, post_tool, pre_compaction, budget_warning,
+# budget_stopped, eval_finished, model_switched, skill_loaded). The
+# event arrives as JSON on stdin; stdout is captured into the trace.
+# A failing or slow hook never crashes the run — except a pre_tool
+# hook exiting with code 2, which denies that tool call.
+# [[hooks]]
+# event = "pre_tool"
+# command = "./scripts/guard.sh"
+# timeout_secs = 5
 
 # One MCP server slot (commented out — no MCP server is picked yet;
 # see docs/ORCHESTRATOR.md, section "MCP (stub)").

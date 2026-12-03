@@ -256,6 +256,9 @@ pub struct SkillTool {
     skills: Vec<Skill>,
 }
 
+/// The registry name of the skill-loading tool.
+pub const SKILL_TOOL_NAME: &str = "skill";
+
 impl SkillTool {
     pub fn new(skills: Vec<Skill>) -> Self {
         SkillTool { skills }
@@ -270,7 +273,7 @@ impl SkillTool {
 impl Tool for SkillTool {
     fn def(&self) -> ToolDef {
         ToolDef {
-            name: "skill".to_string(),
+            name: SKILL_TOOL_NAME.to_string(),
             description: "Load the full instructions of a skill by name. The available skills are listed in the system prompt; call this before following one. Returns the skill's SKILL.md body.".to_string(),
             input_schema: json!({
                 "type": "object",

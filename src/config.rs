@@ -35,6 +35,10 @@ pub struct Config {
     pub eval: Option<EvalSection>,
     pub skills: Option<SkillsSection>,
     pub models: Option<ModelsSection>,
+    /// User hooks (`[[hooks]]` entries): shell commands fired on
+    /// lifecycle events. See `hooks.rs`.
+    #[serde(default)]
+    pub hooks: Vec<HookSection>,
     pub azure: Option<AzureSection>,
     #[serde(default)]
     pub checks: Vec<CheckDef>,
@@ -66,6 +70,46 @@ pub struct CriticSection {
     pub blocking: bool,
     #[serde(default)]
     pub allow_same_family: bool,
+}
+
+/// One `[[hooks]]` entry: run `command` when `event` fires.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookSection {
+    /// Lifecycle event name (see `hooks::EVENT_NAMES`).
+    pub event: String,
+    /// Shell command, run via `bash -c`, event JSON on stdin.
+    pub command: String,
+    /// Kill the hook after this many seconds (default 10). A
+    /// timed-out hook warns; it never fails the run.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl Config {
+    /// The configured hooks as runtime defs, plus warnings for
+    /// entries naming an unknown event (those are dropped — a typo
+    /// must not silently install a hook that never fires, and must
+    /// not fail the run either).
+    pub fn hook_defs(&self) -> (Vec<crate::hooks::HookDef>, Vec<String>) {
+        let mut defs = Vec::new();
+        let mut warnings = Vec::new();
+        for h in &self.hooks {
+            if !crate::hooks::EVENT_NAMES.contains(&h.event.as_str()) {
+                warnings.push(format!(
+                    "[[hooks]] entry for unknown event '{}' ignored (known events: {})",
+                    h.event,
+                    crate::hooks::EVENT_NAMES.join(", ")
+                ));
+                continue;
+            }
+            defs.push(crate::hooks::HookDef {
+                event: h.event.clone(),
+                command: h.command.clone(),
+                timeout_secs: h.timeout_secs.unwrap_or(crate::hooks::DEFAULT_TIMEOUT_SECS),
+            });
+        }
+        (defs, warnings)
+    }
 }
 
 /// Model adaptability: primary / fallback routing (`[models]`).
@@ -237,6 +281,25 @@ command = "server-fs"
         assert_eq!(srv.timeout_secs, 30);
         let empty: Config = toml::from_str("").unwrap();
         assert!(empty.mcp.servers.is_empty());
+    }
+
+    #[test]
+    fn hooks_section_parses_and_validates_event_names() {
+        let cfg: Config = toml::from_str(
+            "[[hooks]]\nevent = \"pre_tool\"\ncommand = \"./guard.sh\"\n\n[[hooks]]\nevent = \"run_finished\"\ncommand = \"echo done\"\ntimeout_secs = 3\n\n[[hooks]]\nevent = \"bogus_event\"\ncommand = \"echo never\"\n",
+        )
+        .unwrap();
+        let (defs, warnings) = cfg.hook_defs();
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0].event, "pre_tool");
+        assert_eq!(defs[0].timeout_secs, crate::hooks::DEFAULT_TIMEOUT_SECS);
+        assert_eq!(defs[1].timeout_secs, 3);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("bogus_event"));
+        // No hooks configured: empty, no warnings.
+        let cfg: Config = toml::from_str("").unwrap();
+        let (defs, warnings) = cfg.hook_defs();
+        assert!(defs.is_empty() && warnings.is_empty());
     }
 
     #[test]

@@ -27,6 +27,8 @@
 //! - [`verify`] — honest checks, canary self-test, revert test.
 //! - [`skills`] — the general skills system: `SKILL.md` discovery,
 //!   the cheap system-prompt listing, the on-demand `skill` tool.
+//! - [`hooks`] — lifecycle events + user shell hooks: every event
+//!   lands in the trace; `pre_tool` exit 2 denies a tool call.
 //! - [`config`] — `oah.toml`.
 //! - [`eval`] — auto-evals: grade a run's trace with OpenAgentEval.
 //! - [`pricing`] — the model price table (unknown stays unknown).
@@ -42,6 +44,7 @@ pub mod config;
 pub mod economics;
 pub mod eval;
 pub mod graph;
+pub mod hooks;
 pub mod memory;
 pub mod orchestrator;
 pub mod pricing;
