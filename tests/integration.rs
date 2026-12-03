@@ -10,22 +10,36 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Handler = Arc<dyn Fn(&str, &str, &str) -> (String, String) + Send + Sync>;
+type FullHandler = Arc<dyn Fn(&str, &str, &str) -> (u16, String, String) + Send + Sync>;
 
 struct MockServer {
     base_url: String,
     requests: Arc<Mutex<Vec<(String, String, String)>>>, // method, path, body
     content_types: Arc<Mutex<Vec<String>>>,              // Content-Type per request
+    headers: Arc<Mutex<Vec<String>>>,                    // raw header block per request
 }
 
 /// Start a mock server. The handler receives (method, path, body) and
-/// returns (content_type, response_body).
+/// returns (content_type, response_body); the response is always 200.
 async fn mock_server(handler: Handler) -> MockServer {
+    mock_server_full(Arc::new(move |m, p, b| {
+        let (content_type, body) = handler(m, p, b);
+        (200, content_type, body)
+    }))
+    .await
+}
+
+/// Start a mock server whose handler also picks the response status:
+/// it returns (status, content_type, response_body).
+async fn mock_server_full(handler: FullHandler) -> MockServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let reqs = requests.clone();
     let content_types: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let ctypes = content_types.clone();
+    let headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hdrs = headers.clone();
     tokio::spawn(async move {
         loop {
             let (mut socket, _) = match listener.accept().await {
@@ -35,6 +49,7 @@ async fn mock_server(handler: Handler) -> MockServer {
             let handler = handler.clone();
             let reqs = reqs.clone();
             let ctypes = ctypes.clone();
+            let hdrs = hdrs.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -77,6 +92,7 @@ async fn mock_server(handler: Handler) -> MockServer {
                 body.truncate(content_length);
                 let body_text = String::from_utf8_lossy(&body).to_string();
                 reqs.lock().unwrap().push((method.clone(), path.clone(), body_text.clone()));
+                hdrs.lock().unwrap().push(header_text.clone());
                 let req_content_type = header_text
                     .lines()
                     .find_map(|l| {
@@ -89,9 +105,9 @@ async fn mock_server(handler: Handler) -> MockServer {
                     })
                     .unwrap_or_default();
                 ctypes.lock().unwrap().push(req_content_type);
-                let (content_type, resp_body) = handler(&method, &path, &body_text);
+                let (status, content_type, resp_body) = handler(&method, &path, &body_text);
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     resp_body.len(),
                     resp_body
                 );
@@ -104,7 +120,20 @@ async fn mock_server(handler: Handler) -> MockServer {
         base_url: format!("http://{addr}"),
         requests,
         content_types,
+        headers,
     }
+}
+
+/// Case-insensitive header lookup in a recorded raw header block.
+fn header_value(block: &str, name: &str) -> Option<String> {
+    block.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    })
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -114,6 +143,13 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn resolved_key() -> Resolved {
     Resolved {
         credentials: ResolvedCredentials::ApiKey("sk-fake-test".to_string()),
+        source: Source::Env("TEST".to_string()),
+    }
+}
+
+fn resolved_oauth() -> Resolved {
+    Resolved {
+        credentials: ResolvedCredentials::BearerToken("sk-ant-oat-test".to_string()),
         source: Source::Env("TEST".to_string()),
     }
 }
@@ -156,6 +192,164 @@ async fn anthropic_adapter_roundtrip() {
     assert_eq!(resp.usage.cache_read_tokens, 40);
     assert!(resp.cost_usd.is_some(), "known model must have a cost");
     assert_eq!(resp.stop_reason, StopReason::ToolUse);
+}
+
+fn ok_message_handler() -> Handler {
+    Arc::new(|_m, _path, _body| {
+        (
+            "application/json".to_string(),
+            json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "hi there"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 3}
+            })
+            .to_string(),
+        )
+    })
+}
+
+/// The Claude Code OAuth contract, asserted on the wire for both the
+/// plain and the streaming call: Bearer auth, both beta flags, a
+/// claude-cli user-agent, and the system prompt as an array whose
+/// first block is exactly the identity string.
+#[tokio::test]
+async fn anthropic_oauth_request_follows_claude_code_contract() {
+    let server = mock_server(ok_message_handler()).await;
+    let provider = build_provider("anthropic", &cfg(&server.base_url), &resolved_oauth()).unwrap();
+    let mut req = ChatRequest::new("claude-sonnet-4-5", vec![Message::user_text("hello")]);
+    req.system = Some("You are oah, a coding harness.".to_string());
+    let resp = provider.chat(&req).await.unwrap();
+    assert_eq!(resp.message.text(), "hi there");
+    // The streaming call must carry the same shape.
+    struct Collect(Vec<String>);
+    #[async_trait::async_trait]
+    impl StreamSink for Collect {
+        async fn on_event(&mut self, event: StreamEvent) {
+            if let StreamEvent::TextDelta(t) = event {
+                self.0.push(t);
+            }
+        }
+    }
+    let mut sink = Collect(Vec::new());
+    let _ = provider.chat_stream(&req, &mut sink).await.unwrap();
+
+    let headers = server.headers.lock().unwrap();
+    assert_eq!(headers.len(), 2, "one plain + one streaming request");
+    // The expected Authorization value, derived from the credential
+    // under test rather than a second copy of the token string.
+    let expected_auth = match &resolved_oauth().credentials {
+        ResolvedCredentials::BearerToken(t) => format!("Bearer {t}"),
+        _ => unreachable!("resolved_oauth is a bearer credential"),
+    };
+    for block in headers.iter() {
+        assert_eq!(
+            header_value(block, "authorization"),
+            Some(expected_auth.clone()),
+            "headers: {block}"
+        );
+        assert_eq!(
+            header_value(block, "anthropic-beta").as_deref(),
+            Some("claude-code-20250219,oauth-2025-04-20"),
+            "headers: {block}"
+        );
+        let ua = header_value(block, "user-agent").expect("OAuth sends a user-agent");
+        assert!(ua.starts_with("claude-cli/"), "user-agent: {ua}");
+        assert_eq!(header_value(block, "x-app").as_deref(), Some("cli"));
+        assert!(header_value(block, "x-api-key").is_none(), "headers: {block}");
+    }
+    let requests = server.requests.lock().unwrap();
+    for (_, path, body) in requests.iter() {
+        assert!(path.starts_with("/v1/messages"), "path: {path}");
+        assert!(path.contains("beta=true"), "path: {path}");
+        let v: Value = serde_json::from_str(body).unwrap();
+        let system = v["system"]
+            .as_array()
+            .expect("OAuth system must be an array of blocks");
+        assert_eq!(system.len(), 2, "body: {body}");
+        assert_eq!(system[0]["type"], "text");
+        assert_eq!(
+            system[0]["text"],
+            "You are Claude Code, Anthropic's official CLI for Claude."
+        );
+        assert_eq!(system[1]["text"], "You are oah, a coding harness.");
+    }
+}
+
+/// With no harness system prompt, an OAuth request still sends the
+/// identity block — alone. (No system at all is a 400 on this path.)
+#[tokio::test]
+async fn anthropic_oauth_request_without_system_sends_identity_only() {
+    let server = mock_server(ok_message_handler()).await;
+    let provider = build_provider("anthropic", &cfg(&server.base_url), &resolved_oauth()).unwrap();
+    let req = ChatRequest::new("claude-sonnet-4-5", vec![Message::user_text("hello")]);
+    provider.chat(&req).await.unwrap();
+    let requests = server.requests.lock().unwrap();
+    let v: Value = serde_json::from_str(&requests[0].2).unwrap();
+    let system = v["system"].as_array().expect("OAuth system must be an array");
+    assert_eq!(system.len(), 1);
+    assert_eq!(
+        system[0]["text"],
+        "You are Claude Code, Anthropic's official CLI for Claude."
+    );
+}
+
+/// The API-key path must NOT pick up any of the OAuth shaping:
+/// x-api-key auth, no beta flags, no claude-cli identity, and the
+/// system prompt stays a plain string.
+#[tokio::test]
+async fn anthropic_api_key_request_shape_unchanged() {
+    let server = mock_server(ok_message_handler()).await;
+    let provider = build_provider("anthropic", &cfg(&server.base_url), &resolved_key()).unwrap();
+    let mut req = ChatRequest::new("claude-sonnet-4-5", vec![Message::user_text("hello")]);
+    req.system = Some("You are oah, a coding harness.".to_string());
+    provider.chat(&req).await.unwrap();
+
+    let headers = server.headers.lock().unwrap();
+    let block = &headers[0];
+    assert_eq!(
+        header_value(block, "x-api-key").as_deref(),
+        Some("sk-fake-test")
+    );
+    assert!(header_value(block, "authorization").is_none(), "headers: {block}");
+    assert!(
+        header_value(block, "anthropic-beta").is_none(),
+        "headers: {block}"
+    );
+    if let Some(ua) = header_value(block, "user-agent") {
+        assert!(!ua.starts_with("claude-cli/"), "user-agent: {ua}");
+    }
+    let requests = server.requests.lock().unwrap();
+    let (_, path, body) = &requests[0];
+    assert_eq!(path, "/v1/messages");
+    let v: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["system"], "You are oah, a coding harness.");
+}
+
+/// A rejected Messages call must surface the status and the API's own
+/// error body — this text is what a provider_error stop now prints.
+#[tokio::test]
+async fn anthropic_error_surfaces_status_and_body() {
+    let handler: FullHandler = Arc::new(|_m, _p, _b| {
+        (
+            400,
+            "application/json".to_string(),
+            json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": "system prefix missing"}
+            })
+            .to_string(),
+        )
+    });
+    let server = mock_server_full(handler).await;
+    let provider = build_provider("anthropic", &cfg(&server.base_url), &resolved_oauth()).unwrap();
+    let req = ChatRequest::new("claude-sonnet-4-5", vec![Message::user_text("hello")]);
+    let err = provider.chat(&req).await.unwrap_err();
+    let text = format!("{err}");
+    assert!(text.contains("Anthropic API returned 400"), "error: {text}");
+    assert!(text.contains("system prefix missing"), "error: {text}");
 }
 
 #[tokio::test]
@@ -808,3 +1002,4 @@ async fn responses_streaming_matches_non_streaming() {
     assert_eq!(resp.usage, plain.usage);
     assert_eq!(resp.stop_reason, plain.stop_reason);
 }
+

@@ -1,6 +1,9 @@
 //! Anthropic Messages API adapter (native). Also the wire format
 //! used for OAuth (Claude subscription) tokens: those go in as a
-//! Bearer token plus the OAuth beta header.
+//! Bearer token, and the request must follow the Claude Code OAuth
+//! contract (identity system block, beta flags, client identity
+//! headers) or the Messages API rejects it — see `OAUTH_SYSTEM_IDENTITY`
+//! and docs/AUTH.md. API-key requests keep the plain API shape.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -10,6 +13,26 @@ use crate::auth::ResolvedCredentials;
 use crate::pricing;
 use crate::provider::Provider;
 use crate::types::*;
+
+/// The identity block Anthropic requires for subscription OAuth
+/// requests: the system prompt must be an array of text blocks whose
+/// first block is exactly this string. A plain-string system prompt —
+/// or this text merely concatenated into one — is rejected on
+/// Sonnet/Opus (429), as is a missing system prompt (400). This is the
+/// Claude Code request contract, reverse-engineered and documented by
+/// multiple independent implementations (see docs/AUTH.md).
+pub const OAUTH_SYSTEM_IDENTITY: &str =
+    "You are Claude Code, Anthropic's official CLI for Claude.";
+
+/// Beta flags for OAuth requests: the OAuth flag plus the Claude Code
+/// client flag. Sending only `oauth-2025-04-20` is not enough — the
+/// missing `claude-code-20250219` gets non-Haiku models rejected.
+const OAUTH_BETA_FLAGS: &str = "claude-code-20250219,oauth-2025-04-20";
+
+/// Claude Code-style client identity for OAuth requests. The version
+/// names a recent Claude Code release: Anthropic refuses newer models
+/// to older clients, so raise it when a model starts 400ing on it.
+const OAUTH_USER_AGENT: &str = "claude-cli/2.1.316 (external, cli)";
 
 pub struct AnthropicProvider {
     pub id: String,
@@ -104,6 +127,13 @@ pub fn from_wire_message(v: &Value) -> (Message, Usage, StopReason) {
 }
 
 impl AnthropicProvider {
+    /// True when calling with a subscription OAuth token (Bearer), as
+    /// opposed to an API key. Only the OAuth path gets the Claude Code
+    /// request contract; the API-key shape is unchanged.
+    fn is_oauth(&self) -> bool {
+        matches!(self.credentials, ResolvedCredentials::BearerToken(_))
+    }
+
     fn request_body(&self, req: &ChatRequest, stream: bool) -> Value {
         let mut body = json!({
             "model": req.model,
@@ -121,7 +151,18 @@ impl AnthropicProvider {
                     .map(|m| m.text())
             })
             .filter(|s| !s.is_empty());
-        if let Some(sys) = system {
+        if self.is_oauth() {
+            // OAuth contract: system is an ARRAY of text blocks, the
+            // first exactly the Claude Code identity, the harness's own
+            // prompt as the second block when it has one. The identity
+            // block is sent even with no harness prompt — an OAuth
+            // request with no system at all is rejected too.
+            let mut blocks = vec![json!({"type": "text", "text": OAUTH_SYSTEM_IDENTITY})];
+            if let Some(sys) = system {
+                blocks.push(json!({"type": "text", "text": sys}));
+            }
+            body["system"] = Value::Array(blocks);
+        } else if let Some(sys) = system {
             body["system"] = json!(sys);
         }
         if let Some(t) = req.temperature {
@@ -145,7 +186,12 @@ impl AnthropicProvider {
     }
 
     fn build_request(&self, req: &ChatRequest, stream: bool) -> reqwest::RequestBuilder {
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        let mut url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        if self.is_oauth() {
+            // The Anthropic SDK appends ?beta=true when it sends an
+            // OAuth (authToken) request; mirror the canonical shape.
+            url.push_str("?beta=true");
+        }
         let mut b = self
             .client
             .post(&url)
@@ -158,7 +204,9 @@ impl AnthropicProvider {
             ResolvedCredentials::BearerToken(token) => {
                 b = b
                     .bearer_auth(token)
-                    .header("anthropic-beta", "oauth-2025-04-20");
+                    .header("anthropic-beta", OAUTH_BETA_FLAGS)
+                    .header("user-agent", OAUTH_USER_AGENT)
+                    .header("x-app", "cli");
             }
             _ => {}
         }

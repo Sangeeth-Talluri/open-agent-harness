@@ -80,8 +80,19 @@ providers' public first-party CLI client IDs (the same ones their own
 CLIs use), which is exactly what PKCE is designed for.
 
 - **Anthropic**: authorize at `claude.ai/oauth/authorize`, token exchange
-  at `console.anthropic.com/v1/oauth/token`. Tokens are sent as a Bearer
-  token with the `oauth-2025-04-20` beta header. The `openai-codex`
+  at `console.anthropic.com/v1/oauth/token`. API calls with the token
+  follow the Claude Code OAuth request contract (reverse-engineered from
+  Claude Code and verified by several independent implementations):
+  the token as an `Authorization` Bearer header, `anthropic-beta:
+  claude-code-20250219,oauth-2025-04-20`, a `claude-cli/<version>`
+  user-agent with `x-app: cli`, `?beta=true` on the Messages URL, and
+  the system prompt as an array of text blocks whose first block is
+  exactly `You are Claude Code, Anthropic's official CLI for Claude.`
+  (oah's own system prompt follows as the second block). Without that
+  shape the Messages API rejects OAuth calls — a plain-string system
+  prompt gets Sonnet/Opus rejected (429), and no system prompt at all
+  is a 400. API-key requests are unaffected: `x-api-key`, string system
+  prompt, no extra headers. The `openai-codex`
   provider targets the Codex backend (`chatgpt.com/backend-api/codex`,
   Responses API); the ChatGPT account id from the id_token is stored and
   sent as the `chatgpt-account-id` header.
