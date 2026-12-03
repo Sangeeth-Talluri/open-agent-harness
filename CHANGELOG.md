@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1 — 2026-12-03
+
+- **Fix: Anthropic OAuth login exchange.** The token exchange now
+  sends the `state` half of the pasted `code#state` string back to
+  Anthropic, as the flow requires, and posts the exchange (and the
+  token refresh) as JSON — the console token endpoint rejects
+  form-encoded bodies with `400 invalid_request_error`
+  ("Invalid request format"). Paste the login code whole; a code from
+  an earlier login attempt is now rejected locally with a clear
+  message instead of a cryptic server error. Codex and Google
+  exchanges are unchanged.
+
 ## 0.2.0 — 2026-12-03
 
 - **Agent Teams** (`[team]`, off by default): named agents with their own
