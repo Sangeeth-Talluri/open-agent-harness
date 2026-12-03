@@ -1,7 +1,8 @@
 //! `oah` — the OpenAgentHarness CLI.
 //!
 //! Commands: run, chat, auth (login/status/list/logout/set-key),
-//! doctor, verify, models, orchestrate, init.
+//! doctor, verify, models, orchestrate, init, memory, graph,
+//! skills list, mcp serve.
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
@@ -26,6 +27,7 @@ use open_agent_harness::auth::{
 use open_agent_harness::provider::{build_provider, Provider, ProviderConfig};
 use open_agent_harness::providers::fake::FakeProvider;
 use open_agent_harness::session::{self, SessionWriter};
+use open_agent_harness::skills::{SkillCatalog, SkillTool};
 use open_agent_harness::spec;
 use open_agent_harness::tools::{
     mcp::McpClient, AllowGate, Approval, ApprovalGate, DenyGate, ToolContext, ToolRegistry,
@@ -93,6 +95,18 @@ enum Command {
         #[command(subcommand)]
         action: McpAction,
     },
+    /// Skills: list the skills discovered for this project.
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
+}
+
+/// Subcommands for `oah skills`.
+#[derive(Subcommand)]
+enum SkillsAction {
+    /// List discovered skills (name, description, source path).
+    List,
 }
 
 /// Subcommands for `oah memory`.
@@ -397,6 +411,41 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         }
     }
 
+    // Skills (see `skills.rs`): discover SKILL.md directories for
+    // this project, register the `skill` tool with the loadable
+    // set, and carry only the cheap name+description listing into
+    // the system prompt — bodies load on demand. A malformed skill
+    // warns and is skipped; discovery never fails the run.
+    let skills_settings = cfg.skills_settings();
+    let mut skills_prompt: Option<String> = None;
+    if skills_settings.enabled {
+        let project_root = args
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let user_skills = open_agent_harness::auth::config_dir()
+            .map(|d| d.join("skills"))
+            .ok();
+        let catalog = SkillCatalog::discover(&project_root, user_skills.as_deref());
+        for w in &catalog.warnings {
+            eprintln!("[oah] skills: {w}");
+        }
+        let effective = catalog.effective(&skills_settings);
+        if !effective.is_empty() {
+            eprintln!(
+                "[oah] skills: {} available ({})",
+                effective.len(),
+                effective
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            skills_prompt = Some(SkillCatalog::listing(&effective));
+            registry.register_external(Box::new(SkillTool::new(effective)));
+        }
+    }
+
     let mut provider_config = ProviderConfig::new();
     provider_config.base_url = args.base_url.clone().or_else(|| cfg.base_url.clone());
     if provider_id == "azure" {
@@ -463,6 +512,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     if args.require_spec {
         agent_config.require_spec = true;
     }
+    agent_config.skills_prompt = skills_prompt;
     agent_config.stream = args.stream;
     agent_config.single_model = args.single_model;
     if args.single_model {
@@ -1090,6 +1140,14 @@ human_only = [
   "dd if=",
 ]
 
+# Skills: discovered from ./.oah/skills/, ./skills/, and
+# ~/.config/oah/skills/ (one directory per skill, each with a
+# SKILL.md). The agent sees names + one-line descriptions and loads
+# full bodies on demand with the `skill` tool.
+# [skills]
+# enabled = true
+# allowlist = ["release-check"]
+
 # One MCP server slot (commented out — no MCP server is picked yet;
 # see docs/ORCHESTRATOR.md, section "MCP (stub)").
 # [mcp]
@@ -1475,6 +1533,38 @@ fn record_verify_in_graph(results: &[open_agent_harness::verify::CheckResult], l
     record_run_in_graph_and_memory(&trace, std::path::Path::new("oah-verify"));
 }
 
+fn cmd_skills_list() -> Result<i32> {
+    let cfg = open_agent_harness::config::load()?;
+    let settings = cfg.skills_settings();
+    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let user_skills = open_agent_harness::auth::config_dir()
+        .map(|d| d.join("skills"))
+        .ok();
+    let catalog = SkillCatalog::discover(&project_root, user_skills.as_deref());
+    for w in &catalog.warnings {
+        eprintln!("[oah] skills: {w}");
+    }
+    if catalog.skills.is_empty() {
+        println!(
+            "no skills discovered. Skills live in ./.oah/skills/, ./skills/, or ~/.config/oah/skills/ — one directory per skill, each with a SKILL.md (frontmatter: name + description)."
+        );
+        return Ok(0);
+    }
+    let loadable = catalog.effective(&settings);
+    for s in &catalog.skills {
+        let marker = if !settings.enabled {
+            " (skills disabled in oah.toml)"
+        } else if !loadable.iter().any(|l| l.name == s.name) {
+            " (not in [skills] allowlist)"
+        } else {
+            ""
+        };
+        println!("{:<24} {}{}", s.name, s.description, marker);
+        println!("{:<24} {} [{}]", "", s.path.display(), s.origin.label());
+    }
+    Ok(0)
+}
+
 fn cmd_memory(action: MemoryAction) -> Result<i32> {
     match action {
         MemoryAction::Search { query, limit } => {
@@ -1684,6 +1774,9 @@ async fn main() {
             McpAction::Serve => open_agent_harness::tools::mcp_server::serve_stdio()
                 .await
                 .map(|_| 0),
+        },
+        Command::Skills { action } => match action {
+            SkillsAction::List => cmd_skills_list(),
         },
     };
     match result {

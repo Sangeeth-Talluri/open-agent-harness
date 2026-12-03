@@ -62,6 +62,11 @@ pub struct AgentConfig {
     pub stream: bool,
     pub max_tokens: u32,
     pub system_prompt: Option<String>,
+    /// The cheap skills listing (name + one-line description per
+    /// skill, from `skills::SkillCatalog::listing`), appended to
+    /// the system prompt. Full skill bodies are NOT here — the
+    /// model loads them on demand with the `skill` tool.
+    pub skills_prompt: Option<String>,
     /// When set, only these tool names are offered to the model
     /// (phase tool policy, orchestrator slice). None = all tools.
     pub tool_allowlist: Option<Vec<String>>,
@@ -91,6 +96,7 @@ impl Default for AgentConfig {
             stream: false,
             max_tokens: 4096,
             system_prompt: None,
+            skills_prompt: None,
             tool_allowlist: None,
             spec: None,
             require_spec: false,
@@ -263,6 +269,11 @@ impl Agent {
         if let Some(spec) = &self.config.spec {
             parts.push(format!(
                 "The following spec governs this task. Follow it; do not break what it says must not break.\n\n{spec}"
+            ));
+        }
+        if let Some(listing) = &self.config.skills_prompt {
+            parts.push(format!(
+                "Available skills. Each skill is a set of instructions for a kind of task. When a skill matches the task, load its full instructions with the `skill` tool before following it.\n\n{listing}"
             ));
         }
         if parts.is_empty() {

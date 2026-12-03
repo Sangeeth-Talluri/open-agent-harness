@@ -1,0 +1,504 @@
+//! The general skills system.
+//!
+//! A *skill* is a directory containing a `SKILL.md`: YAML frontmatter
+//! (`name` + `description`, at minimum) followed by a Markdown body
+//! of instructions. Skills are discovered from, in precedence order
+//! (first directory to define a name wins; later definitions are
+//! shadowed):
+//!
+//! 1. `<project>/.oah/skills/` — project-local, highest precedence
+//! 2. `<project>/skills/` — project skills (the built-in
+//!    `release-check` skill ships in the repo's own `skills/` and is
+//!    discovered by exactly this mechanism)
+//! 3. `~/.config/oah/skills/` — the user's skills
+//!
+//! The agent's system prompt carries only the cheap listing (name +
+//! one-line description per skill). Full bodies are loaded on demand
+//! through the `skill` tool ([`SkillTool`]), which lives in the same
+//! [`ToolRegistry`](crate::tools::ToolRegistry) as every other tool:
+//! same human-only gate, same result budget, and the load appears in
+//! the trace as a tool span like any other tool call.
+//!
+//! A malformed `SKILL.md` (no frontmatter, missing `name` or
+//! `description`) produces a warning and is skipped — it never fails
+//! discovery or a run.
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+use crate::tools::{Tool, ToolContext, ToolOutput};
+use crate::types::ToolDef;
+
+/// Where a skill was discovered. Precedence is the declaration
+/// order: `ProjectDotOah` beats `Project`, which beats `User`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillOrigin {
+    ProjectDotOah,
+    Project,
+    User,
+}
+
+impl SkillOrigin {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SkillOrigin::ProjectDotOah => "project (.oah/skills)",
+            SkillOrigin::Project => "project (skills)",
+            SkillOrigin::User => "user (~/.config/oah/skills)",
+        }
+    }
+}
+
+/// One discovered skill: frontmatter metadata plus the full body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    /// The Markdown body (everything after the frontmatter).
+    pub body: String,
+    /// Path of the `SKILL.md` file itself.
+    pub path: PathBuf,
+    pub origin: SkillOrigin,
+}
+
+/// Settings from the `[skills]` section of `oah.toml`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillsSettings {
+    pub enabled: bool,
+    /// When set, only these skill names are loadable / listed to
+    /// the agent. Discovery still finds the rest (`oah skills list`
+    /// shows them, marked as filtered out).
+    pub allowlist: Option<Vec<String>>,
+}
+
+impl Default for SkillsSettings {
+    fn default() -> Self {
+        SkillsSettings {
+            enabled: true,
+            allowlist: None,
+        }
+    }
+}
+
+/// The result of a discovery pass: the skills found (in precedence
+/// order) plus human-readable warnings for everything that was
+/// skipped and why.
+#[derive(Debug, Clone, Default)]
+pub struct SkillCatalog {
+    pub skills: Vec<Skill>,
+    pub warnings: Vec<String>,
+}
+
+/// The skill directories to scan, highest precedence first.
+fn discovery_roots(
+    project_root: &Path,
+    user_skills_dir: Option<&Path>,
+) -> Vec<(PathBuf, SkillOrigin)> {
+    let mut roots = vec![
+        (
+            project_root.join(".oah").join("skills"),
+            SkillOrigin::ProjectDotOah,
+        ),
+        (project_root.join("skills"), SkillOrigin::Project),
+    ];
+    if let Some(dir) = user_skills_dir {
+        roots.push((dir.to_path_buf(), SkillOrigin::User));
+    }
+    roots
+}
+
+/// Parse one `SKILL.md`'s text into (name, description, body).
+/// `Err` carries the reason the file is malformed.
+pub fn parse_skill_md(text: &str) -> Result<(String, String, String), String> {
+    let mut lines = text.lines();
+    let first = lines.next().ok_or_else(|| "empty file".to_string())?;
+    if first.trim() != "---" {
+        return Err("missing YAML frontmatter (file must start with ---)".to_string());
+    }
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut body_start: Option<usize> = None;
+    let mut offset = first.len() + 1; // + '\n'
+    for line in lines {
+        let line_len = line.len() + 1;
+        if line.trim() == "---" {
+            body_start = Some(offset + line_len);
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let value = value.trim().to_string();
+            match key.trim() {
+                "name" => name = Some(value),
+                "description" => description = Some(value),
+                _ => {} // other frontmatter keys are allowed and ignored
+            }
+        }
+        offset += line_len;
+    }
+    let body_start = body_start.ok_or_else(|| "frontmatter is never closed with ---".to_string())?;
+    let name = name
+        .filter(|n| !n.trim().is_empty())
+        .ok_or_else(|| "frontmatter has no `name`".to_string())?;
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "skill name '{name}' is invalid (letters, digits, '-', '_', '.' only)"
+        ));
+    }
+    let description = description
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| "frontmatter has no `description`".to_string())?;
+    let body = text[body_start.min(text.len())..]
+        .trim_start_matches(['\n', '\r'])
+        .to_string();
+    Ok((name, description, body))
+}
+
+impl SkillCatalog {
+    /// Discover skills under `project_root` (for the two project
+    /// directories) and `user_skills_dir` (pass `None` to skip the
+    /// user directory, e.g. in tests). Never fails: unreadable or
+    /// malformed entries become warnings.
+    pub fn discover(project_root: &Path, user_skills_dir: Option<&Path>) -> SkillCatalog {
+        let mut catalog = SkillCatalog::default();
+        for (root, origin) in discovery_roots(project_root, user_skills_dir) {
+            let entries = match std::fs::read_dir(&root) {
+                Ok(rd) => rd,
+                Err(_) => continue, // a missing directory is not an error
+            };
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            for dir in dirs {
+                let md = dir.join("SKILL.md");
+                if !md.exists() {
+                    continue; // not a skill directory; ignore silently
+                }
+                let text = match std::fs::read_to_string(&md) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        catalog
+                            .warnings
+                            .push(format!("skill at {} unreadable, skipped: {e}", md.display()));
+                        continue;
+                    }
+                };
+                match parse_skill_md(&text) {
+                    Ok((name, description, body)) => {
+                        if let Some(existing) = catalog.skills.iter().find(|s| s.name == name) {
+                            catalog.warnings.push(format!(
+                                "skill '{name}' at {} is shadowed by the one at {} ({} wins), skipped",
+                                md.display(),
+                                existing.path.display(),
+                                existing.origin.label()
+                            ));
+                            continue;
+                        }
+                        catalog.skills.push(Skill {
+                            name,
+                            description,
+                            body,
+                            path: md,
+                            origin,
+                        });
+                    }
+                    Err(why) => {
+                        catalog.warnings.push(format!(
+                            "malformed SKILL.md at {}, skipped: {why}",
+                            md.display()
+                        ));
+                    }
+                }
+            }
+        }
+        catalog
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Skill> {
+        self.skills.iter().find(|s| s.name == name)
+    }
+
+    /// The skills the agent may actually use under `settings`:
+    /// empty when skills are disabled; allowlist-filtered when an
+    /// allowlist is configured.
+    pub fn effective(&self, settings: &SkillsSettings) -> Vec<Skill> {
+        if !settings.enabled {
+            return Vec::new();
+        }
+        match &settings.allowlist {
+            None => self.skills.clone(),
+            Some(allow) => self
+                .skills
+                .iter()
+                .filter(|s| allow.iter().any(|a| a == &s.name))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// The cheap system-prompt listing for a set of skills: one
+    /// line per skill, name + description only — never bodies.
+    pub fn listing(skills: &[Skill]) -> String {
+        skills
+            .iter()
+            .map(|s| format!("- {}: {}", s.name, s.description))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The `skill` tool: loads a skill's full body on demand. It is a
+/// normal registry tool, so the human-only gate (subject
+/// `skill: <name>`) and the result budget apply exactly as for the
+/// built-ins, and every load is a tool span in the trace.
+pub struct SkillTool {
+    skills: Vec<Skill>,
+}
+
+impl SkillTool {
+    pub fn new(skills: Vec<Skill>) -> Self {
+        SkillTool { skills }
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.skills.iter().map(|s| s.name.clone()).collect()
+    }
+}
+
+#[async_trait]
+impl Tool for SkillTool {
+    fn def(&self) -> ToolDef {
+        ToolDef {
+            name: "skill".to_string(),
+            description: "Load the full instructions of a skill by name. The available skills are listed in the system prompt; call this before following one. Returns the skill's SKILL.md body.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The skill name, exactly as listed."}
+                },
+                "required": ["name"]
+            }),
+        }
+    }
+
+    fn gate_subject(&self, input: &Value) -> String {
+        format!(
+            "skill: {}",
+            input.get("name").and_then(|v| v.as_str()).unwrap_or("")
+        )
+    }
+
+    async fn run(&self, _ctx: &ToolContext, input: &Value) -> ToolOutput {
+        let name = match input.get("name").and_then(|v| v.as_str()) {
+            Some(n) => n,
+            None => return ToolOutput::err("skill: missing `name`"),
+        };
+        match self.skills.iter().find(|s| s.name == name) {
+            Some(skill) => ToolOutput::ok(format!(
+                "# Skill: {} ({})\n\n{}",
+                skill.name, skill.description, skill.body
+            )),
+            None => ToolOutput::err(format!(
+                "skill: no skill named '{name}'. Available skills: {}",
+                self.names().join(", ")
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{Agent, AgentConfig, NullEvents};
+    use crate::providers::fake::{FakeProvider, ScriptStep, ScriptToolCall};
+    use crate::tools::{AllowGate, ToolRegistry};
+    use crate::types::Message;
+    use std::sync::Arc;
+
+    fn write_skill(root: &Path, rel: &str, name: &str, text: &str) -> PathBuf {
+        let dir = root.join(rel).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("SKILL.md");
+        std::fs::write(&md, text).unwrap();
+        md
+    }
+
+    fn skill_md(name: &str, description: &str, body: &str) -> String {
+        format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n")
+    }
+
+    fn tmp() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oah-skills-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parses_release_check_frontmatter_shape() {
+        let text = "---\nname: release-check\ndescription: Verifies a completed change: with colons, and a long line.\n---\n\n# release-check\n\nBody text.\n";
+        let (name, desc, body) = parse_skill_md(text).unwrap();
+        assert_eq!(name, "release-check");
+        assert!(desc.starts_with("Verifies a completed change: with colons"));
+        assert!(body.starts_with("# release-check"));
+        assert!(body.contains("Body text."));
+    }
+
+    #[test]
+    fn malformed_frontmatter_is_an_error_not_a_panic() {
+        assert!(parse_skill_md("").is_err());
+        assert!(parse_skill_md("# no frontmatter\n").is_err());
+        assert!(parse_skill_md("---\ndescription: x\n---\nbody").is_err(), "no name");
+        assert!(parse_skill_md("---\nname: x\n---\nbody").is_err(), "no description");
+        assert!(parse_skill_md("---\nname: x\ndescription: y\n").is_err(), "unclosed");
+        assert!(parse_skill_md("---\nname: bad name\ndescription: y\n---\nb").is_err(), "bad name");
+    }
+
+    #[test]
+    fn discovery_precedence_and_shadowing() {
+        let base = tmp();
+        let project = base.join("proj");
+        let user = base.join("user-skills");
+        // Same skill name in all three roots: .oah/skills wins.
+        write_skill(&project, ".oah/skills", "shared", &skill_md("shared", "from dot-oah", "A"));
+        write_skill(&project, "skills", "shared", &skill_md("shared", "from project", "B"));
+        write_skill(&user, ".", "shared", &skill_md("shared", "from user", "C"));
+        // One unique skill per root.
+        write_skill(&project, "skills", "proj-only", &skill_md("proj-only", "p", "P"));
+        write_skill(&user, ".", "user-only", &skill_md("user-only", "u", "U"));
+
+        let catalog = SkillCatalog::discover(&project, Some(&user));
+        let shared = catalog.get("shared").unwrap();
+        assert_eq!(shared.description, "from dot-oah");
+        assert_eq!(shared.origin, SkillOrigin::ProjectDotOah);
+        assert!(catalog.get("proj-only").is_some());
+        assert_eq!(catalog.get("user-only").unwrap().origin, SkillOrigin::User);
+        // Both shadowed definitions are reported, not silently dropped.
+        assert_eq!(
+            catalog.warnings.iter().filter(|w| w.contains("shadowed")).count(),
+            2
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn malformed_skill_warns_and_is_skipped_valid_ones_load() {
+        let base = tmp();
+        let project = base.join("proj");
+        write_skill(&project, "skills", "good", &skill_md("good", "fine", "body"));
+        write_skill(&project, "skills", "broken", "no frontmatter here\n");
+        write_skill(
+            &project,
+            "skills",
+            "nodesc",
+            "---\nname: nodesc\n---\nbody without description\n",
+        );
+        // A directory without SKILL.md is ignored without a warning.
+        std::fs::create_dir_all(project.join("skills").join("not-a-skill")).unwrap();
+
+        let catalog = SkillCatalog::discover(&project, None);
+        assert_eq!(catalog.skills.len(), 1);
+        assert_eq!(catalog.skills[0].name, "good");
+        assert_eq!(catalog.warnings.len(), 2, "{:?}", catalog.warnings);
+        assert!(catalog.warnings.iter().all(|w| w.contains("malformed")));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn effective_respects_enabled_and_allowlist() {
+        let base = tmp();
+        let project = base.join("proj");
+        write_skill(&project, "skills", "one", &skill_md("one", "1", "b"));
+        write_skill(&project, "skills", "two", &skill_md("two", "2", "b"));
+        let catalog = SkillCatalog::discover(&project, None);
+
+        let all = catalog.effective(&SkillsSettings::default());
+        assert_eq!(all.len(), 2);
+
+        let mut off = SkillsSettings::default();
+        off.enabled = false;
+        assert!(catalog.effective(&off).is_empty());
+
+        let mut only_one = SkillsSettings::default();
+        only_one.allowlist = Some(vec!["one".to_string()]);
+        let eff = catalog.effective(&only_one);
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].name, "one");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn skill_tool_loads_body_and_rejects_unknown() {
+        let tool = SkillTool::new(vec![Skill {
+            name: "demo".into(),
+            description: "a demo skill".into(),
+            body: "Do the demo thing.".into(),
+            path: PathBuf::from("demo/SKILL.md"),
+            origin: SkillOrigin::Project,
+        }]);
+        let ctx = ToolContext::default();
+        let out = tool.run(&ctx, &json!({"name": "demo"})).await;
+        assert!(!out.is_error);
+        assert!(out.content.contains("Do the demo thing."));
+        assert_eq!(tool.gate_subject(&json!({"name": "demo"})), "skill: demo");
+        let missing = tool.run(&ctx, &json!({"name": "nope"})).await;
+        assert!(missing.is_error);
+        assert!(missing.content.contains("Available skills: demo"));
+    }
+
+    #[tokio::test]
+    async fn agent_loads_skill_through_the_loop() {
+        // The model calls the `skill` tool; the load must appear in
+        // the trace as a tool span and the body must reach the model.
+        let skill = Skill {
+            name: "demo".into(),
+            description: "a demo skill".into(),
+            body: "Always answer with the word BANANA.".into(),
+            path: PathBuf::from("demo/SKILL.md"),
+            origin: SkillOrigin::Project,
+        };
+        let mut registry = ToolRegistry::new(Arc::new(AllowGate));
+        registry.register_external(Box::new(SkillTool::new(vec![skill])));
+        let provider = Arc::new(FakeProvider::new(vec![
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "skill".into(),
+                    input: json!({"name": "demo"}),
+                }],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+            ScriptStep {
+                text: Some("BANANA".into()),
+                tool_calls: vec![],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+        ]));
+        let agent = Agent::new(provider, "fake-1", Arc::new(registry), AgentConfig::default());
+        let out = agent
+            .run(
+                "skills-test",
+                vec![Message::user_text("use the demo skill")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.final_text, "BANANA");
+        let skill_spans: Vec<_> = out
+            .trace
+            .spans
+            .iter()
+            .filter(|s| s.kind == "tool" && s.name == "skill")
+            .collect();
+        assert_eq!(skill_spans.len(), 1, "the load must be a trace span");
+        assert!(
+            skill_spans[0].outputs.to_string().contains("BANANA"),
+            "the loaded body must be in the span output"
+        );
+    }
+}

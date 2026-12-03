@@ -25,6 +25,8 @@
 //! - [`session`] — JSONL session persistence.
 //! - [`trace`] — OpenAgentEval-compatible trace export.
 //! - [`verify`] — honest checks, canary self-test, revert test.
+//! - [`skills`] — the general skills system: `SKILL.md` discovery,
+//!   the cheap system-prompt listing, the on-demand `skill` tool.
 //! - [`config`] — `oah.toml`.
 //! - [`eval`] — auto-evals: grade a run's trace with OpenAgentEval.
 //! - [`pricing`] — the model price table (unknown stays unknown).
@@ -46,6 +48,7 @@ pub mod pricing;
 pub mod provider;
 pub mod providers;
 pub mod session;
+pub mod skills;
 pub mod spec;
 pub mod tools;
 pub mod trace;

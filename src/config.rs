@@ -33,6 +33,7 @@ pub struct Config {
     pub human_only_extra: Vec<String>,
     pub critic: Option<CriticSection>,
     pub eval: Option<EvalSection>,
+    pub skills: Option<SkillsSection>,
     pub azure: Option<AzureSection>,
     #[serde(default)]
     pub checks: Vec<CheckDef>,
@@ -64,6 +65,20 @@ pub struct CriticSection {
     pub blocking: bool,
     #[serde(default)]
     pub allow_same_family: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillsSection {
+    /// Master switch for the skills system (default true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// When set, only these skill names are loadable by the agent.
+    #[serde(default)]
+    pub allowlist: Option<Vec<String>>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -134,6 +149,18 @@ impl Config {
         }
     }
 
+    /// The `[skills]` section as runtime settings (defaults:
+    /// enabled, no allowlist).
+    pub fn skills_settings(&self) -> crate::skills::SkillsSettings {
+        match &self.skills {
+            Some(s) => crate::skills::SkillsSettings {
+                enabled: s.enabled,
+                allowlist: s.allowlist.clone(),
+            },
+            None => crate::skills::SkillsSettings::default(),
+        }
+    }
+
     pub fn human_only_list(&self) -> Vec<String> {
         let mut list = self
             .human_only
@@ -163,6 +190,23 @@ command = "server-fs"
         assert_eq!(srv.timeout_secs, 30);
         let empty: Config = toml::from_str("").unwrap();
         assert!(empty.mcp.servers.is_empty());
+    }
+
+    #[test]
+    fn skills_section_parses_and_defaults() {
+        // Absent section: enabled, no allowlist.
+        let cfg: Config = toml::from_str("").unwrap();
+        let s = cfg.skills_settings();
+        assert!(s.enabled);
+        assert_eq!(s.allowlist, None);
+        // Present with only an allowlist: enabled defaults to true.
+        let cfg: Config = toml::from_str("[skills]\nallowlist = [\"release-check\"]\n").unwrap();
+        let s = cfg.skills_settings();
+        assert!(s.enabled);
+        assert_eq!(s.allowlist, Some(vec!["release-check".to_string()]));
+        // Explicitly disabled.
+        let cfg: Config = toml::from_str("[skills]\nenabled = false\n").unwrap();
+        assert!(!cfg.skills_settings().enabled);
     }
 
     #[test]
