@@ -10,7 +10,15 @@
 //! 2. `<project>/skills/` — project skills (the built-in
 //!    `release-check` skill ships in the repo's own `skills/` and is
 //!    discovered by exactly this mechanism)
-//! 3. `~/.config/oah/skills/` — the user's skills
+//! 3. `<project>/.claude/skills/` — skills written for Claude Code
+//! 4. `<project>/.agents/skills/` — skills in the shared agents dir
+//! 5. `~/.config/oah/skills/` — the user's oah skills
+//! 6. `~/.claude/skills/` — the user's Claude Code skills
+//! 7. `~/.agents/skills/` — the user's shared agents skills
+//!
+//! Roots 3, 4, 6, and 7 are the ecosystem-discovery extension (see
+//! `docs/DISCOVERY.md`): skills the user already wrote for other
+//! tools are reused as-is — the `SKILL.md` format is the same.
 //!
 //! The agent's system prompt carries only the cheap listing (name +
 //! one-line description per skill). Full bodies are loaded on demand
@@ -31,12 +39,17 @@ use crate::tools::{Tool, ToolContext, ToolOutput};
 use crate::types::ToolDef;
 
 /// Where a skill was discovered. Precedence is the declaration
-/// order: `ProjectDotOah` beats `Project`, which beats `User`.
+/// order: oah's own roots first (`ProjectDotOah`, `Project`), then
+/// the other tools' project roots, then the user roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillOrigin {
     ProjectDotOah,
     Project,
+    ProjectClaude,
+    ProjectAgents,
     User,
+    UserClaude,
+    UserAgents,
 }
 
 impl SkillOrigin {
@@ -44,7 +57,24 @@ impl SkillOrigin {
         match self {
             SkillOrigin::ProjectDotOah => "project (.oah/skills)",
             SkillOrigin::Project => "project (skills)",
+            SkillOrigin::ProjectClaude => "project (.claude/skills)",
+            SkillOrigin::ProjectAgents => "project (.agents/skills)",
             SkillOrigin::User => "user (~/.config/oah/skills)",
+            SkillOrigin::UserClaude => "user (~/.claude/skills)",
+            SkillOrigin::UserAgents => "user (~/.agents/skills)",
+        }
+    }
+
+    /// Short stable slug, used in Agent Graph discovery node ids.
+    pub fn slug(&self) -> &'static str {
+        match self {
+            SkillOrigin::ProjectDotOah => "oah-project",
+            SkillOrigin::Project => "project",
+            SkillOrigin::ProjectClaude => "claude-project",
+            SkillOrigin::ProjectAgents => "agents-project",
+            SkillOrigin::User => "oah-user",
+            SkillOrigin::UserClaude => "claude-user",
+            SkillOrigin::UserAgents => "agents-user",
         }
     }
 }
@@ -90,9 +120,13 @@ pub struct SkillCatalog {
 }
 
 /// The skill directories to scan, highest precedence first.
+/// oah's own roots outrank the other tools' roots; within each
+/// tier, project roots outrank user roots.
 fn discovery_roots(
     project_root: &Path,
     user_skills_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    ecosystem: bool,
 ) -> Vec<(PathBuf, SkillOrigin)> {
     let mut roots = vec![
         (
@@ -101,8 +135,24 @@ fn discovery_roots(
         ),
         (project_root.join("skills"), SkillOrigin::Project),
     ];
+    if ecosystem {
+        roots.push((
+            project_root.join(".claude").join("skills"),
+            SkillOrigin::ProjectClaude,
+        ));
+        roots.push((
+            project_root.join(".agents").join("skills"),
+            SkillOrigin::ProjectAgents,
+        ));
+    }
     if let Some(dir) = user_skills_dir {
         roots.push((dir.to_path_buf(), SkillOrigin::User));
+    }
+    if ecosystem {
+        if let Some(home) = home_dir {
+            roots.push((home.join(".claude").join("skills"), SkillOrigin::UserClaude));
+            roots.push((home.join(".agents").join("skills"), SkillOrigin::UserAgents));
+        }
     }
     roots
 }
@@ -157,13 +207,36 @@ pub fn parse_skill_md(text: &str) -> Result<(String, String, String), String> {
 }
 
 impl SkillCatalog {
-    /// Discover skills under `project_root` (for the two project
-    /// directories) and `user_skills_dir` (pass `None` to skip the
-    /// user directory, e.g. in tests). Never fails: unreadable or
-    /// malformed entries become warnings.
+    /// Discover skills under oah's own roots only (`project_root`'s
+    /// `.oah/skills` and `skills`, plus `user_skills_dir`). Kept
+    /// for callers that do not want the other tools' roots scanned;
+    /// `discover_all` is the full ecosystem scan.
     pub fn discover(project_root: &Path, user_skills_dir: Option<&Path>) -> SkillCatalog {
+        Self::discover_in(project_root, user_skills_dir, None, false)
+    }
+
+    /// Discover skills under every root: `project_root` (oah's own
+    /// project dirs plus `.claude/skills` and `.agents/skills`),
+    /// `user_skills_dir` (oah's user dir), and `home_dir` (for
+    /// `~/.claude/skills` and `~/.agents/skills`; pass `None` to
+    /// skip them, e.g. in tests). Never fails: unreadable or
+    /// malformed entries become warnings.
+    pub fn discover_all(
+        project_root: &Path,
+        user_skills_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+    ) -> SkillCatalog {
+        Self::discover_in(project_root, user_skills_dir, home_dir, true)
+    }
+
+    fn discover_in(
+        project_root: &Path,
+        user_skills_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+        ecosystem: bool,
+    ) -> SkillCatalog {
         let mut catalog = SkillCatalog::default();
-        for (root, origin) in discovery_roots(project_root, user_skills_dir) {
+        for (root, origin) in discovery_roots(project_root, user_skills_dir, home_dir, ecosystem) {
             let entries = match std::fs::read_dir(&root) {
                 Ok(rd) => rd,
                 Err(_) => continue, // a missing directory is not an error
@@ -381,6 +454,39 @@ mod tests {
             catalog.warnings.iter().filter(|w| w.contains("shadowed")).count(),
             2
         );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn ecosystem_roots_precedence_and_origins() {
+        let base = tmp();
+        let project = base.join("proj");
+        let user = base.join("user-skills");
+        let home = base.join("home");
+        // 'shared' defined in an oah root and both ecosystem roots:
+        // the oah project root wins; ecosystem copies are shadowed.
+        write_skill(&project, "skills", "shared", &skill_md("shared", "from project", "B"));
+        write_skill(&project, ".claude/skills", "shared", &skill_md("shared", "from claude proj", "C"));
+        write_skill(&home, ".claude/skills", "shared", &skill_md("shared", "from claude user", "D"));
+        // Ecosystem-only skills are found, with their origins.
+        write_skill(&project, ".agents/skills", "agents-proj", &skill_md("agents-proj", "ap", "E"));
+        write_skill(&home, ".agents/skills", "agents-user", &skill_md("agents-user", "au", "F"));
+        write_skill(&home, ".claude/skills", "claude-user", &skill_md("claude-user", "cu", "G"));
+
+        let catalog = SkillCatalog::discover_all(&project, Some(&user), Some(&home));
+        assert_eq!(catalog.get("shared").unwrap().origin, SkillOrigin::Project);
+        assert_eq!(catalog.get("agents-proj").unwrap().origin, SkillOrigin::ProjectAgents);
+        assert_eq!(catalog.get("agents-user").unwrap().origin, SkillOrigin::UserAgents);
+        assert_eq!(catalog.get("claude-user").unwrap().origin, SkillOrigin::UserClaude);
+        // Project .claude beats user .claude for the same name when
+        // no oah root defines it.
+        write_skill(&project, ".claude/skills", "claude-user", &skill_md("claude-user", "cp", "H"));
+        let catalog = SkillCatalog::discover_all(&project, Some(&user), Some(&home));
+        assert_eq!(catalog.get("claude-user").unwrap().origin, SkillOrigin::ProjectClaude);
+        // The legacy discover() does not scan ecosystem roots.
+        let legacy = SkillCatalog::discover(&project, Some(&user));
+        assert!(legacy.get("agents-proj").is_none());
+        assert!(legacy.get("shared").is_some());
         std::fs::remove_dir_all(&base).ok();
     }
 
