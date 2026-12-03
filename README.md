@@ -41,6 +41,9 @@ oah doctor                            # check the setup
 # Run a task
 oah run "Find the TODO comments in src/ and summarise them by file"
 
+# Ask the router which model it would pick (dry run — runs nothing)
+oah route "Fix the bug in src/agent.rs"
+
 # Interactive chat with a resumable JSONL session
 oah chat
 
@@ -149,9 +152,23 @@ each credential comes from (never the secret).
   chat applies from the next turn. Switches are recorded in the
   session, the trace meta, and a per-model spend split in the run
   summary (unknown prices stay unknown per model). In `oah chat`,
-  `/model <provider>:<model>` switches mid-session. Routing is
-  failure-triggered only — not cost-based — and with no `[models]`
-  section, behaviour is exactly as before.
+  `/model <provider>:<model>` switches mid-session. The switching
+  is failure-triggered only — not cost-based — and with no
+  `[models]` section, behaviour is exactly as before.
+- **Auto-decision (model router)** — `[models] mode = "router"`
+  makes the harness pick the model itself: each task is classified
+  deterministically (code / reasoning / quick / long-context /
+  general — keyword signals, zero model calls) and scored against
+  the candidate pool by capability tier, then known catalogue
+  price, then context window. An optional
+  `router_budget_per_task` caps the estimated cost per task, with
+  an honest over-budget record when nothing fits. Every pick is
+  recorded in the session and `trace.meta.model_decisions`, chat
+  re-picks per turn (`/model` pins and is recorded as manual), and
+  subagent delegations are routed per subtask. `oah route "<task>"`
+  shows a pick without running anything. Unknown fit never outranks
+  known fit; unknown prices are never treated as free. Manual mode
+  is the default.
 - **Lifecycle hooks** — the loop emits ten events (`run_started`,
   `run_finished`, `pre_tool`, `post_tool`, `pre_compaction`,
   `budget_warning`, `budget_stopped`, `eval_finished`,
@@ -233,6 +250,10 @@ allowlist = ["release-check"]   # optional; absent = all discovered
 primary = "anthropic:claude-sonnet-4-5"
 fallback = "openai:gpt-5"
 escalate_after_failures = 2     # switch after 2 provider errors in a row
+# Auto-decision: let the harness pick the model per task instead.
+# mode = "router"
+# candidates = ["anthropic:claude-sonnet-4-5", "anthropic:claude-haiku-4-5", "openai:gpt-5-mini"]
+# router_budget_per_task = 0.05
 
 [[hooks]]
 event = "pre_tool"
@@ -267,9 +288,13 @@ min_checked = 1
   a container or VM. Hooks are your own shell commands and run with
   your permissions too; the harness only bounds them (timeout, output
   cap, `pre_tool` deny).
-- **Model routing is failure-triggered only.** It switches on
-  provider errors or a critic rejection — it does not pick models by
-  cost, and subagents do not inherit a mid-run switch.
+- **Model switching is failure-triggered only.** It switches on
+  provider errors or a critic rejection — it does not move a run
+  mid-flight by cost, and subagents do not inherit a mid-run
+  switch. Up-front selection is the separate, opt-in router: a
+  keyword heuristic over the task text with curated tiers for
+  catalogue models only, static catalogue prices, and no
+  live-cost learning yet (see docs/ORCHESTRATOR.md).
 - **Compaction is extractive, not an LLM summary** — it cannot
   hallucinate, but it is less rich than a model-written summary.
 - **Bedrock streaming** (Converse event-stream) and **Responses-API
@@ -278,12 +303,12 @@ min_checked = 1
 - **No CI workflow yet**: the maintainer's `gh` token lacks the
   `workflow` scope, so `.github/workflows` cannot be pushed from here —
   the same known blocker as the sister repos. `cargo test` is the gate;
-  173 tests pass locally (142 unit + 31 integration, 1 ignored).
+  194 tests pass locally (160 unit + 34 integration, 1 ignored).
 
 ## Development
 
 ```bash
-cargo test            # 173 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, routing, hooks
+cargo test            # 194 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, routing, router, hooks
 cargo run --example demo
 ```
 

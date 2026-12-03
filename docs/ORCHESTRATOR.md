@@ -27,12 +27,107 @@ are mapped in their own rows below.
 | MCP system — stdio client + server, same registry/gate/budgets | `src/tools/mcp.rs`: stdio JSON-RPC 2.0 client (`McpClient::spawn` → `initialize` → `tools/list` → `tools/call` → `ping`), 30 s default timeout, stderr passthrough, clean shutdown, kill-on-drop. `McpTool` implements the same `Tool` trait as the built-ins; its gate subject is `mcp:<server>:<tool>:<args-summary>`, so the human-only gate sees MCP calls. `src/tools/mcp_server.rs`: minimal stdio server exposing the 7 built-in tools (`oah mcp serve`), executing through `ToolRegistry` + `DenyGate`. Config: `[[mcp.servers]]` in `oah.toml`. `setup()` discovers each configured server at startup and registers its tools; a broken server warns and is skipped, never fails the run. Discovery fails closed: a server that cannot be described registers zero tools. Non-text content blocks are an honest error, never silently dropped. |
 | Code mode — release-check as a built-in skill | `skills/release-check/SKILL.md`: the release-check skill (read task + acceptance cases + changed files → run the repo's real lint/type/build/test commands → exercise runtime behaviour → review diffs → return each failure with reproduction steps and an owner → report passed/failed/untested separately; never describe an unrun check as passed). `oah verify --release-check` prints the three-section report. "Untested" is precise: not executed (spawn failed, exit −1) or exited 0 having checked 0 items. A non-zero exit is failed even with 0 checked. Since Dec 2 the skill is also discovered and loadable through the general skills system (next row) — the hard-wired verify path is unchanged. |
 | General skills system — SKILL.md discovery + on-demand loading | `src/skills.rs`: skills are directories containing `SKILL.md` (YAML frontmatter with at least `name` + `description`; the body is the instructions), discovered in precedence order from `./.oah/skills/`, `./skills/`, then `~/.config/oah/skills/`; the first definition of a name wins and shadowed copies warn. The built-in `release-check` is discovered by this same mechanism. The system prompt carries only the cheap listing (name + one-line description per skill); the `skill` registry tool loads a full body on demand, through the same human-only gate and result budget as every other tool, and each load is a tool span in the trace. `[skills] enabled` + `allowlist` in `oah.toml` gate the loadable set. A malformed `SKILL.md` warns and is skipped — it never fails a run. `oah skills list` shows discovered skills with their source paths. |
-| Model adaptability — switching + failure-triggered routing | `src/config.rs` (`[models]` + `parse_model_spec`) + `src/agent.rs`: `primary = "<provider>:<model>"` feeds provider/model resolution below the CLI flags and the top-level fields; `fallback` + `escalate_after_failures = N` arm routing. While routing is active, provider errors are retried on the primary; after N *consecutive provider errors* (tool errors never count) the loop switches to the fallback for the rest of the run. A critic `VERDICT: BLOCK` also records a switch, which `oah chat` applies from the next turn (sticky for the session). Every switch is recorded four ways: a `ModelSwitched` session event, `trace.meta.model_switches` (+ `final_model`), a user notice, and a run warning — never silent. Spend stays attributed per step, and `SpendLedger::spend_by_model()` groups it per (provider, model): the run summary prints a spend-by-model line when two models served a run, with unknown prices staying unknown per group. In `oah chat`, `/model <provider>:<model>` switches mid-session (bare `/model` shows the current model). No `[models]` section = behaviour exactly as before. Routing is failure-triggered only — there is no cost-based routing. |
+| Model adaptability — switching + failure-triggered routing | `src/config.rs` (`[models]` + `parse_model_spec`) + `src/agent.rs`: `primary = "<provider>:<model>"` feeds provider/model resolution below the CLI flags and the top-level fields; `fallback` + `escalate_after_failures = N` arm routing. While routing is active, provider errors are retried on the primary; after N *consecutive provider errors* (tool errors never count) the loop switches to the fallback for the rest of the run. A critic `VERDICT: BLOCK` also records a switch, which `oah chat` applies from the next turn (sticky for the session). Every switch is recorded four ways: a `ModelSwitched` session event, `trace.meta.model_switches` (+ `final_model`), a user notice, and a run warning — never silent. Spend stays attributed per step, and `SpendLedger::spend_by_model()` groups it per (provider, model): the run summary prints a spend-by-model line when two models served a run, with unknown prices staying unknown per group. In `oah chat`, `/model <provider>:<model>` switches mid-session (bare `/model` shows the current model). No `[models]` section = behaviour exactly as before. That switching is failure-triggered only; picking a model up front is the router's job (next row). |
+| Auto-decision — the model router picks the model | `src/router.rs` + `src/spec.rs::model_caps` + wiring in `src/agent.rs` / `src/main.rs`: with `[models] mode = "router"`, the harness classifies each task deterministically (keyword/signal table, zero model calls — see the router section below) and picks from the candidate pool by class fit (curated capability tier), then known catalogue price, then context window. Every pick is recorded as a `ModelSelected` session event + `trace.meta.model_decisions` and announced in one line. `oah route "<task>"` is the dry run. Subagent delegations are classified and routed per subtask. `mode = "manual"` (the default, and no `[models]` section at all) is exactly the pre-router behaviour. |
 | Auto events — lifecycle hooks | `src/hooks.rs` + loop wiring in `src/agent.rs`: the loop emits ten events — `run_started`, `run_finished`, `pre_tool`, `post_tool`, `pre_compaction`, `budget_warning` (once, at ≥80% of a known cost budget), `budget_stopped`, `eval_finished`, `model_switched`, `skill_loaded`. Every event lands in the trace as a span (kind `"other"`, name = the event, payload in `inputs`) so evals can grade them, whether or not hooks are configured. `[[hooks]]` entries in `oah.toml` (`event`, `command`, `timeout_secs` default 10) run via `bash -c` with the event JSON on stdin; stdout is captured into the span, truncated at 4,000 chars. A failing, unspawnable, or timed-out hook warns and never crashes the run — except a `pre_tool` hook exiting with code 2, which denies that tool call with the human-only gate's semantics (the model sees the denial; the run continues). Unknown event names are dropped with a startup warning. `eval_finished` fires from the CLI beside the eval span (appended after grading, like the eval span). |
 | Tracing — every run emits a trace; the whole loop is visible in it | `src/trace.rs` (unchanged format) + wiring: every `oah run` and `oah chat` (last turn) writes its trace; spans now cover plan/tool-selection (via the ledger), compaction checkpoints, MCP calls (through the shared registry), eval results (`eval` span), lifecycle events (kind `"other"` spans — see the hooks row), and memory ids (`trace.meta.memory_ids`) plus `single_model`, `spend_limit`, and `model_switches`/`final_model` when routing switched models. |
 | Auto evals — `oae replay` as the verifier gate | `src/eval.rs`: `EvalRunner` locates `oae` (PATH → `OAH_OAE_PATH` / `[eval] oae_path` → `python3 -m openagenteval` from the repo checkout) and grades the run's own trace with `oae replay` against a synthesised one-case dataset with trajectory-only evaluators (no expected answer is invented). `oah run --eval` (or `[eval] auto_eval`) appends the eval span and exits 2 when the eval fails. When no evaluator is found the verdict is an honest skip, never a fake grade. Honest-cost rule at the verdict layer: when the trace says its cost is unknown, `dollars_per_resolved` is forced to `None` even if `oae` printed a figure — `oae` prices unknown models at $0. |
 | Memory — session memory + recall before planning | `src/memory.rs`: `MemoryStore` (JSONL, same layout as sessions), token-overlap retrieval (shared-token score, ×1.5 for failure verdicts/signatures, recency bonus; zero-overlap is never a hit). `Agent::run` recalls before planning and inserts the brief as a user message after the task; the injected memory ids go in `trace.meta.memory_ids`. `oah memory search <query>` lists hits. No embeddings, no SQLite, no new dependencies. |
 | Knowledge graph — agent-graph state | `src/graph.rs`: the Agent Graph paper's node types (Agent, Run, Task, Span, Artifact, Check, Verdict, Failure, Memory, EvalCase) and edge families (causal, dependency, provenance, similarity + Used, ProducedBy, Verifies, DerivedFrom, DependsOn, FailedWith), stored as two JSONL files. `extract_from_trace` is deterministic extraction from recorded facts only (files touched, commands run, failure signatures, check outcomes). `verify_invariants` checks the paper's three invariants (every Verdict justified by a Check; every Memory derived from a Run; spans form a causal chain). Every run records its trace in the graph and appends a memory (with the `DerivedFrom` edge); verify runs record their checks. `oah graph file|failures|memories|check`. |
+
+## The model router (auto-decision)
+
+The router answers the question users should not have to answer
+blindly: *which model should run this task?* It is opt-in
+(`[models] mode = "router"` in `oah.toml`); manual mode is the
+default and is unchanged. It makes **zero model calls** — the
+decision is deterministic and fully recorded.
+
+**Classification** (`router::classify`, table-driven, no ML, no
+embeddings). Signals, in precedence order:
+
+1. `long_context` — the estimated prompt is ≥ 32,000 tokens, or
+   the task names ≥ 6 file references. Input size dominates
+   wording: a window that cannot hold the input fails however the
+   task is phrased.
+2. The class with the most keyword hits among `code` (fix, bug,
+   debug, implement, refactor, compile, build, test, code,
+   function, patch, failing, crash, lint, edit, repo — plus file
+   references when a code keyword is present or ≥ 3 files are
+   named), `reasoning` (plan, design, analyze, compare, prove,
+   explain, why, trade-off, evaluate, architecture, strategy,
+   decide, review, research), and `quick` (summarize, extract,
+   format, translate, list, rename, convert, shorten, sort, count).
+   Ties break code → reasoning → quick.
+3. `general` — nothing scored.
+
+**Scoring** (`router::decide`), per candidate, from the harness's
+own catalogue only:
+
+- **Fit**: the model's curated tier (`spec::model_caps`:
+  frontier / strong / standard / fast) mapped to the class. For
+  most classes stronger is a better fit; `quick` inverts the scale
+  (adequacy — the smallest tier that does the job ranks first).
+  Code-specialized names (codex / codestral / coder) get a +1 bump
+  for code, reasoning-specialized names for reasoning. A model
+  with **no tier data is "unknown fit" and never outranks a
+  known-fit model on fit**.
+- **Cost**: the estimated task cost from `pricing.rs` (the run's
+  prompt tokens, or a documented 4,000-token assumption, plus
+  1,000 output tokens). Within the same fit, a known price beats
+  an unknown one and the cheaper known price wins. **An unknown
+  price is unknown — neutral, never $0, never "free".**
+- **Context window**: for `long_context`, a candidate whose
+  verified window cannot hold the input is ineligible — but only
+  when at least one candidate's window is verified sufficient;
+  otherwise nobody is filtered and the reason says so.
+
+**Budget**: `router_budget_per_task = <dollars>` — when set, only
+known-price candidates within the budget are considered. If none
+fits, the cheapest known-price candidate runs anyway and the
+decision records `over_budget` with the reason in words. If no
+candidate has a known price, the budget cannot be applied and the
+decision says that too.
+
+**Config**:
+
+```toml
+[models]
+mode = "router"                 # default "manual"
+candidates = ["anthropic:claude-sonnet-4-5", "anthropic:claude-haiku-4-5", "openai:gpt-5-mini"]
+router_budget_per_task = 0.05   # optional
+```
+
+Without `candidates`, the pool is primary + fallback. A CLI
+`--provider/--model` pair joins the pool. A candidate that cannot
+be built at startup warns and drops out; an empty pool is a hard
+error. The cross-family critic invariant is validated against
+every candidate. The configured primary is still built at startup
+(it is the session default and the `oah orchestrate` model), so it
+must be buildable even in router mode.
+
+**Behaviour**: `oah run` classifies once at start and runs on the
+pick; the failure-triggered fallback still applies on top. `task`
+subagent delegations are classified and routed per subtask, and
+the child's spend is attributed to the model that actually ran it.
+`oah chat` re-classifies every turn; `/model` pins a model, and
+pinned turns are recorded as manual decisions; a fallback switch
+in router-mode chat lasts only for its turn (the router re-decides
+the next one). Every decision lands in the session
+(`model_selected` event), in `trace.meta.model_decisions` (so
+`oah run --eval` and reports see it), and in a one-line notice.
+`oah route "<task>"` prints the classification, the ranked
+candidates with fit/cost (or "unknown"), and the pick + reason —
+it builds no providers and calls no model.
+
+**Honest limits**: the classifier is a heuristic over the task
+text — it will sometimes misclassify, and the recorded signals let
+you see why. Tiers are curated only for models already in the
+catalogue, and only as coarse tiers; anything else is unknown fit.
+There is no live-cost learning: prices come from the static
+catalogue table, estimates use fixed output-token assumptions,
+and outcomes do not yet feed back into picks. `oah orchestrate`
+phase agents are not routed (they run on the configured primary).
 
 ## What was deliberately NOT copied, and why
 
@@ -64,10 +159,14 @@ are mapped in their own rows below.
   token-overlap over JSONL; learned similarity edges are future
   work, not implemented. The graph is two JSONL files, same format
   as sessions.
-- **Cost-based model routing.** Routing switches on failure
-  (provider errors, critic rejection) only. Picking a model
-  because it is cheaper for a step is a different system and is
-  not built; do not describe routing as cost-optimizing.
+- **Cost-based switching.** The failure-triggered routing above
+  switches on failure (provider errors, critic rejection) only —
+  it never moves a run mid-flight because another model is
+  cheaper. Up-front model *selection* is a different, separate
+  system: the opt-in router (see "The model router" above) picks
+  once per task by fit first and cost second, from the static
+  catalogue. Do not describe either as live cost optimization:
+  neither learns prices or outcomes at runtime.
 - **A hook sandbox.** Hooks are the user's own shell commands,
   run with the user's permissions. The harness bounds them
   (timeout, output cap, deny only via `pre_tool` exit 2) but does
@@ -108,3 +207,14 @@ are mapped in their own rows below.
   `oah run` / `oah chat`. Hooks: `budget_warning` only fires when
   the model's price is known (an unknown price cannot be compared
   to a budget honestly).
+- **Router limits.** The classifier is a keyword heuristic over
+  the task text (signals are recorded with every decision, so a
+  wrong class is at least explainable). Capability tiers are
+  curated only for catalogue models — a model outside the table
+  is unknown fit forever until someone curates it. Estimates use
+  the catalogue's static prices and a fixed 1,000-output-token
+  assumption; there is no live-cost learning and no feedback from
+  run outcomes into future picks yet. `oah orchestrate` is not
+  routed. In router mode the configured primary must still be
+  buildable at startup (it backs orchestrate and the session
+  default), even though routed runs start on the pool's pick.
