@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 — 2026-12-03
 
 - **Outcome-fed routing** (see `docs/ORCHESTRATOR.md`,
   "Outcome-fed routing"): the router now learns from results.
