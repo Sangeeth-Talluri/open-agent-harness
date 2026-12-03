@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.4 — 2026-12-03
+
+- **Security fix: human-only gate evasion.** The gate matched
+  human-only command patterns as literal text, so a command re-issued
+  through a wrapper (e.g. a Python subprocess call spelling the
+  command as data) slipped past and executed — found live when a
+  wrapped `git push` went through despite the gate. Pattern matching
+  now normalizes separators before matching; adversarial re-runs
+  (direct, bare, and wrapped pushes) are all denied.
+- **Fix: MCP tool schemas on Gemini.** Gemini accepts only its
+  OpenAPI Schema subset in function declarations and rejected MCP
+  servers' richer JSON Schemas with a 400. MCP tool schemas are now
+  sanitized to the subset before being sent.
+- Full live feature-verification matrix (24 items: MCP, routing,
+  swarm, teams, compaction, resume, gates, hooks, verify, evals) in
+  `docs/live-verification-2026-12-03.md`.
+
 ## 0.2.3 — 2026-12-03
 
 First live-model verified release — the full suite (run, streaming,
