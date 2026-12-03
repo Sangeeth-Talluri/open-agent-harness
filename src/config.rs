@@ -387,8 +387,36 @@ command = "server-fs"
         assert!(srv.args.is_empty());
         assert!(srv.env.is_empty());
         assert_eq!(srv.timeout_secs, 30);
+        assert!(!srv.is_http());
+        assert!(srv.validate_transport().is_ok());
         let empty: Config = toml::from_str("").unwrap();
         assert!(empty.mcp.servers.is_empty());
+    }
+
+    #[test]
+    fn mcp_http_server_parses() {
+        let text = r#"
+[[mcp.servers]]
+name = "remote"
+url = "https://mcp.example.com/mcp"
+bearer_env = "EXAMPLE_MCP_TOKEN"
+timeout_secs = 5
+"#;
+        let cfg: Config = toml::from_str(text).unwrap();
+        let srv = &cfg.mcp.servers[0];
+        assert!(srv.is_http());
+        assert_eq!(srv.url.as_deref(), Some("https://mcp.example.com/mcp"));
+        assert_eq!(srv.bearer_env.as_deref(), Some("EXAMPLE_MCP_TOKEN"));
+        assert_eq!(srv.command, None);
+        assert!(srv.validate_transport().is_ok());
+        // Both transports named, or neither: fail closed.
+        let both: Config = toml::from_str(
+            "[[mcp.servers]]\nname = \"x\"\ncommand = \"c\"\nurl = \"http://h/mcp\"\n",
+        )
+        .unwrap();
+        assert!(both.mcp.servers[0].validate_transport().is_err());
+        let neither: Config = toml::from_str("[[mcp.servers]]\nname = \"x\"\n").unwrap();
+        assert!(neither.mcp.servers[0].validate_transport().is_err());
     }
 
     #[test]
@@ -558,7 +586,7 @@ MCP_STUB_MODE = "test"
         assert_eq!(cfg.mcp.servers.len(), 1);
         let srv = &cfg.mcp.servers[0];
         assert_eq!(srv.name, "stub");
-        assert_eq!(srv.command, "mcp-stub");
+        assert_eq!(srv.command.as_deref(), Some("mcp-stub"));
         assert_eq!(srv.args, vec!["--fast".to_string()]);
         assert_eq!(srv.timeout_secs, 10);
         assert_eq!(srv.env.get("MCP_STUB_MODE").map(|s| s.as_str()), Some("test"));

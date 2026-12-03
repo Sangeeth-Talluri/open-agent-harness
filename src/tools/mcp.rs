@@ -1,4 +1,4 @@
-//! MCP (Model Context Protocol) over stdio — client side.
+//! MCP (Model Context Protocol) client — stdio and HTTP transports.
 //!
 //! Design doc: `docs/plans/unified-loop-orchestrator.md` §2 and §5.
 //! The constraint is absolute: MCP tools are second-class in no way.
@@ -11,14 +11,22 @@
 //! `tools/list` response means zero tools are registered and the
 //! caller gets an error naming the server.
 //!
-//! Protocol: JSON-RPC 2.0, newline-delimited, over the server child's
-//! stdin/stdout. Protocol version `2024-11-05`. No new dependencies:
-//! tokio process + serde_json only. No network, no real MCP servers
-//! are downloaded or run by this code — the server command comes from
-//! the user's own `oah.toml`.
+//! Protocol: JSON-RPC 2.0, protocol version `2024-11-05`. Two
+//! transports, one client API:
 //!
-//! Server stderr is drained to our stderr (tagged per server) and
-//! never leaks into tool results.
+//! - **stdio**: newline-delimited JSON-RPC over a server child's
+//!   stdin/stdout (the original transport). Server stderr is drained
+//!   to our stderr (tagged per server) and never leaks into tool
+//!   results. No real MCP servers are downloaded or run by this
+//!   code — the server command comes from the user's own `oah.toml`.
+//! - **streamable HTTP**: JSON-RPC over HTTP POST to a configured
+//!   `url`; responses may be a single JSON body or an SSE stream of
+//!   messages (the client picks the one whose `id` matches). The
+//!   `Mcp-Session-Id` header is captured at initialize and echoed
+//!   on later requests. Auth is a static bearer token read from an
+//!   environment variable named in config (`bearer_env`) — never a
+//!   token value in the config file, and never logged. There is no
+//!   OAuth flow for MCP yet (a stated limit).
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -106,7 +114,8 @@ fn default_timeout_secs() -> u64 {
     DEFAULT_TIMEOUT_SECS
 }
 
-/// One MCP server from `oah.toml`:
+/// One MCP server from `oah.toml`. Exactly one transport must be
+/// configured — `command` (stdio) or `url` (streamable HTTP):
 ///
 /// ```toml
 /// [[mcp.servers]]
@@ -117,15 +126,32 @@ fn default_timeout_secs() -> u64 {
 ///
 /// [mcp.servers.env]
 /// FOO = "bar"
+///
+/// [[mcp.servers]]
+/// name = "remote-tools"
+/// url = "https://mcp.example.com/mcp"
+/// bearer_env = "EXAMPLE_MCP_TOKEN"
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
-    pub command: String,
+    /// stdio transport: the server command. Mutually exclusive
+    /// with `url`.
+    #[serde(default)]
+    pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// HTTP transport: the streamable-HTTP endpoint. Mutually
+    /// exclusive with `command`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// HTTP transport: name of the environment variable holding
+    /// the bearer token. The value is read at connect time and
+    /// never stored in config, printed, or logged.
+    #[serde(default)]
+    pub bearer_env: Option<String>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -133,6 +159,30 @@ pub struct McpServerConfig {
 impl McpServerConfig {
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs.max(1))
+    }
+
+    /// True when this server uses the HTTP transport.
+    pub fn is_http(&self) -> bool {
+        self.url.is_some()
+    }
+
+    /// Fail closed on a misconfigured transport: exactly one of
+    /// `command` / `url` must be set. Neither means there is no
+    /// way to reach the server; both is ambiguous.
+    pub fn validate_transport(&self) -> Result<(), McpError> {
+        match (&self.command, &self.url) {
+            (Some(_), Some(_)) => Err(McpError::protocol(
+                &self.name,
+                "connect",
+                "config sets both 'command' (stdio) and 'url' (HTTP); set exactly one",
+            )),
+            (None, None) => Err(McpError::protocol(
+                &self.name,
+                "connect",
+                "config sets neither 'command' (stdio) nor 'url' (HTTP); set exactly one",
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -292,32 +342,69 @@ impl Drop for State {
     }
 }
 
-/// A stdio MCP client: one server child process, JSON-RPC 2.0 over its
-/// stdin/stdout. Cheap to clone — clones share the one connection.
+/// Connection state for the HTTP transport. There is no child
+/// process: requests are independent POSTs, linked by the session
+/// id the server issued at initialize (when it issues one).
+struct HttpState {
+    client: reqwest::Client,
+    /// Bearer token resolved from the environment at connect time.
+    /// Never logged, never in a Debug impl.
+    bearer: Mutex<Option<String>>,
+    session_id: Mutex<Option<String>>,
+    next_id: Mutex<u64>,
+    /// Set by the initialize handshake; cleared by `shutdown`.
+    ready: Mutex<bool>,
+}
+
+/// The transport behind an [`McpClient`]. Both speak the same
+/// JSON-RPC and share `discover` / `call_tool` / `ping`.
+enum Transport {
+    Stdio(Arc<State>),
+    Http(Arc<HttpState>),
+}
+
+/// An MCP client: one server, over stdio (a child process) or
+/// streamable HTTP. Cheap to clone — clones share the one
+/// connection.
 #[derive(Clone)]
 pub struct McpClient {
     config: McpServerConfig,
-    state: Arc<State>,
+    transport: Arc<Transport>,
 }
 
 impl std::fmt::Debug for McpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpClient")
             .field("server", &self.config.name)
-            .field("command", &self.config.command)
+            .field(
+                "transport",
+                &if self.config.is_http() { "http" } else { "stdio" },
+            )
             .field("connected", &self.is_connected())
             .finish()
     }
 }
 
 impl McpClient {
-    /// Build an unconnected client (no process spawned yet).
+    /// Build an unconnected client (no process spawned, no HTTP
+    /// request made yet).
     pub fn new(config: McpServerConfig) -> Self {
+        let transport = if config.is_http() {
+            Transport::Http(Arc::new(HttpState {
+                client: reqwest::Client::new(),
+                bearer: Mutex::new(None),
+                session_id: Mutex::new(None),
+                next_id: Mutex::new(1),
+                ready: Mutex::new(false),
+            }))
+        } else {
+            Transport::Stdio(Arc::new(State {
+                conn: Mutex::new(None),
+            }))
+        };
         McpClient {
             config,
-            state: Arc::new(State {
-                conn: Mutex::new(None),
-            }),
+            transport: Arc::new(transport),
         }
     }
 
@@ -339,17 +426,36 @@ impl McpClient {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.state
-            .conn
-            .try_lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false)
+        match &*self.transport {
+            Transport::Stdio(state) => state
+                .conn
+                .try_lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false),
+            Transport::Http(state) => state
+                .ready
+                .try_lock()
+                .map(|g| *g)
+                .unwrap_or(false),
+        }
+    }
+
+    /// Connect on the configured transport and run the
+    /// `initialize` + `notifications/initialized` handshake. A
+    /// config naming both transports or neither fails closed here.
+    pub async fn connect(&self) -> Result<(), McpError> {
+        self.config.validate_transport()?;
+        match &*self.transport {
+            Transport::Stdio(state) => self.connect_stdio(state).await,
+            Transport::Http(state) => self.connect_http(state).await,
+        }
     }
 
     /// Spawn the server child and run the initialize handshake.
-    pub async fn connect(&self) -> Result<(), McpError> {
+    async fn connect_stdio(&self, state: &State) -> Result<(), McpError> {
         let server = self.config.name.clone();
-        let mut cmd = tokio::process::Command::new(&self.config.command);
+        let command = self.config.command.clone().unwrap_or_default();
+        let mut cmd = tokio::process::Command::new(&command);
         cmd.args(&self.config.args)
             .envs(&self.config.env)
             .stdin(std::process::Stdio::piped())
@@ -358,7 +464,7 @@ impl McpClient {
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| McpError::Spawn {
             server: server.clone(),
-            command: self.config.command.clone(),
+            command: command.clone(),
             detail: e.to_string(),
         })?;
         let stdin = child.stdin.take().ok_or_else(|| {
@@ -385,7 +491,7 @@ impl McpClient {
             }
         });
         {
-            let mut guard = self.state.conn.lock().await;
+            let mut guard = state.conn.lock().await;
             *guard = Some(Conn {
                 child,
                 stdin,
@@ -412,12 +518,12 @@ impl McpClient {
         let result = match result {
             Ok(r) => r,
             Err(e) => {
-                self.kill_locked().await;
+                kill_locked(state).await;
                 return Err(e);
             }
         };
         if result.get("protocolVersion").and_then(|v| v.as_str()).is_none() {
-            self.kill_locked().await;
+            kill_locked(state).await;
             return Err(McpError::protocol(
                 &server,
                 "initialize",
@@ -425,13 +531,10 @@ impl McpClient {
             ));
         }
         if let Err(e) = self
-            .notify(
-                "notifications/initialized",
-                json!({}),
-            )
+            .notify("notifications/initialized", json!({}))
             .await
         {
-            self.kill_locked().await;
+            kill_locked(state).await;
             return Err(e);
         }
         Ok(())
@@ -439,8 +542,20 @@ impl McpClient {
 
     /// Send a notification (no response expected).
     async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
+        match &*self.transport {
+            Transport::Stdio(state) => self.notify_stdio(state, method, params).await,
+            Transport::Http(state) => self.notify_http(state, method, params).await,
+        }
+    }
+
+    async fn notify_stdio(
+        &self,
+        state: &State,
+        method: &str,
+        params: Value,
+    ) -> Result<(), McpError> {
         let server = self.config.name.clone();
-        let mut guard = self.state.conn.lock().await;
+        let mut guard = state.conn.lock().await;
         let conn = guard.as_mut().ok_or_else(|| McpError::Closed {
             server: server.clone(),
         })?;
@@ -460,12 +575,35 @@ impl McpClient {
         Ok(())
     }
 
-    /// One request/response round trip. On timeout, EOF, I/O error or
-    /// protocol error the child is killed and the connection cleared,
-    /// so no later call can read a stale or mismatched reply.
+    /// One request/response round trip on the configured transport.
     async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+        match &*self.transport {
+            Transport::Stdio(state) => self.request_stdio(state, method, params).await,
+            Transport::Http(state) => {
+                // After `shutdown` (or before `connect`) an HTTP
+                // client is closed: fail as Closed instead of
+                // silently reviving the session.
+                if !*state.ready.lock().await {
+                    return Err(McpError::Closed {
+                        server: self.config.name.clone(),
+                    });
+                }
+                self.request_http(state, method, params).await
+            }
+        }
+    }
+
+    /// Stdio round trip. On timeout, EOF, I/O error or protocol
+    /// error the child is killed and the connection cleared, so no
+    /// later call can read a stale or mismatched reply.
+    async fn request_stdio(
+        &self,
+        state: &State,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, McpError> {
         let server = self.config.name.clone();
-        let mut guard = self.state.conn.lock().await;
+        let mut guard = state.conn.lock().await;
         let conn = guard.as_mut().ok_or_else(|| McpError::Closed {
             server: server.clone(),
         })?;
@@ -480,11 +618,11 @@ impl McpClient {
         match tokio::time::timeout(self.config.timeout(), write).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                self.kill_guard(&mut guard);
+                kill_guard(&mut guard);
                 return Err(McpError::io(&server, method, e));
             }
             Err(_) => {
-                self.kill_guard(&mut guard);
+                kill_guard(&mut guard);
                 return Err(McpError::Timeout {
                     server,
                     method: method.to_string(),
@@ -497,7 +635,7 @@ impl McpClient {
         match tokio::time::timeout(self.config.timeout(), read).await {
             Ok(Ok(0)) => {
                 // EOF: the server exited or closed stdout.
-                self.kill_guard(&mut guard);
+                kill_guard(&mut guard);
                 Err(McpError::protocol(
                     &server,
                     method,
@@ -507,16 +645,16 @@ impl McpClient {
             Ok(Ok(_)) => match decode_response(&buf, &server, method, id) {
                 Ok(v) => Ok(v),
                 Err(e) => {
-                    self.kill_guard(&mut guard);
+                    kill_guard(&mut guard);
                     Err(e)
                 }
             },
             Ok(Err(e)) => {
-                self.kill_guard(&mut guard);
+                kill_guard(&mut guard);
                 Err(McpError::io(&server, method, e))
             }
             Err(_) => {
-                self.kill_guard(&mut guard);
+                kill_guard(&mut guard);
                 Err(McpError::Timeout {
                     server,
                     method: method.to_string(),
@@ -526,18 +664,209 @@ impl McpClient {
         }
     }
 
-    /// Kill the child (if any) and clear the connection. Caller must
-    /// hold the connection lock.
-    fn kill_guard(&self, guard: &mut tokio::sync::MutexGuard<'_, Option<Conn>>) {
-        if let Some(mut conn) = guard.take() {
-            conn.stderr_task.abort();
-            let _ = conn.child.start_kill();
+    /// The HTTP transport's initialize handshake: resolve the
+    /// bearer token from the environment (naming the variable,
+    /// never the value, on failure), POST `initialize`, capture
+    /// any `Mcp-Session-Id`, then send `notifications/initialized`.
+    async fn connect_http(&self, state: &HttpState) -> Result<(), McpError> {
+        let server = self.config.name.clone();
+        if let Some(var) = &self.config.bearer_env {
+            let token = std::env::var(var).map_err(|_| {
+                McpError::protocol(
+                    &server,
+                    "initialize",
+                    format!(
+                        "bearer_env names environment variable '{var}', which is not set (the token value is never read from config)"
+                    ),
+                )
+            })?;
+            if token.trim().is_empty() {
+                return Err(McpError::protocol(
+                    &server,
+                    "initialize",
+                    format!("bearer_env environment variable '{var}' is set but empty"),
+                ));
+            }
+            *state.bearer.lock().await = Some(token);
+        }
+        let result = self
+            .request_http(
+                state,
+                "initialize",
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "open-agent-harness",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            )
+            .await?;
+        if result.get("protocolVersion").and_then(|v| v.as_str()).is_none() {
+            return Err(McpError::protocol(
+                &server,
+                "initialize",
+                "initialize result has no \"protocolVersion\"",
+            ));
+        }
+        self.notify_http(state, "notifications/initialized", json!({}))
+            .await?;
+        *state.ready.lock().await = true;
+        Ok(())
+    }
+
+    /// One HTTP round trip: POST the JSON-RPC request, honouring
+    /// the per-request timeout. The response is either a single
+    /// JSON body or an SSE stream of messages — for SSE, the
+    /// message whose `id` matches is the response; notifications
+    /// interleaved in the stream are skipped. Any
+    /// `Mcp-Session-Id` header is captured for later requests.
+    async fn request_http(
+        &self,
+        state: &HttpState,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, McpError> {
+        let server = self.config.name.clone();
+        let url = self.config.url.clone().unwrap_or_default();
+        let id = {
+            let mut next = state.next_id.lock().await;
+            let id = *next;
+            *next += 1;
+            id
+        };
+        let body = encode_request(id, method, params);
+        let timeout = self.config.timeout();
+        let send = async {
+            let resp = self
+                .http_post(state, &url, body)
+                .await
+                .map_err(|e| McpError::Io {
+                    server: server.clone(),
+                    method: method.to_string(),
+                    detail: e.to_string(),
+                })?;
+            let status = resp.status();
+            self.capture_session(state, &resp).await;
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let text = resp.text().await.map_err(|e| McpError::Io {
+                server: server.clone(),
+                method: method.to_string(),
+                detail: e.to_string(),
+            })?;
+            if !status.is_success() {
+                let snippet: String = text.chars().take(300).collect();
+                return Err(McpError::protocol(
+                    &server,
+                    method,
+                    format!("HTTP {status}: {snippet}"),
+                ));
+            }
+            if content_type.contains("text/event-stream") {
+                pick_sse_response(&text, &server, method, id)
+            } else {
+                decode_response(text.trim(), &server, method, id)
+            }
+        };
+        match tokio::time::timeout(timeout, send).await {
+            Ok(r) => r,
+            Err(_) => Err(McpError::Timeout {
+                server,
+                method: method.to_string(),
+                timeout_secs: self.config.timeout_secs,
+            }),
         }
     }
 
-    async fn kill_locked(&self) {
-        let mut guard = self.state.conn.lock().await;
-        self.kill_guard(&mut guard);
+    /// POST a notification: streamable HTTP answers `202 Accepted`
+    /// with an empty body. Any 2xx is accepted; anything else is a
+    /// protocol error naming the status.
+    async fn notify_http(
+        &self,
+        state: &HttpState,
+        method: &str,
+        params: Value,
+    ) -> Result<(), McpError> {
+        let server = self.config.name.clone();
+        let url = self.config.url.clone().unwrap_or_default();
+        let body = encode_notification(method, params);
+        let timeout = self.config.timeout();
+        let send = async {
+            let resp = self
+                .http_post(state, &url, body)
+                .await
+                .map_err(|e| McpError::Io {
+                    server: server.clone(),
+                    method: method.to_string(),
+                    detail: e.to_string(),
+                })?;
+            let status = resp.status();
+            self.capture_session(state, &resp).await;
+            if status.is_success() {
+                Ok(())
+            } else {
+                Err(McpError::protocol(
+                    &server,
+                    method,
+                    format!("notification answered HTTP {status}"),
+                ))
+            }
+        };
+        match tokio::time::timeout(timeout, send).await {
+            Ok(r) => r,
+            Err(_) => Err(McpError::Timeout {
+                server,
+                method: method.to_string(),
+                timeout_secs: self.config.timeout_secs,
+            }),
+        }
+    }
+
+    /// Build one POST with the shared headers: JSON content type,
+    /// both response shapes accepted, the bearer token when
+    /// configured, the session id once issued, and the negotiated
+    /// protocol version. The token is attached here and nowhere
+    /// else — it never appears in errors or logs.
+    async fn http_post(
+        &self,
+        state: &HttpState,
+        url: &str,
+        body: String,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let mut builder = state
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
+            .header("mcp-protocol-version", MCP_PROTOCOL_VERSION);
+        if let Some(token) = state.bearer.lock().await.as_ref() {
+            builder = builder.bearer_auth(token);
+        }
+        if let Some(sid) = state.session_id.lock().await.as_ref() {
+            builder = builder.header("mcp-session-id", sid.clone());
+        }
+        builder.body(body).send().await
+    }
+
+    async fn capture_session(&self, state: &HttpState, resp: &reqwest::Response) {
+        if let Some(sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+        {
+            if !sid.is_empty() {
+                *state.session_id.lock().await = Some(sid.to_string());
+            }
+        }
     }
 
     /// `ping` — the server must answer `{}`.
@@ -631,19 +960,77 @@ impl McpClient {
     /// Clean shutdown: close stdin, wait briefly for exit, then kill.
     /// Safe to call more than once.
     pub async fn shutdown(&self) {
-        let mut guard = self.state.conn.lock().await;
-        if let Some(mut conn) = guard.take() {
-            conn.stderr_task.abort();
-            let _ = conn.stdin.shutdown().await;
-            match tokio::time::timeout(Duration::from_secs(5), conn.child.wait()).await {
-                Ok(_) => {}
-                Err(_) => {
-                    let _ = conn.child.kill().await;
-                    let _ = conn.child.wait().await;
+        match &*self.transport {
+            Transport::Stdio(state) => {
+                let mut guard = state.conn.lock().await;
+                if let Some(mut conn) = guard.take() {
+                    conn.stderr_task.abort();
+                    let _ = conn.stdin.shutdown().await;
+                    match tokio::time::timeout(Duration::from_secs(5), conn.child.wait()).await {
+                        Ok(_) => {}
+                        Err(_) => {
+                            let _ = conn.child.kill().await;
+                            let _ = conn.child.wait().await;
+                        }
+                    }
                 }
+            }
+            Transport::Http(state) => {
+                // No process to stop and no session to keep: mark
+                // the client closed so later calls fail as Closed
+                // instead of silently reviving it. (A best-effort
+                // HTTP DELETE session termination is not sent —
+                // servers expire idle sessions on their own.)
+                *state.ready.lock().await = false;
             }
         }
     }
+}
+
+/// Kill the stdio child (if any) and clear the connection. Caller
+/// must hold the connection lock.
+fn kill_guard(guard: &mut tokio::sync::MutexGuard<'_, Option<Conn>>) {
+    if let Some(mut conn) = guard.take() {
+        conn.stderr_task.abort();
+        let _ = conn.child.start_kill();
+    }
+}
+
+async fn kill_locked(state: &State) {
+    let mut guard = state.conn.lock().await;
+    kill_guard(&mut guard);
+}
+
+/// Pick the response to request `expected_id` out of an SSE body:
+/// each `data:` line is one JSON message; notifications (no `id`)
+/// and responses to other requests are skipped. No match is a
+/// protocol error — never a guess at which message was meant.
+fn pick_sse_response(
+    body: &str,
+    server: &str,
+    method: &str,
+    expected_id: u64,
+) -> Result<Value, McpError> {
+    for line in body.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if v.get("id").and_then(|i| i.as_u64()) == Some(expected_id) {
+            return decode_response(data, server, method, expected_id);
+        }
+    }
+    Err(McpError::protocol(
+        server,
+        method,
+        format!("SSE response stream has no message with id {expected_id}"),
+    ))
 }
 
 // ---------------- McpTool: a remote tool as a harness Tool ----------------
@@ -699,9 +1086,11 @@ mod tests {
     fn test_config() -> McpServerConfig {
         McpServerConfig {
             name: "test".to_string(),
-            command: "true".to_string(),
+            command: Some("true".to_string()),
             args: vec![],
             env: HashMap::new(),
+            url: None,
+            bearer_env: None,
             timeout_secs: 30,
         }
     }
@@ -811,9 +1200,11 @@ mod tests {
     async fn spawn_failure_names_server_and_command() {
         let cfg = McpServerConfig {
             name: "nope".to_string(),
-            command: "/definitely/not/a/real/binary".to_string(),
+            command: Some("/definitely/not/a/real/binary".to_string()),
             args: vec![],
             env: HashMap::new(),
+            url: None,
+            bearer_env: None,
             timeout_secs: 5,
         };
         let err = McpClient::spawn(cfg).await.unwrap_err();
@@ -827,9 +1218,11 @@ mod tests {
         // `true` exits 0 at once: initialize gets EOF, never tools.
         let cfg = McpServerConfig {
             name: "quitter".to_string(),
-            command: "true".to_string(),
+            command: Some("true".to_string()),
             args: vec![],
             env: HashMap::new(),
+            url: None,
+            bearer_env: None,
             timeout_secs: 5,
         };
         let err = McpClient::spawn(cfg).await.unwrap_err();
@@ -842,9 +1235,11 @@ mod tests {
         // `sleep` never answers: initialize must time out, not hang.
         let cfg = McpServerConfig {
             name: "silent".to_string(),
-            command: "sleep".to_string(),
+            command: Some("sleep".to_string()),
             args: vec!["30".to_string()],
             env: HashMap::new(),
+            url: None,
+            bearer_env: None,
             timeout_secs: 1,
         };
         let err = McpClient::spawn(cfg).await.unwrap_err();
