@@ -35,7 +35,7 @@ use open_agent_harness::tools::{
     mcp::McpClient, AllowGate, Approval, ApprovalGate, DenyGate, ToolContext, ToolRegistry,
 };
 use open_agent_harness::types::{Message, Usage};
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[derive(Parser)]
 #[command(name = "oah", version, about = "OpenAgentHarness — a Rust agent harness for every major LLM")]
@@ -2323,87 +2323,152 @@ async fn run_swarm_build(
         executor_provider.clone(),
         roles.executor.model.clone(),
     ));
-    let mut handles = Vec::new();
-    for track in &plan.tracks {
-        let c = coordinator.clone();
-        let owned = if track.owned_files.is_empty() {
-            "(none declared)".to_string()
-        } else {
-            track.owned_files.join(", ")
-        };
-        let prompt = format!(
-            "You are a swarm worker implementing one track of a larger task.\n\nOVERALL TASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nYOUR TRACK: {}\n{}\nOwned files: {}\nDone criteria: {}\n\nImplement only your track. When finished, summarize what you did and how the done criteria are met.",
-            contract.to_markdown(),
-            track.name,
-            track.task,
-            owned,
-            track.done_criteria
-        );
-        handles.push(tokio::spawn(async move {
-            let mut ev = NullEvents;
-            c.run_delegated("orchestrate/build", &prompt, "swarm fan-out", &mut ev)
-                .await
-                .map_err(|e| e.to_string())
-        }));
+    // Frontier scheduling: run the ready frontier (blockers all
+    // done) concurrently, recompute after each wave. A worker the
+    // human-only gate stopped marks its track human-blocked —
+    // surfaced in the frontier report, never retried; tracks
+    // declared human_only are never spawned at all.
+    let mut results: Vec<
+        Option<std::result::Result<open_agent_harness::agent::DelegatedOutcome, String>>,
+    > = plan.tracks.iter().map(|_| None).collect();
+    let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut failed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut human_blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for t in &plan.tracks {
+        if t.human_only {
+            human_blocked.insert(t.name.clone());
+            println!(
+                "[oah orchestrate] swarm track '{}': human-only — waiting on a human, no worker spawned",
+                t.name
+            );
+        }
     }
-    let mut results: Vec<std::result::Result<open_agent_harness::agent::DelegatedOutcome, String>> =
-        Vec::new();
-    for h in handles {
-        results.push(match h.await {
-            Ok(r) => r,
-            Err(e) => Err(format!("worker task failed to join: {e}")),
-        });
-    }
-
-    // Aggregate the workers; find the first stop, if any.
     let mut total_usage = Usage::default();
     let mut total_cost: Option<f64> = Some(0.0);
     let mut total_steps = 0usize;
     let mut stopped: Option<open_agent_harness::agent::AgentStop> = None;
     let mut stop_detail = String::new();
     let mut budget_stop = false;
-    for (i, track) in plan.tracks.iter().enumerate() {
-        match &results[i] {
-            Ok(o) => {
-                total_usage.add(&o.usage);
-                match (total_cost, o.cost_usd) {
-                    (Some(acc), Some(c)) => total_cost = Some(acc + c),
-                    _ => total_cost = None,
-                }
-                total_steps += o.steps;
-                println!(
-                    "[oah orchestrate] swarm worker '{}': {} ({} steps)",
-                    track.name,
-                    o.stop.as_str(),
-                    o.steps
-                );
-                if stopped.is_none()
-                    && o.stop != open_agent_harness::agent::AgentStop::Completed
-                {
-                    budget_stop = matches!(
-                        o.stop,
-                        open_agent_harness::agent::AgentStop::TokenBudget
-                            | open_agent_harness::agent::AgentStop::CostBudget
-                    );
-                    stop_detail = format!(
-                        "worker '{}' stopped ({})",
+    loop {
+        if stopped.is_some() {
+            break;
+        }
+        let ready: Vec<usize> = plan
+            .ready_indices(&done)
+            .into_iter()
+            .filter(|&i| results[i].is_none())
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        let mut handles = Vec::new();
+        for &i in &ready {
+            let track = &plan.tracks[i];
+            let c = coordinator.clone();
+            let owned = if track.owned_files.is_empty() {
+                "(none declared)".to_string()
+            } else {
+                track.owned_files.join(", ")
+            };
+            let prompt = format!(
+                "You are a swarm worker implementing one track of a larger task.\n\nOVERALL TASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nYOUR TRACK: {}\n{}\nOwned files: {}\nDone criteria: {}\n\nImplement only your track. When finished, summarize what you did and how the done criteria are met.",
+                contract.to_markdown(),
+                track.name,
+                track.task,
+                owned,
+                track.done_criteria
+            );
+            handles.push((
+                i,
+                tokio::spawn(async move {
+                    let mut ev = NullEvents;
+                    c.run_delegated("orchestrate/build", &prompt, "swarm fan-out", &mut ev)
+                        .await
+                        .map_err(|e| e.to_string())
+                }),
+            ));
+        }
+        for (i, h) in handles {
+            let track = &plan.tracks[i];
+            let r = match h.await {
+                Ok(r) => r,
+                Err(e) => Err(format!("worker task failed to join: {e}")),
+            };
+            match &r {
+                Ok(o) => {
+                    total_usage.add(&o.usage);
+                    match (total_cost, o.cost_usd) {
+                        (Some(acc), Some(c)) => total_cost = Some(acc + c),
+                        _ => total_cost = None,
+                    }
+                    total_steps += o.steps;
+                    println!(
+                        "[oah orchestrate] swarm worker '{}': {} ({} steps)",
                         track.name,
-                        o.stop.as_str()
+                        o.stop.as_str(),
+                        o.steps
                     );
-                    stopped = Some(o.stop.clone());
+                    if o.stop == open_agent_harness::agent::AgentStop::Completed {
+                        done.insert(track.name.clone());
+                    } else {
+                        let blocks = human_only_blocks_in_trace(&o.trace);
+                        if !blocks.is_empty() {
+                            human_blocked.insert(track.name.clone());
+                            println!(
+                                "[oah orchestrate] swarm worker '{}': blocked on human-only action(s): {}",
+                                track.name,
+                                blocks.join(", ")
+                            );
+                        } else {
+                            failed.insert(track.name.clone());
+                        }
+                        if stopped.is_none() {
+                            budget_stop = matches!(
+                                o.stop,
+                                open_agent_harness::agent::AgentStop::TokenBudget
+                                    | open_agent_harness::agent::AgentStop::CostBudget
+                            );
+                            stop_detail = format!(
+                                "worker '{}' stopped ({})",
+                                track.name,
+                                o.stop.as_str()
+                            );
+                            stopped = Some(o.stop.clone());
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("[oah orchestrate] swarm worker '{}': FAILED — {e}", track.name);
+                    failed.insert(track.name.clone());
+                    if stopped.is_none() {
+                        stop_detail = format!("worker '{}' failed: {e}", track.name);
+                        stopped = Some(open_agent_harness::agent::AgentStop::ProviderError(
+                            e.clone(),
+                        ));
+                    }
                 }
             }
-            Err(e) => {
-                println!("[oah orchestrate] swarm worker '{}': FAILED — {e}", track.name);
-                if stopped.is_none() {
-                    stop_detail = format!("worker '{}' failed: {e}", track.name);
-                    stopped = Some(open_agent_harness::agent::AgentStop::ProviderError(
-                        e.clone(),
-                    ));
-                }
-            }
+            results[i] = Some(r);
         }
     }
+    // If the frontier stalled with work unrun because it waits on
+    // a human, that — not a worker failure — is the stop reason.
+    if stopped.is_none() && !human_blocked.is_empty() {
+        let unrun = plan.tracks.iter().filter(|t| {
+            !done.contains(&t.name) && !failed.contains(&t.name)
+        }).count();
+        if unrun > 0 {
+            stop_detail = format!(
+                "frontier stalled: {} track(s) wait on a human ({}); {} track(s) never ran",
+                human_blocked.len(),
+                human_blocked.iter().cloned().collect::<Vec<_>>().join(", "),
+                unrun
+            );
+            stopped = Some(open_agent_harness::agent::AgentStop::Stopped);
+        }
+    }
+    let frontier = plan.frontier_report(&done, &failed, &human_blocked);
+    print!("{}", frontier.render());
     // The run budget binds the swarm as a whole, not just each
     // child: summed usage is checked before verification starts.
     if stopped.is_none() {
@@ -2432,8 +2497,12 @@ async fn run_swarm_build(
         .iter()
         .enumerate()
         .map(|(i, t)| match &results[i] {
-            Ok(o) => format!("### Track {} ({})\n{}", t.name, o.stop.as_str(), o.text),
-            Err(e) => format!("### Track {} (failed)\n(worker failed: {e})", t.name),
+            Some(Ok(o)) => format!("### Track {} ({})\n{}", t.name, o.stop.as_str(), o.text),
+            Some(Err(e)) => format!("### Track {} (failed)\n(worker failed: {e})", t.name),
+            None => format!(
+                "### Track {} (never ran)\n(never ran: blocked — see the frontier report)",
+                t.name
+            ),
         })
         .collect::<Vec<_>>()
         .join("\n\n");
@@ -2453,8 +2522,9 @@ async fn run_swarm_build(
                 .map(|&i| {
                     let t = &plan.tracks[i];
                     let body = match &results[i] {
-                        Ok(o) => o.text.clone(),
-                        Err(e) => format!("(worker failed: {e})"),
+                        Some(Ok(o)) => o.text.clone(),
+                        Some(Err(e)) => format!("(worker failed: {e})"),
+                        None => "(worker never ran)".to_string(),
                     };
                     format!(
                         "### Track {}\nTask: {}\nDone criteria: {}\n\nWorker output:\n{}",
@@ -2517,11 +2587,13 @@ async fn run_swarm_build(
         "assignment": assignment,
         "worker_stops": plan.tracks.iter().enumerate().map(|(i, t)| {
             let stop = match &results[i] {
-                Ok(o) => o.stop.as_str().to_string(),
-                Err(_) => "failed".to_string(),
+                Some(Ok(o)) => o.stop.as_str().to_string(),
+                Some(Err(_)) => "failed".to_string(),
+                None => "never_ran".to_string(),
             };
             (t.name.clone(), stop)
         }).collect::<std::collections::HashMap<_, _>>(),
+        "frontier": serde_json::to_value(&frontier).unwrap_or(json!(null)),
         "verdicts": verdicts,
         "budget_stop": budget_stop,
         "stopped": stopped.as_ref().map(|s| s.as_str()),
@@ -2536,7 +2608,7 @@ async fn run_swarm_build(
     for (i, track) in plan.tracks.iter().enumerate() {
         let mut span = Span::new("agent", &format!("swarm/worker:{}", track.name));
         match &results[i] {
-            Ok(o) => {
+            Some(Ok(o)) => {
                 span.tokens_in = o.trace.spans.iter().map(|s| s.tokens_in).sum();
                 span.tokens_out = o.trace.spans.iter().map(|s| s.tokens_out).sum();
                 span.children = o.trace.spans.clone();
@@ -2545,9 +2617,12 @@ async fn run_swarm_build(
                 }
                 span.meta = json!({"stop": o.stop.as_str(), "steps": o.steps});
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 span.error = Some(e.clone());
                 span.meta = json!({"stop": "failed"});
+            }
+            None => {
+                span.meta = json!({"stop": "never_ran"});
             }
         }
         swarm_span.children.push(span);
@@ -2722,7 +2797,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         .run(
             "orchestrate/plan",
             vec![Message::user_text(format!(
-                "Plan this task.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nIf the work splits into independent tracks that different workers could do in parallel, end your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\"}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers.",
+                "Plan this task.\n\nTASK:\n{task}\n\nBUILD CONTRACT:\n{}\n\nIf the work splits into independent tracks that different workers could do in parallel, end your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\", \"blocked_by\": [\"names of tracks that must finish first\"], \"human_only\": false}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers. Only declare blocked_by for true dependencies; a track that is itself a human-only procedure gets \"human_only\": true.",
                 contract.to_markdown()
             ))],
             None,
@@ -3619,6 +3694,43 @@ fn record_run_in_graph_and_memory(trace: &Trace, session_path: &std::path::Path)
 
 /// Record a verify run's checks in the graph as Check nodes, so the
 /// run's Verdict is justified by recorded checks (paper invariant 1).
+/// Subjects of human-only actions the gate denied anywhere in a
+/// trace (the registry's denial text rides in span errors), in
+/// first-attempt order, deduplicated. The frontier engine uses
+/// this to mark a swarm track human-blocked: it surfaces in the
+/// frontier report and is never retried around the gate.
+fn human_only_blocks_in_trace(trace: &Trace) -> Vec<String> {
+    fn scan(text: &str, out: &mut Vec<String>) {
+        let marker = "human-only action blocked: '";
+        let mut rest = text;
+        while let Some(start) = rest.find(marker) {
+            let after = &rest[start + marker.len()..];
+            let Some(end) = after.find('\'') else { break };
+            let subject = after[..end].to_string();
+            if !out.contains(&subject) {
+                out.push(subject);
+            }
+            rest = &after[end..];
+        }
+    }
+    fn walk(span: &Span, out: &mut Vec<String>) {
+        if let Some(e) = &span.error {
+            scan(e, out);
+        }
+        if let Value::String(s) = &span.outputs {
+            scan(s, out);
+        }
+        for child in &span.children {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    for span in &trace.spans {
+        walk(span, &mut out);
+    }
+    out
+}
+
 fn record_verify_in_graph(results: &[open_agent_harness::verify::CheckResult], label: &str) {
     record_verify_in_graph_scoped(results, label, None);
 }

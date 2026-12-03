@@ -238,6 +238,13 @@ pub struct BoardTask {
     /// Optional free-form name of what this task waits on.
     #[serde(default)]
     pub blocked_by: Option<String>,
+    /// Ids of other board tasks that must be Done before this
+    /// one may be claimed (the frontier engine on the board:
+    /// `board_claim` refuses while any listed blocker is not
+    /// Done). Distinct from the free-form `blocked_by` note,
+    /// which stays informational.
+    #[serde(default)]
+    pub blocked_by_list: Vec<u64>,
 }
 
 /// One blackboard note: the value plus who wrote it and when
@@ -1610,8 +1617,42 @@ impl Team {
     // ---------------- task board ----------------
 
     pub fn board_add(&self, actor: &str, title: &str, blocked_by: Option<&str>) -> Result<u64> {
+        self.board_add_inner(actor, title, blocked_by, &[])
+    }
+
+    /// Add a task with frontier dependencies: `deps` are ids of
+    /// board tasks that must be Done before this one may be
+    /// claimed. Unknown ids are refused at add time — a
+    /// dependency on a task that does not exist would block the
+    /// frontier forever, silently.
+    pub fn board_add_with_deps(
+        &self,
+        actor: &str,
+        title: &str,
+        deps: &[u64],
+    ) -> Result<u64> {
+        self.board_add_inner(actor, title, None, deps)
+    }
+
+    fn board_add_inner(
+        &self,
+        actor: &str,
+        title: &str,
+        blocked_by: Option<&str>,
+        deps: &[u64],
+    ) -> Result<u64> {
         if title.trim().is_empty() {
             return Err(anyhow!("board task title must not be empty"));
+        }
+        {
+            let board = self.board.lock().unwrap();
+            for dep in deps {
+                if !board.iter().any(|t| t.id == *dep) {
+                    return Err(anyhow!(
+                        "board task dependency #{dep} does not exist — add blockers before the tasks they block"
+                    ));
+                }
+            }
         }
         let id = {
             let mut next = self.board_next_id.lock().unwrap();
@@ -1626,10 +1667,11 @@ impl Team {
             status: BoardStatus::Open,
             note: None,
             blocked_by: blocked_by.map(|s| s.to_string()),
+            blocked_by_list: deps.to_vec(),
         });
         self.record_event(
             "team_board",
-            json!({"action": "add", "id": id, "title": title, "by": actor}),
+            json!({"action": "add", "id": id, "title": title, "by": actor, "blocked_by_list": deps}),
             Value::Null,
         );
         self.persist_board();
@@ -1638,10 +1680,42 @@ impl Team {
 
     /// Claim a task. A claim on a task already claimed by someone
     /// else is refused and recorded — two agents never silently
-    /// own the same task.
+    /// own the same task. A claim is also refused while any task
+    /// in the task's `blocked_by_list` is not Done (the frontier:
+    /// only unblocked work may start).
     pub fn board_claim(&self, id: u64, name: &str) -> Result<()> {
         {
             let mut board = self.board.lock().unwrap();
+            let unmet: Vec<u64> = match board.iter().find(|t| t.id == id) {
+                Some(t) => t
+                    .blocked_by_list
+                    .iter()
+                    .copied()
+                    .filter(|dep| {
+                        board
+                            .iter()
+                            .find(|t| t.id == *dep)
+                            .map(|t| t.status != BoardStatus::Done)
+                            .unwrap_or(true)
+                    })
+                    .collect(),
+                None => return Err(anyhow!("no board task #{id}")),
+            };
+            if !unmet.is_empty() {
+                let list = unmet
+                    .iter()
+                    .map(|d| format!("#{d}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.record_event(
+                    "team_board",
+                    json!({"action": "claim_refused_frontier", "id": id, "by": name, "waiting_on": unmet}),
+                    Value::Null,
+                );
+                return Err(anyhow!(
+                    "board task #{id} is blocked by unfinished task(s) {list} — the frontier runs unblocked work first"
+                ));
+            }
             let Some(t) = board.iter_mut().find(|t| t.id == id) else {
                 return Err(anyhow!("no board task #{id}"));
             };
@@ -1934,6 +2008,15 @@ pub fn render_board(tasks: &[BoardTask]) -> String {
         }
         if let Some(b) = &t.blocked_by {
             line.push_str(&format!(" (blocked_by: {b})"));
+        }
+        if !t.blocked_by_list.is_empty() {
+            let deps = t
+                .blocked_by_list
+                .iter()
+                .map(|d| format!("#{d}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            line.push_str(&format!(" (waits on: {deps})"));
         }
         if let Some(n) = &t.note {
             line.push_str(&format!(" — {}", preview(n, 120)));
@@ -2342,6 +2425,28 @@ mod tests {
         // Persisted board loads back.
         let files = load_team_files(&dir).unwrap();
         assert_eq!(files.board.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn board_frontier_dependencies_gate_claims() {
+        let dir = temp_dir("boarddeps");
+        let team = team_in(&dir, 4);
+        let first = team.board_add("alice", "Lay the foundation", None).unwrap();
+        let second = team
+            .board_add_with_deps("alice", "Frame the walls", &[first])
+            .unwrap();
+        // Unknown dependency ids are refused at add time.
+        assert!(team.board_add_with_deps("alice", "Ghost dep", &[999]).is_err());
+        // The dependent cannot be claimed while its blocker is open.
+        let err = team.board_claim(second, "bob").unwrap_err().to_string();
+        assert!(err.contains("blocked by unfinished"), "{err}");
+        // Finish the blocker; the frontier opens.
+        team.board_claim(first, "alice").unwrap();
+        team.board_complete(first, "alice", "poured").unwrap();
+        team.board_claim(second, "bob").unwrap();
+        let tasks = team.board_list();
+        assert_eq!(tasks[1].blocked_by_list, vec![first]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

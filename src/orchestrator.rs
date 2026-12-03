@@ -468,6 +468,21 @@ pub struct Track {
     #[serde(default)]
     pub owned_files: Vec<String>,
     pub done_criteria: String,
+    /// Names of tracks that must complete before this one may
+    /// start (the frontier engine: blocking edges, from Pocock's
+    /// implement-spec / to-tickets via the skill review). The
+    /// scheduler runs the *ready frontier* — tracks whose
+    /// blockers are all done — concurrently, and recomputes the
+    /// frontier after every wave.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    /// This track is itself a human-only procedure (provisioning,
+    /// a dashboard click-path, a credential step): no worker is
+    /// ever spawned for it. It surfaces in the frontier report as
+    /// waiting on a human, and tracks blocked by it stay blocked
+    /// until a human completes it outside the swarm.
+    #[serde(default)]
+    pub human_only: bool,
 }
 
 /// Parallel execution: one worker per independent track, with
@@ -492,7 +507,10 @@ impl SwarmPlan {
     }
 
     /// Hard errors: no tracks, or no verifiers at all. A plan with
-    /// workers and zero verifiers ships unverified.
+    /// workers and zero verifiers ships unverified. Blocking
+    /// edges must name real tracks, never the track itself, and
+    /// must be acyclic — a cyclic plan has an empty frontier
+    /// forever, which is a plan error, not a scheduling outcome.
     pub fn validate(&self) -> Result<()> {
         if self.tracks.is_empty() {
             return Err(anyhow!("swarm plan has no tracks"));
@@ -503,7 +521,143 @@ impl SwarmPlan {
                 self.tracks.len()
             ));
         }
+        let names: std::collections::HashSet<&str> =
+            self.tracks.iter().map(|t| t.name.as_str()).collect();
+        if names.len() != self.tracks.len() {
+            return Err(anyhow!(
+                "swarm plan has duplicate track names — blocking edges name tracks, so names must be unique"
+            ));
+        }
+        for t in &self.tracks {
+            for b in &t.blocked_by {
+                if b == &t.name {
+                    return Err(anyhow!("swarm track '{}' blocks itself", t.name));
+                }
+                if !names.contains(b.as_str()) {
+                    return Err(anyhow!(
+                        "swarm track '{}' is blocked by unknown track '{b}'",
+                        t.name
+                    ));
+                }
+            }
+        }
+        // Cycle check: iterative DFS over blocked_by edges.
+        let index: std::collections::HashMap<&str, usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.as_str(), i))
+            .collect();
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mark {
+            Visiting,
+            Done,
+        }
+        let mut marks: Vec<Option<Mark>> = vec![None; self.tracks.len()];
+        fn visit(
+            plan: &SwarmPlan,
+            index: &std::collections::HashMap<&str, usize>,
+            marks: &mut Vec<Option<Mark>>,
+            i: usize,
+        ) -> Result<()> {
+            match marks[i] {
+                Some(Mark::Done) => return Ok(()),
+                Some(Mark::Visiting) => {
+                    return Err(anyhow!(
+                        "swarm plan has a blocking cycle involving track '{}'",
+                        plan.tracks[i].name
+                    ))
+                }
+                None => {}
+            }
+            marks[i] = Some(Mark::Visiting);
+            for b in &plan.tracks[i].blocked_by {
+                visit(plan, index, marks, index[b.as_str()])?;
+            }
+            marks[i] = Some(Mark::Done);
+            Ok(())
+        }
+        for i in 0..self.tracks.len() {
+            visit(self, &index, &mut marks, i)?;
+        }
         Ok(())
+    }
+
+    /// Indices of the tracks on the ready frontier: not yet
+    /// done, not human-only (a human-only track is never
+    /// scheduled to a worker), and every blocker done.
+    pub fn ready_indices(&self, done: &std::collections::HashSet<String>) -> Vec<usize> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                !t.human_only
+                    && !done.contains(&t.name)
+                    && t.blocked_by.iter().all(|b| done.contains(b))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The frontier report for a scheduling state: what is done,
+    /// what could run now, what is blocked (and on whom), what
+    /// waits on a human, and what failed. Blocked-on-human work
+    /// is *reported*, never retried around the gate.
+    pub fn frontier_report(
+        &self,
+        done: &std::collections::HashSet<String>,
+        failed: &std::collections::HashSet<String>,
+        human_blocked: &std::collections::HashSet<String>,
+    ) -> FrontierReport {
+        let mut report = FrontierReport {
+            completed: self
+                .tracks
+                .iter()
+                .filter(|t| done.contains(&t.name))
+                .map(|t| t.name.clone())
+                .collect(),
+            ready: self
+                .ready_indices(done)
+                .into_iter()
+                .filter(|&i| {
+                    !failed.contains(&self.tracks[i].name)
+                        && !human_blocked.contains(&self.tracks[i].name)
+                })
+                .map(|i| self.tracks[i].name.clone())
+                .collect(),
+            blocked: Vec::new(),
+            human_blocked: self
+                .tracks
+                .iter()
+                .filter(|t| human_blocked.contains(&t.name))
+                .map(|t| t.name.clone())
+                .collect(),
+            failed: self
+                .tracks
+                .iter()
+                .filter(|t| failed.contains(&t.name))
+                .map(|t| t.name.clone())
+                .collect(),
+        };
+        for t in &self.tracks {
+            if done.contains(&t.name)
+                || failed.contains(&t.name)
+                || human_blocked.contains(&t.name)
+                || report.ready.contains(&t.name)
+            {
+                continue;
+            }
+            let missing: Vec<String> = t
+                .blocked_by
+                .iter()
+                .filter(|b| !done.contains(*b))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                report.blocked.push((t.name.clone(), missing));
+            }
+        }
+        report
     }
 
     /// Soft warning: roughly one verifier per 2–4 workers. Returns
@@ -530,6 +684,46 @@ impl SwarmPlan {
         } else {
             None
         }
+    }
+}
+
+/// A snapshot of the frontier engine's state (see
+/// [`SwarmPlan::frontier_report`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontierReport {
+    pub completed: Vec<String>,
+    pub ready: Vec<String>,
+    /// (track, blockers not yet done) for tracks that cannot run.
+    pub blocked: Vec<(String, Vec<String>)>,
+    /// Tracks waiting on a human (declared human-only, or a
+    /// worker the gate stopped). Surfaced, never retried.
+    pub human_blocked: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+impl FrontierReport {
+    pub fn render(&self) -> String {
+        let mut out = String::from("frontier report:\n");
+        let line = |label: &str, items: &[String]| {
+            if items.is_empty() {
+                format!("  {label}: (none)\n")
+            } else {
+                format!("  {label}: {}\n", items.join(", "))
+            }
+        };
+        out.push_str(&line("completed", &self.completed));
+        out.push_str(&line("ready", &self.ready));
+        if self.blocked.is_empty() {
+            out.push_str("  blocked: (none)\n");
+        } else {
+            out.push_str("  blocked:\n");
+            for (name, missing) in &self.blocked {
+                out.push_str(&format!("    {name} — waiting on {}\n", missing.join(", ")));
+            }
+        }
+        out.push_str(&line("waiting on a human", &self.human_blocked));
+        out.push_str(&line("failed", &self.failed));
+        out
     }
 }
 
@@ -886,9 +1080,9 @@ mod tests {
     fn swarm_ratio_rules() {
         let ok = SwarmPlan {
             tracks: vec![
-                Track { name: "a".into(), task: "t".into(), owned_files: vec![], done_criteria: "d".into() },
-                Track { name: "b".into(), task: "t".into(), owned_files: vec![], done_criteria: "d".into() },
-                Track { name: "c".into(), task: "t".into(), owned_files: vec![], done_criteria: "d".into() },
+                Track { name: "a".into(), task: "t".into(), owned_files: vec![], done_criteria: "d".into(), blocked_by: vec![], human_only: false },
+                Track { name: "b".into(), task: "t".into(), owned_files: vec![], done_criteria: "d".into(), blocked_by: vec![], human_only: false },
+                Track { name: "c".into(), task: "t".into(), owned_files: vec![], done_criteria: "d".into(), blocked_by: vec![], human_only: false },
             ],
             verifiers: 1,
         };
@@ -901,7 +1095,7 @@ mod tests {
         assert!(none.validate().is_err());
         assert!(none.validate().unwrap_err().to_string().contains("0 verifiers"));
 
-        let thin = SwarmPlan { tracks: (0..8).map(|i| Track { name: format!("t{i}"), task: "t".into(), owned_files: vec![], done_criteria: "d".into() }).collect(), verifiers: 1 };
+        let thin = SwarmPlan { tracks: (0..8).map(|i| Track { name: format!("t{i}"), task: "t".into(), owned_files: vec![], done_criteria: "d".into(), blocked_by: vec![], human_only: false }).collect(), verifiers: 1 };
         assert!(thin.validate().is_ok());
         assert!(thin.ratio_warning().unwrap().contains("add verifiers"));
 
@@ -913,6 +1107,77 @@ mod tests {
         assert!(empty.validate().is_err());
     }
 
+    fn track(name: &str, blocked_by: &[&str]) -> Track {
+        Track {
+            name: name.into(),
+            task: "t".into(),
+            owned_files: vec![],
+            done_criteria: "d".into(),
+            blocked_by: blocked_by.iter().map(|s| s.to_string()).collect(),
+            human_only: false,
+        }
+    }
+
+    #[test]
+    fn frontier_ready_blocked_and_cycles() {
+        let plan = SwarmPlan {
+            tracks: vec![
+                track("a", &[]),
+                track("b", &["a"]),
+                track("c", &["a", "b"]),
+                track("d", &[]),
+            ],
+            verifiers: 1,
+        };
+        assert!(plan.validate().is_ok());
+        let done: std::collections::HashSet<String> = ["d".to_string()].into_iter().collect();
+        let ready: Vec<String> = plan
+            .ready_indices(&done)
+            .into_iter()
+            .map(|i| plan.tracks[i].name.clone())
+            .collect();
+        assert_eq!(ready, vec!["a".to_string()]);
+        let report = plan.frontier_report(
+            &done,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(report.completed, vec!["d".to_string()]);
+        assert_eq!(report.blocked.len(), 2);
+        assert!(report.render().contains("waiting on a"));
+
+        // Unknown blocker, self-block, duplicate names, and cycles
+        // are all plan errors.
+        let bad = SwarmPlan { tracks: vec![track("x", &["ghost"])], verifiers: 1 };
+        assert!(bad.validate().unwrap_err().to_string().contains("unknown track"));
+        let selfish = SwarmPlan { tracks: vec![track("x", &["x"])], verifiers: 1 };
+        assert!(selfish.validate().is_err());
+        let cyclic = SwarmPlan {
+            tracks: vec![track("x", &["y"]), track("y", &["x"])],
+            verifiers: 1,
+        };
+        assert!(cyclic.validate().unwrap_err().to_string().contains("cycle"));
+        let dup = SwarmPlan { tracks: vec![track("x", &[]), track("x", &[])], verifiers: 1 };
+        assert!(dup.validate().is_err());
+
+        // A declared human-only track is never on the frontier,
+        // and its dependent stays blocked on it.
+        let mut human = track("provision", &[]);
+        human.human_only = true;
+        let plan2 = SwarmPlan {
+            tracks: vec![human, track("use-it", &["provision"])],
+            verifiers: 1,
+        };
+        assert!(plan2.ready_indices(&std::collections::HashSet::new()).is_empty());
+        let report = plan2.frontier_report(
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &["provision".to_string()].into_iter().collect(),
+        );
+        assert_eq!(report.human_blocked, vec!["provision".to_string()]);
+        assert_eq!(report.blocked.len(), 1);
+    }
+
     fn plan_with(workers: usize, verifiers: usize) -> SwarmPlan {
         SwarmPlan {
             tracks: (0..workers)
@@ -921,6 +1186,8 @@ mod tests {
                     task: "do it".into(),
                     owned_files: vec![],
                     done_criteria: "done".into(),
+                    blocked_by: vec![],
+                    human_only: false,
                 })
                 .collect(),
             verifiers,
