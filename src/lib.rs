@@ -44,6 +44,10 @@
 //! - [`worktree`] — per-agent git worktree isolation for team
 //!   agents (`oah-team/<name>` branches), with status accounting
 //!   and refuse-dirty cleanup.
+//! - [`ui`] — the terminal presentation layer: theme, glyphs,
+//!   ANSI-aware layout (panels, tables, trees), the stderr
+//!   spinner + step log. Rich only on a TTY; piped output stays
+//!   byte-for-byte the legacy plain rendering.
 //! - [`http`] — the one shared `reqwest::Client` construction
 //!   point: TLS trust is webpki roots ∪ the OS native root store,
 //!   so SSO / corporate-proxy machines can complete handshakes.
@@ -86,5 +90,6 @@ pub mod team;
 pub mod tools;
 pub mod trace;
 pub mod types;
+pub mod ui;
 pub mod verify;
 pub mod worktree;
