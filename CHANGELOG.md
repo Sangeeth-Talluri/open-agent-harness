@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.3 — 2026-12-03
+
+First live-model verified release — the full suite (run, streaming,
+tool use, delegation, orchestrate, teams, loop, eval, router, skills)
+passes against a real Gemini model. The live runs found two bugs the
+mock suite could not:
+
+- **Fix: Gemini multi-step tool use.** Gemini attaches a
+  `thoughtSignature` to function calls and requires it back on the
+  next request; the adapter dropped it, so every multi-step Gemini
+  task failed on its second step with a 400. `Content::ToolUse` now
+  carries the signature and the Gemini adapter round-trips it.
+- **Fix: router mode with no named provider.** With
+  `[models] mode = "router"` and a candidate pool but no provider
+  named anywhere, setup demanded the default provider's credential
+  and failed before routing. The session provider/model now seed
+  from the first pool candidate; explicitly named providers are
+  unchanged.
+
 ## 0.2.2 — 2026-12-03
 
 - **Fix: Anthropic subscription (OAuth) chat calls.** Requests made
