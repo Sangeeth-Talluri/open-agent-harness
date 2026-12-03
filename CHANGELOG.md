@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 — 2026-12-03
 
 - **Rich CLI UI** (see `docs/UI.md`): a hand-rolled
   presentation layer (`src/ui.rs`, zero new dependencies) —

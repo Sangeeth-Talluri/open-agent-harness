@@ -1,6 +1,6 @@
 [package]
 name = "open-agent-harness"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "MIT"
 description = "OpenAgentHarness (oah) — a Rust agent harness for every major LLM, with the harness-engineering safety practices the field is missing: honest checks, a revert test, attempt limits, a human-only boundary, and OpenAgentEval-compatible traces."
