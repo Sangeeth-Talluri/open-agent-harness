@@ -82,6 +82,26 @@ CLIs use), which is exactly what PKCE is designed for.
   `OAH_GOOGLE_CLIENT_ID` / `OAH_GOOGLE_CLIENT_SECRET` before
   `oah auth login gemini`. Most users will prefer an API key or ADC.
 
+### TLS trust: webpki roots + your OS certificate store
+
+Every HTTPS call the harness makes (OAuth exchange and refresh,
+provider APIs, cloud credential endpoints, remote MCP) goes through
+one shared client (`crate::http`) whose trust store is the bundled
+Mozilla webpki roots **plus** the operating system's native root
+store. That union is what makes login work on machines behind SSO /
+corporate TLS-inspection proxies, whose CA exists only in the OS
+store: with webpki roots alone the handshake to
+`console.anthropic.com` fails with an invalid-peer-certificate
+(UnknownIssuer) error before the token request is ever sent. The
+webpki roots are always kept, so a bare container with an empty OS
+store still works.
+
+If a login or refresh does fail, the terminal now prints the full
+error chain — the operation, then each underlying cause on its own
+line — so the real reason is visible: an endpoint rejection reads
+`token endpoint returned 400: … invalid_grant …`, while a trust
+problem names the certificate error instead.
+
 ## AWS Bedrock: the AWS credential chain + SigV4
 
 With no Bedrock API key set, `oah` resolves AWS credentials the way the
