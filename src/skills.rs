@@ -491,6 +491,32 @@ mod tests {
     }
 
     #[test]
+    fn shipped_builtin_skills_parse_and_discover() {
+        // The skills that ship in the repo's own skills/ directory
+        // (release-check plus the Karpathy/Pocock milestone set)
+        // must all parse and be discoverable through the normal
+        // mechanism — a broken built-in must fail CI, not a user.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let catalog = SkillCatalog::discover(&root, None);
+        for name in [
+            "release-check",
+            "coding-discipline",
+            "codebase-design",
+            "diagnosing-bugs",
+            "domain-modeling",
+            "improve-codebase-architecture",
+            "pr",
+            "tdd",
+        ] {
+            let skill = catalog
+                .get(name)
+                .unwrap_or_else(|| panic!("built-in skill '{name}' not discovered: {:?}", catalog.warnings));
+            assert_eq!(skill.origin, SkillOrigin::Project, "{name}");
+            assert!(!skill.body.trim().is_empty(), "{name} has an empty body");
+        }
+    }
+
+    #[test]
     fn malformed_skill_warns_and_is_skipped_valid_ones_load() {
         let base = tmp();
         let project = base.join("proj");
