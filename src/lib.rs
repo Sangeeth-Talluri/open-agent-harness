@@ -76,6 +76,7 @@ pub mod router;
 pub mod session;
 pub mod skills;
 pub mod spec;
+pub mod surgical;
 pub mod team;
 pub mod tools;
 pub mod trace;

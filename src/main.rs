@@ -80,6 +80,15 @@ enum Command {
         /// untested sections) after verify + canary.
         #[arg(long)]
         release_check: bool,
+        /// Build contract file (Markdown or JSON): its ownership
+        /// declares the scope the surgical report partitions the
+        /// working tree's diff against.
+        #[arg(long)]
+        contract: Option<PathBuf>,
+        /// Comma-separated extra owned files/dirs/globs for the
+        /// surgical scope report (in addition to --contract).
+        #[arg(long)]
+        owned: Option<String>,
     },
     /// Search recalled memories from finished runs (token-overlap, no embeddings).
     Memory {
@@ -2773,8 +2782,12 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     println!("[oah orchestrate] phase: build");
     let tp = trace_path(&run_args)?;
     let mut swarm_build: Option<SwarmBuild> = None;
+    // Surgical scope (Karpathy §3 mechanized): the build's diff
+    // partitioned against the declared ownership (contract +
+    // swarm tracks). Filled in by whichever build path runs.
+    let mut scope_report: Option<open_agent_harness::surgical::ScopeReport> = None;
     let (build_text, build_stop_label, build_steps) = if let Some(plan) = &swarm_plan {
-        let swarm = run_swarm_build(
+        let mut swarm = run_swarm_build(
             &setup,
             &run_args,
             &roles,
@@ -2787,8 +2800,25 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
             &mut events,
         )
         .await?;
+        let build_cwd = run_args
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let mut owned: Vec<String> =
+            contract.ownership.iter().map(|(f, _)| f.clone()).collect();
+        for t in &plan.tracks {
+            owned.extend(t.owned_files.iter().cloned());
+        }
+        if !owned.is_empty() {
+            let changed = open_agent_harness::surgical::changed_files(&build_cwd);
+            let report = open_agent_harness::surgical::partition(&changed, &owned);
+            swarm.trace.meta["out_of_scope_files"] = json!(report.out_of_scope);
+            swarm.trace.meta["in_scope_files"] = json!(report.in_scope);
+            scope_report = Some(report);
+        }
         std::fs::write(&tp, swarm.trace.to_json())?;
         eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
+        capture_lessons(&swarm.trace, None);
         if let Some(stop) = &swarm.stopped {
             eprintln!(
                 "[oah orchestrate] swarm build stopped ({}): {}; stopping before test",
@@ -2846,8 +2876,18 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         print_outcome(&exec_outcome, events.streamed, setup.agent_config.cost_budget_usd);
         let mut build_trace = exec_outcome.trace.clone();
         build_trace.meta["roles"] = roles_meta(&roles);
+        let build_cwd = run_args
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        if let Some(report) = surgical_scope(&build_cwd, Some(&contract), &[]) {
+            build_trace.meta["out_of_scope_files"] = json!(report.out_of_scope);
+            build_trace.meta["in_scope_files"] = json!(report.in_scope);
+            scope_report = Some(report);
+        }
         std::fs::write(&tp, build_trace.to_json())?;
         eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
+        capture_lessons(&build_trace, None);
         if exec_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
             eprintln!("[oah orchestrate] build phase did not complete (stop: {}); stopping before test", exec_outcome.stop.as_str());
             return Ok(2);
@@ -3003,6 +3043,15 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     println!("  plan:    {} ({} steps)", plan_outcome.stop.as_str(), plan_outcome.steps);
     println!("  build:   {} ({} steps)", build_stop_label, build_steps);
     println!("  test:    verify_passed={verify_passed}");
+    match &scope_report {
+        Some(scope) => {
+            println!("  scope:   {}", scope.summary());
+            for f in &scope.out_of_scope {
+                println!("           out-of-scope: {f}");
+            }
+        }
+        None => println!("  scope:   not measured (no ownership declared)"),
+    }
     println!("  review:  {} (critic_passed={:?})", review_stop_label, critic_passed);
     let mut current = Phase::Spec;
     let mut shipped = false;
@@ -3571,6 +3620,17 @@ fn record_run_in_graph_and_memory(trace: &Trace, session_path: &std::path::Path)
 /// Record a verify run's checks in the graph as Check nodes, so the
 /// run's Verdict is justified by recorded checks (paper invariant 1).
 fn record_verify_in_graph(results: &[open_agent_harness::verify::CheckResult], label: &str) {
+    record_verify_in_graph_scoped(results, label, None);
+}
+
+/// As `record_verify_in_graph`, plus the surgical scope outcome
+/// in the trace meta (`out_of_scope_files`) so the lessons loop
+/// can derive `scope_violation` candidates from it.
+fn record_verify_in_graph_scoped(
+    results: &[open_agent_harness::verify::CheckResult],
+    label: &str,
+    scope: Option<&open_agent_harness::surgical::ScopeReport>,
+) {
     let mut builder = TraceBuilder::new(label, "oah-verify");
     for r in results {
         let mut span = Span::new("other", "verify");
@@ -3580,11 +3640,15 @@ fn record_verify_in_graph(results: &[open_agent_harness::verify::CheckResult], l
         builder.push(span);
     }
     let all_passed = results.iter().all(|r| r.passed);
-    let trace = builder.finish(
+    let mut trace = builder.finish(
         if all_passed { "completed" } else { "failed" },
         json!(label),
         false,
     );
+    if let Some(scope) = scope {
+        trace.meta["out_of_scope_files"] = json!(scope.out_of_scope);
+        trace.meta["in_scope_files"] = json!(scope.in_scope);
+    }
     record_run_in_graph_and_memory(&trace, std::path::Path::new("oah-verify"));
     capture_lessons(&trace, None);
 }
@@ -4037,7 +4101,50 @@ fn print_release_check_report(report: &open_agent_harness::verify::VerifyReport)
     }
 }
 
-fn cmd_verify(revert_test: bool, cwd: Option<PathBuf>, release_check: bool) -> Result<i32> {
+/// The surgical scope report for `oah verify` / orchestrate:
+/// ownership comes from the contract's ownership entries plus
+/// any extra `--owned` entries; `None` when no ownership was
+/// declared (scope was never declared, so it is not measured —
+/// the report says so rather than inventing a verdict).
+fn surgical_scope(
+    cwd: &std::path::Path,
+    contract: Option<&BuildContract>,
+    extra_owned: &[String],
+) -> Option<open_agent_harness::surgical::ScopeReport> {
+    let mut owned: Vec<String> = Vec::new();
+    if let Some(c) = contract {
+        owned.extend(c.ownership.iter().map(|(f, _)| f.clone()));
+    }
+    owned.extend(extra_owned.iter().cloned());
+    if owned.is_empty() {
+        return None;
+    }
+    let changed = open_agent_harness::surgical::changed_files(cwd);
+    Some(open_agent_harness::surgical::partition(&changed, &owned))
+}
+
+fn print_scope_report(report: &open_agent_harness::surgical::ScopeReport) {
+    println!("surgical scope: {}", report.summary());
+    for f in &report.incidental {
+        println!("  incidental: {f}");
+    }
+    for f in &report.out_of_scope {
+        println!("  out-of-scope: {f}");
+    }
+    if !report.out_of_scope.is_empty() {
+        println!(
+            "  (out-of-scope changes trace to no declared ownership — widen the contract or revert them)"
+        );
+    }
+}
+
+fn cmd_verify(
+    revert_test: bool,
+    cwd: Option<PathBuf>,
+    release_check: bool,
+    contract_path: Option<PathBuf>,
+    owned: Option<String>,
+) -> Result<i32> {
     let cfg = open_agent_harness::config::load()?;
     let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     if cfg.checks.is_empty() {
@@ -4078,11 +4185,45 @@ fn cmd_verify(revert_test: bool, cwd: Option<PathBuf>, release_check: bool) -> R
         );
     }
     println!("verify: {}", if report.passed { "PASS" } else { "FAIL" });
-    record_verify_in_graph(&report.results, "verify");
+    // Surgical scope: only measured when ownership was declared
+    // (--contract / --owned). [verify] surgical = "fail" makes
+    // out-of-scope changes fail the run.
+    let contract = match &contract_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading contract {}", path.display()))?;
+            Some(BuildContract::parse(&text)?)
+        }
+        None => None,
+    };
+    let extra_owned: Vec<String> = owned
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let scope = surgical_scope(&cwd, contract.as_ref(), &extra_owned);
+    if let Some(scope) = &scope {
+        print_scope_report(scope);
+    }
+    record_verify_in_graph_scoped(&report.results, "verify", scope.as_ref());
     if release_check {
         print_release_check_report(&report);
     }
-    Ok(if report.passed { 0 } else { 1 })
+    let surgical_failed = match (&scope, cfg.verify.as_ref().map(|v| v.surgical_mode())) {
+        (Some(scope), Some(Ok(open_agent_harness::surgical::SurgicalMode::Fail))) => {
+            !scope.out_of_scope.is_empty()
+        }
+        (Some(_), Some(Err(e))) => return Err(e),
+        _ => false,
+    };
+    if surgical_failed {
+        println!("verify: FAIL (surgical gate: out-of-scope changes present)");
+    }
+    Ok(if report.passed && !surgical_failed { 0 } else { 1 })
 }
 
 #[tokio::main]
@@ -4099,7 +4240,9 @@ async fn main() {
             revert_test,
             cwd,
             release_check,
-        } => cmd_verify(revert_test, cwd, release_check),
+            contract,
+            owned,
+        } => cmd_verify(revert_test, cwd, release_check, contract, owned),
         Command::Memory { action } => cmd_memory(action),
         Command::Graph { action } => cmd_graph(action),
         Command::Models { provider } => cmd_models(provider).map(|_| 0),

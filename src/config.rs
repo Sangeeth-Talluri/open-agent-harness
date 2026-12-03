@@ -37,6 +37,7 @@ pub struct Config {
     #[serde(default, rename = "loop")]
     pub loop_section: Option<LoopSection>,
     pub orchestrator: Option<OrchestratorSection>,
+    pub verify: Option<VerifySection>,
     pub compaction: Option<CompactionSection>,
     pub eval: Option<EvalSection>,
     pub skills: Option<SkillsSection>,
@@ -119,6 +120,39 @@ impl OrchestratorSection {
             verifier: parse("verifier", &self.verifier)?,
             critic: parse("critic", &self.critic)?,
         })
+    }
+}
+
+/// Verification extras (`[verify]`).
+///
+/// ```toml
+/// [verify]
+/// surgical = "report"   # default: the diff-scope partition is
+///                       # printed, never binding
+/// surgical = "fail"     # out-of-scope changes fail `oah verify`
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerifySection {
+    #[serde(default)]
+    pub surgical: Option<String>,
+}
+
+impl VerifySection {
+    /// Resolve the surgical mode. An absent section/value is
+    /// report-only. An unknown value is a hard error — silently
+    /// treating `surgical = "fail"` misspelled as report-only
+    /// would disable a gate the user believes is on.
+    pub fn surgical_mode(&self) -> Result<crate::surgical::SurgicalMode> {
+        match self.surgical.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            None => Ok(crate::surgical::SurgicalMode::ReportOnly),
+            Some(m) if m == "report" || m == "report-only" => {
+                Ok(crate::surgical::SurgicalMode::ReportOnly)
+            }
+            Some(m) if m == "fail" => Ok(crate::surgical::SurgicalMode::Fail),
+            Some(other) => Err(anyhow::anyhow!(
+                "[verify] surgical '{other}' is not supported — use \"report\" (default) or \"fail\""
+            )),
+        }
     }
 }
 

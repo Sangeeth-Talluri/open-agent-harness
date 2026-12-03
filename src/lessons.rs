@@ -24,6 +24,10 @@
 //!   again" is the absence of evidence, not positive evidence,
 //!   so nothing can honestly promote it. The lesson still records
 //!   the blocked pattern for the user to see in `oah learn`.
+//! - `scope_violation` — a run changed files outside its
+//!   declared ownership (the surgical gate, `crate::surgical`).
+//!   Promoted when a later run of the same task id is measured
+//!   with zero out-of-scope files.
 //!
 //! Storage: `lessons.jsonl` in the oah data dir, next to the
 //! sessions and memory stores, plus `check_failures.jsonl` — the
@@ -282,6 +286,29 @@ impl LessonStore {
                 "The human-only gate blocks '{pattern}' (attempted: {subject}). Do not attempt actions matching this pattern; they require a human."
             );
             self.upsert_lesson("gate_denial", &pattern, text, &trace_ref, &mut report);
+        }
+
+        // --- surgical scope (trace meta `out_of_scope_files`,
+        // set by verify / orchestrate when ownership was declared;
+        // an absent key means scope was never measured, which is
+        // neither a violation nor promotion evidence) ---
+        if let Some(files) = trace.meta.get("out_of_scope_files").and_then(|v| v.as_array()) {
+            let names: Vec<String> = files
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+            if names.is_empty() {
+                if let Some(text) = self.promote("scope_violation", &trace.task_id, &trace_ref) {
+                    report.promoted.push(text);
+                }
+            } else {
+                let text = format!(
+                    "The run of '{}' changed files outside its declared ownership: {}. Stay inside the declared ownership; widen the contract instead of silently taking more scope.",
+                    trace.task_id,
+                    names.join(", ")
+                );
+                self.upsert_lesson("scope_violation", &trace.task_id, text, &trace_ref, &mut report);
+            }
         }
 
         // --- eval outcome ---
@@ -604,6 +631,31 @@ mod tests {
         s.inputs = json!({"check": name});
         s.error = error.map(|e| e.to_string());
         s
+    }
+
+    #[test]
+    fn scope_violation_lifecycle() {
+        let dir = tmp();
+        let mut store = LessonStore::open_at(&dir).unwrap();
+        let mut t1 = trace("task-scope", vec![]);
+        t1.meta["out_of_scope_files"] = json!(["src/unrelated.rs"]);
+        let report = store.capture(&t1, None).unwrap();
+        assert_eq!(report.new_lessons.len(), 1);
+        let lesson = &store.lessons()[0];
+        assert_eq!(lesson.kind, "scope_violation");
+        assert_eq!(lesson.status, LessonStatus::Candidate);
+        // A later run of the same task, measured clean, promotes it.
+        let mut t2 = trace("task-scope", vec![]);
+        t2.meta["out_of_scope_files"] = json!([]);
+        let report = store.capture(&t2, None).unwrap();
+        assert_eq!(report.promoted.len(), 1);
+        assert_eq!(store.lessons()[0].status, LessonStatus::Established);
+        // A trace with no scope measurement is not evidence either way.
+        let mut store2 = LessonStore::open_at(&tmp()).unwrap();
+        let t3 = trace("task-scope", vec![]);
+        let report = store2.capture(&t3, None).unwrap();
+        assert!(report.new_lessons.is_empty() && report.promoted.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
