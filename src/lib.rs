@@ -29,6 +29,11 @@
 //!   the cheap system-prompt listing, the on-demand `skill` tool.
 //! - [`hooks`] — lifecycle events + user shell hooks: every event
 //!   lands in the trace; `pre_tool` exit 2 denies a tool call.
+//! - [`looping`] — `oah loop`: run-check-act cycles (one agent
+//!   run per cycle, a shell check after each, the failing output
+//!   fed into the next cycle), with one budget across cycles and
+//!   an honest stop taxonomy — including stopping at the
+//!   human-only gate instead of retrying around it.
 //! - [`router`] — the auto-decision layer: deterministic task
 //!   classification + catalogue scoring picks the model when
 //!   `[models] mode = "router"`; every pick is recorded.
@@ -59,6 +64,7 @@ pub mod eval;
 pub mod graph;
 pub mod hooks;
 pub mod http;
+pub mod looping;
 pub mod memory;
 pub mod orchestrator;
 pub mod pricing;

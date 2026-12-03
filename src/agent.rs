@@ -276,6 +276,13 @@ pub struct RunOutcome {
     pub model_decisions: Vec<crate::router::ModelDecision>,
     /// The full conversation at the end of the run (for chat resume).
     pub messages: Vec<Message>,
+    /// Subjects of tool calls the human-only gate denied during
+    /// this run (e.g. `bash: git push origin main`), in the order
+    /// first attempted, deduplicated. Empty when nothing was
+    /// denied. Callers that retry work in cycles (`oah loop`) use
+    /// this to stop instead of circling a gate only a human can
+    /// open.
+    pub human_only_blocks: Vec<String>,
 }
 
 /// Live events for front ends (CLI printing). All methods default to
@@ -603,6 +610,9 @@ impl Agent {
         let mut compactions = 0usize;
         let mut stop = AgentStop::Completed;
         let mut final_text = String::new();
+        // Subjects the human-only gate denied, first-attempt order
+        // (see RunOutcome::human_only_blocks).
+        let mut human_only_blocks: Vec<String> = Vec::new();
         // Model routing state: the active provider/model start as
         // the decided ones (the router pick, or the configured ones
         // in manual mode) and change only on a recorded switch.
@@ -1028,6 +1038,17 @@ impl Agent {
                     let out = self.tools.execute(&self.tool_ctx, name, input).await;
                     (out.content, out.is_error, None)
                 };
+                // Human-only denials are recorded structurally on
+                // the outcome (not just as tool-result text), so a
+                // caller cycling work (`oah loop`) can stop at the
+                // gate instead of retrying around it.
+                if is_error {
+                    if let Some(subject) = human_only_subject(&output) {
+                        if !human_only_blocks.contains(&subject) {
+                            human_only_blocks.push(subject);
+                        }
+                    }
+                }
                 // Lifecycle events: a successful skill load is its
                 // own event (so hooks and evals can see which skills
                 // a run actually used), then post_tool for the call.
@@ -1364,6 +1385,7 @@ impl Agent {
             model_switched,
             model_decisions,
             messages,
+            human_only_blocks,
         })
     }
 
@@ -1550,6 +1572,20 @@ async fn drain_team_inbox(link: &TeamLink) -> (Vec<TeamMessage>, bool) {
         }
     }
     (msgs, stop)
+}
+
+/// Extract the subject from a human-only denial message. Both
+/// denial paths — the registry gate (`tools::ToolRegistry`) and
+/// the loop's own gate for the team/context tools
+/// (`Agent::gate_denial`) — produce the one format
+/// `human-only action blocked: '<subject>' matches human-only
+/// pattern '<pat>'. …`. `None` for any other tool output (a
+/// `pre_tool` hook denial is a different mechanism and does not
+/// match).
+fn human_only_subject(output: &str) -> Option<String> {
+    let rest = output.strip_prefix("human-only action blocked: '")?;
+    let end = rest.find("' matches human-only pattern '")?;
+    Some(rest[..end].to_string())
 }
 
 /// Character bound for the provisioning rendering injected into
@@ -2735,6 +2771,12 @@ mod tests {
         assert!(matches!(out.stop, AgentStop::CircuitBreaker(_)));
         let tool_span = out.trace.spans.iter().find(|s| s.kind == "tool").unwrap();
         assert!(tool_span.error.as_ref().unwrap().contains("human-only"));
+        // The denial is also recorded structurally on the outcome,
+        // with the gate subject — this is what `oah loop` stops on.
+        assert_eq!(
+            out.human_only_blocks,
+            vec!["bash: git push origin main".to_string()]
+        );
     }
 
     #[tokio::test]

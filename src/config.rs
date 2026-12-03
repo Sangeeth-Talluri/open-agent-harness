@@ -33,6 +33,9 @@ pub struct Config {
     pub human_only_extra: Vec<String>,
     pub critic: Option<CriticSection>,
     pub team: Option<TeamSection>,
+    /// `oah loop` defaults (`[loop]`).
+    #[serde(default, rename = "loop")]
+    pub loop_section: Option<LoopSection>,
     pub orchestrator: Option<OrchestratorSection>,
     pub compaction: Option<CompactionSection>,
     pub eval: Option<EvalSection>,
@@ -209,6 +212,21 @@ impl TeamSection {
             worktrees: self.worktrees.unwrap_or(true),
         }))
     }
+}
+
+/// `oah loop` (`[loop]`): run-check-act cycles until a check
+/// passes. Only the cycle cap lives here; the check, the budget,
+/// and the interval are per-invocation flags (budgets fall back
+/// to the run's usual `token_budget` / `cost_budget_usd`).
+///
+/// ```toml
+/// [loop]
+/// max_cycles = 10   # optional; the CLI --max-cycles wins
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LoopSection {
+    #[serde(default)]
+    pub max_cycles: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,6 +485,22 @@ impl Config {
         }
     }
 
+    /// The `[loop]` cycle cap, when configured. A zero cap is a
+    /// hard error — fail closed rather than silently looping a
+    /// different number of times than configured. `None` = the
+    /// caller's default applies.
+    pub fn loop_max_cycles(&self) -> Result<Option<usize>> {
+        match &self.loop_section {
+            None => Ok(None),
+            Some(l) => match l.max_cycles {
+                Some(0) => Err(anyhow::anyhow!(
+                    "[loop] max_cycles must be at least 1 (or omit it for the default of 10)"
+                )),
+                other => Ok(other),
+            },
+        }
+    }
+
     /// The `[skills]` section as runtime settings (defaults:
     /// enabled, no allowlist).
     pub fn skills_settings(&self) -> crate::skills::SkillsSettings {
@@ -492,6 +526,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_section_parses_and_fails_closed_on_zero() {
+        let cfg: Config = toml::from_str("[loop]\nmax_cycles = 4\n").unwrap();
+        assert_eq!(cfg.loop_max_cycles().unwrap(), Some(4));
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.loop_max_cycles().unwrap(), None);
+        let cfg: Config = toml::from_str("[loop]\nmax_cycles = 0\n").unwrap();
+        let err = cfg.loop_max_cycles().unwrap_err().to_string();
+        assert!(err.contains("max_cycles must be at least 1"), "{err}");
+    }
 
     #[test]
     fn mcp_server_defaults() {

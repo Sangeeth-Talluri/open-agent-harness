@@ -46,6 +46,10 @@ struct Cli {
 enum Command {
     /// Run one task through the agent loop.
     Run(RunArgs),
+    /// Run-check-act cycles: repeat the task until a check
+    /// command passes (`oah loop "<task>" --check "<command>"`),
+    /// or watch a PR's CI with `--watch-pr`. See `looping.rs`.
+    Loop(LoopArgs),
     /// Interactive chat (REPL) with session persistence.
     Chat(RunArgs),
     /// Dry-run the model router for a task: print the classification,
@@ -1548,6 +1552,406 @@ async fn rollup_team_outcome(
         }
     }
     outcome.trace.meta["team"] = team.meta_json();
+}
+
+// ---------------- loop ----------------
+
+/// Arguments for `oah loop`.
+#[derive(clap::Args)]
+struct LoopArgs {
+    /// The task each cycle works on. Optional with `--watch-pr`,
+    /// which supplies a default CI-fix task.
+    task: Option<String>,
+    /// Check command run after each cycle (`bash -c` in the
+    /// working directory); exit 0 = the goal is met, and the loop
+    /// stops with success.
+    #[arg(long)]
+    check: Option<String>,
+    /// PR/CI recipe: watch a pull request's checks instead of a
+    /// `--check` command. `--watch-pr` alone watches the current
+    /// branch's PR; `--watch-pr 12` watches PR 12. The check is
+    /// `gh pr checks <n>`; the loop never pushes (human-only).
+    #[arg(long, num_args = 0..=1, default_missing_value = "0")]
+    watch_pr: Option<u64>,
+    /// Maximum cycles before the loop stops (default: `[loop]
+    /// max_cycles` in oah.toml, else 10).
+    #[arg(long)]
+    max_cycles: Option<usize>,
+    /// Seconds to wait between cycles (default 0).
+    #[arg(long, default_value_t = 0)]
+    interval_secs: u64,
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    max_steps: Option<usize>,
+    /// Total token budget across ALL cycles (not per cycle).
+    #[arg(long)]
+    budget_tokens: Option<u64>,
+    /// Total cost budget across ALL cycles (not per cycle).
+    #[arg(long)]
+    budget_cost: Option<f64>,
+    /// Session file (default: a new `loop-<ts>.jsonl` in the
+    /// sessions directory; every cycle appends its own segment).
+    #[arg(long)]
+    session: Option<PathBuf>,
+    /// Trace file base: cycle N writes `<base>-cycle-<N>.json`.
+    #[arg(long)]
+    trace_out: Option<PathBuf>,
+    /// Working directory for tools and the check.
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Script file for the fake provider (--provider fake).
+    #[arg(long)]
+    script: Option<PathBuf>,
+    /// Approve human-only actions without asking (dangerous; off by default).
+    #[arg(long)]
+    approve_all: bool,
+    /// Ask before human-only actions (default in a loop is deny).
+    #[arg(long)]
+    ask: bool,
+    /// Allow builder and critic to share a model family.
+    #[arg(long)]
+    single_model: bool,
+}
+
+/// A copy of `setup` whose agent budgets are the given ones —
+/// the loop rebuilds each cycle's agent with the *remaining*
+/// loop budget, so the per-run gate enforces the loop total.
+fn setup_with_budgets(
+    setup: &Setup,
+    token_budget: Option<u64>,
+    cost_budget: Option<f64>,
+) -> Setup {
+    let mut agent_config = setup.agent_config.clone();
+    if token_budget.is_some() {
+        agent_config.token_budget = token_budget;
+    }
+    if cost_budget.is_some() {
+        agent_config.cost_budget_usd = cost_budget;
+    }
+    Setup {
+        provider: setup.provider.clone(),
+        provider_id: setup.provider_id.clone(),
+        model: setup.model.clone(),
+        registry: setup.registry.clone(),
+        agent_config,
+        critic: setup.critic.clone(),
+        fallback: setup.fallback.clone(),
+        router: setup.router.clone(),
+        hooks: setup.hooks.clone(),
+        eval_config: setup.eval_config.clone(),
+        team: setup.team.clone(),
+    }
+}
+
+/// The trace path for one loop cycle: `<base>-cycle-<n>.json`
+/// when `--trace-out` names a base, else the traces dir.
+fn loop_trace_path(args: &LoopArgs, loop_id: &str, cycle: usize) -> Result<PathBuf> {
+    if let Some(p) = &args.trace_out {
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "trace".to_string());
+        let parent = p
+            .parent()
+            .map(|x| x.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        return Ok(parent.join(format!("{stem}-cycle-{cycle}.json")));
+    }
+    let dir = dirs::data_dir()
+        .ok_or_else(|| anyhow!("no data directory"))?
+        .join("oah")
+        .join("traces");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("trace-{loop_id}-cycle-{cycle}.json")))
+}
+
+/// Resolve the current branch's PR number via `gh pr view`
+/// (the `--watch-pr` pre-flight). Any failure — `gh` erroring,
+/// no PR, unparseable output — is an honest stop message, not a
+/// loop that retries a check which can never pass.
+fn resolve_pr_number(cwd: &std::path::Path) -> Result<u64, String> {
+    let out = std::process::Command::new("gh")
+        .args(["pr", "view", "--json", "number"])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("could not run `gh pr view`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = stderr.trim();
+        return Err(format!(
+            "no PR found for the current branch{}",
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(" (gh said: {stderr})")
+            }
+        ));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("could not parse `gh pr view` output: {e}"))?;
+    v.get("number")
+        .and_then(|n| n.as_u64())
+        .ok_or_else(|| "could not parse `gh pr view` output: no numeric \"number\" field".to_string())
+}
+
+/// `oah loop "<task>" --check "<command>"`: run-check-act
+/// cycles — one agent run per cycle, the check after each, the
+/// failing output fed into the next cycle's prompt — until the
+/// check passes or a stop condition hits (see `looping.rs` for
+/// the taxonomy). `--watch-pr` is the PR/CI recipe over the same
+/// driver. Exit 0 only when the check passed.
+async fn cmd_loop(args: LoopArgs) -> Result<i32> {
+    use open_agent_harness::looping::{
+        render_summary, run_check, CycleRecord, LoopBudget, LoopStop,
+    };
+    if args.check.is_some() && args.watch_pr.is_some() {
+        return Err(anyhow!(
+            "--check and --watch-pr are alternatives; pass one"
+        ));
+    }
+    let cwd = args
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    // Resolve the task + check for the chosen mode. The watch-pr
+    // pre-flight runs before any setup: a missing `gh` or a
+    // missing PR stops the loop honestly, before cycle 1.
+    let (task, check_cmd, check_desc) = if let Some(want) = args.watch_pr {
+        if open_agent_harness::looping::find_on_path("gh").is_none() {
+            eprintln!(
+                "[oah] loop stopped before cycle 1: the --watch-pr recipe needs the `gh` CLI, but no `gh` was found on PATH. Install GitHub CLI, or use --check with your own command."
+            );
+            return Ok(2);
+        }
+        let number = if want > 0 {
+            want
+        } else {
+            match resolve_pr_number(&cwd) {
+                Ok(n) => n,
+                Err(why) => {
+                    eprintln!("[oah] loop stopped before cycle 1: {why}");
+                    return Ok(2);
+                }
+            }
+        };
+        let task = args.task.clone().unwrap_or_else(|| {
+            "The PR's CI is failing. Read the failing checks, fix the code locally, and re-run the relevant tests."
+                .to_string()
+        });
+        (
+            task,
+            format!("gh pr checks {number}"),
+            format!("gh pr checks {number} (PR #{number})"),
+        )
+    } else {
+        let Some(check) = args.check.clone() else {
+            return Err(anyhow!(
+                "`oah loop` needs a check: --check \"<shell command>\" (or --watch-pr for the PR/CI recipe)"
+            ));
+        };
+        let Some(task) = args.task.clone() else {
+            return Err(anyhow!(
+                "`oah loop` needs a task: oah loop \"your task\" --check \"<command>\""
+            ));
+        };
+        (task, check.clone(), check)
+    };
+
+    let cfg = open_agent_harness::config::load()?;
+    let max_cycles = match args.max_cycles {
+        Some(0) => {
+            return Err(anyhow!("--max-cycles must be at least 1"));
+        }
+        Some(n) => n,
+        None => cfg.loop_max_cycles()?.unwrap_or(10),
+    };
+
+    // Budgets are loop-level: the flags (or the run's configured
+    // budgets) set ONE total across all cycles; each cycle's
+    // agent is built with what remains.
+    let run_args = RunArgs {
+        task: Some(task.clone()),
+        provider: args.provider.clone(),
+        model: args.model.clone(),
+        base_url: None,
+        spec: None,
+        require_spec: false,
+        max_steps: args.max_steps,
+        budget_tokens: None,
+        budget_cost: None,
+        session: None,
+        resume: None,
+        trace_out: None,
+        eval: false,
+        stream: false,
+        approve_all: args.approve_all,
+        ask: args.ask,
+        cwd: args.cwd.clone(),
+        script: args.script.clone(),
+        single_model: args.single_model,
+    };
+    let setup = setup(&run_args, false).await?;
+    let mut budget = LoopBudget::new(
+        args.budget_tokens.or(setup.agent_config.token_budget),
+        args.budget_cost.or(setup.agent_config.cost_budget_usd),
+    );
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let loop_id = format!("loop-{ts}");
+    let session_path = match &args.session {
+        Some(p) => p.clone(),
+        None => session::sessions_dir()?.join(format!("{loop_id}.jsonl")),
+    };
+    let mut writer = SessionWriter::create(&session_path)?;
+    // Agent teams: one team for the whole loop (it belongs to the
+    // loop's session), attached to every cycle's agent — a cycle
+    // is a normal run, so its team behaves as a normal run's does.
+    let team: Option<Arc<open_agent_harness::team::Team>> = match &setup.team {
+        Some(settings) => {
+            let dir = open_agent_harness::team::team_dir_for_session(&session_path);
+            let session_id = session_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "session".to_string());
+            let graph_dir = open_agent_harness::graph::default_dir().ok();
+            let t = open_agent_harness::team::Team::create(
+                session_id,
+                dir,
+                settings.clone(),
+                0,
+                graph_dir,
+                cwd.clone(),
+            )?;
+            eprintln!("[oah] teams: team dir {}", t.dir.display());
+            Some(t)
+        }
+        None => None,
+    };
+    eprintln!(
+        "[oah] loop {loop_id}: task: {task} | check: {check_desc} | max cycles: {max_cycles} | session: {}",
+        session_path.display()
+    );
+
+    let mut cycles: Vec<CycleRecord> = Vec::new();
+    let mut next_prompt = task.clone();
+    let stop: LoopStop;
+    let mut cycle = 0usize;
+    loop {
+        cycle += 1;
+        // A cycle that would start already over the loop budget
+        // never runs.
+        if let Some(why) = budget.exhausted() {
+            stop = LoopStop::Budget(why);
+            break;
+        }
+        let cycle_setup =
+            setup_with_budgets(&setup, budget.remaining_tokens(), budget.remaining_cost());
+        let mut agent = make_agent(&cycle_setup, &run_args);
+        agent.team = team.clone();
+        let task_id = format!("{loop_id}/cycle-{cycle}");
+        let mut events = PrintEvents { streamed: false };
+        let result = agent
+            .run(
+                &task_id,
+                vec![Message::user_text(next_prompt.clone())],
+                Some(&mut writer),
+                &mut events,
+            )
+            .await;
+        let mut outcome = match result {
+            Ok(o) => o,
+            Err(e) => {
+                stop = LoopStop::CycleError(format!("{e}"));
+                break;
+            }
+        };
+        if let Some(team) = &team {
+            rollup_team_outcome(team, &mut outcome).await;
+        }
+        budget.record(&outcome.usage, outcome.cost_usd);
+        let mut record = CycleRecord {
+            cycle,
+            run_stop: outcome.stop.as_str().to_string(),
+            steps: outcome.steps,
+            tokens: outcome.usage.total(),
+            cost_usd: outcome.cost_usd,
+            check_passed: None,
+            human_only_blocks: outcome.human_only_blocks.clone(),
+        };
+        print_outcome(&outcome, events.streamed, cycle_setup.agent_config.cost_budget_usd);
+        outcome.trace.meta["loop_id"] = json!(loop_id);
+        outcome.trace.meta["loop_cycle"] = json!(cycle);
+        outcome.trace.meta["loop_check"] = json!(check_desc);
+        // Run the check (harness-executed, in the working
+        // directory — for --watch-pr it is `gh pr checks <n>`,
+        // which is read-only).
+        let check = match run_check(&check_cmd, &cwd) {
+            Ok(c) => c,
+            Err(why) => {
+                // The check never ran: write the cycle's trace,
+                // then stop honestly — a check that cannot run is
+                // neither a pass nor a fail.
+                let tp = loop_trace_path(&args, &loop_id, cycle)?;
+                std::fs::write(&tp, outcome.trace.to_json())?;
+                cycles.push(record);
+                stop = LoopStop::CheckSpawnError(why);
+                break;
+            }
+        };
+        record.check_passed = Some(check.passed);
+        outcome.trace.meta["loop_check_passed"] = json!(check.passed);
+        let tp = loop_trace_path(&args, &loop_id, cycle)?;
+        std::fs::write(&tp, outcome.trace.to_json())?;
+        eprintln!("[oah] loop cycle {cycle} trace: {}", tp.display());
+        record_run_in_graph_and_memory(&outcome.trace, &session_path);
+        let human_blocks = outcome.human_only_blocks.clone();
+        cycles.push(record);
+        if check.passed {
+            stop = LoopStop::CheckPassed;
+            break;
+        }
+        // The gate rule: a cycle that was denied a human-only
+        // action, with the check still failing, ends the loop.
+        // More cycles cannot get past a human's gate, and the
+        // loop never retries around it.
+        if !human_blocks.is_empty() {
+            stop = LoopStop::HumanOnly(human_blocks);
+            break;
+        }
+        if let Some(why) = budget.exhausted() {
+            stop = LoopStop::Budget(why);
+            break;
+        }
+        if cycle >= max_cycles {
+            stop = LoopStop::MaxCycles;
+            break;
+        }
+        if args.interval_secs > 0 {
+            eprintln!(
+                "[oah] loop: waiting {}s before cycle {}",
+                args.interval_secs,
+                cycle + 1
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(args.interval_secs)).await;
+        }
+        next_prompt = format!(
+            "{task}\n\n[loop cycle {} of {max_cycles}] The check `{check_desc}` failed with:\n{}\nFix it.",
+            cycle + 1,
+            check.output_tail.trim_end()
+        );
+    }
+    eprintln!(
+        "{}",
+        render_summary(&loop_id, &check_desc, &cycles, &budget, &stop)
+    );
+    Ok(if stop.success() { 0 } else { 2 })
 }
 
 // ---------------- orchestrate ----------------
@@ -3179,6 +3583,7 @@ async fn main() {
     let cli = Cli::parse();
     let result: Result<i32> = match cli.command {
         Command::Run(args) => cmd_run(args, false).await,
+        Command::Loop(args) => cmd_loop(args).await,
         Command::Chat(args) => cmd_run(args, true).await,
         Command::Route { task } => cmd_route(&task),
         Command::Auth { action } => cmd_auth(action).await.map(|_| 0),
