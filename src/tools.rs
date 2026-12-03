@@ -85,11 +85,42 @@ impl ApprovalGate for AllowGate {
     }
 }
 
+/// Collapse the characters that commonly separate argv tokens when a
+/// command is embedded in another language's source (quotes, commas,
+/// brackets, backslashes) into single spaces. Without this, the
+/// human-only gate's substring match is evaded by spelling a command
+/// as data — e.g. `subprocess.run(['git', 'push', …])` contains no
+/// contiguous `git push` (found live, Dec 2026: a denied `git push`
+/// was re-issued through `python3 -c` and executed).
+fn normalize_gate_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_was_sep = false;
+    for ch in s.chars() {
+        let is_sep = matches!(
+            ch,
+            ' ' | '\t' | '\n' | '\r' | '\'' | '"' | '`' | ',' | '[' | ']' | '(' | ')' | '{' | '}'
+                | '\\' | '+'
+        );
+        if is_sep {
+            if !last_was_sep {
+                out.push(' ');
+            }
+            last_was_sep = true;
+        } else {
+            out.push(ch);
+            last_was_sep = false;
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Does `haystack` match a human-only pattern? Patterns are
-/// case-insensitive substrings, with `*` as a wildcard.
+/// case-insensitive substrings, with `*` as a wildcard. Both sides are
+/// separator-normalized first (see [`normalize_gate_text`]) so a
+/// pattern spelled with token separators still matches.
 pub fn matches_pattern(pattern: &str, haystack: &str) -> bool {
-    let pat = pattern.to_ascii_lowercase();
-    let hay = haystack.to_ascii_lowercase();
+    let pat = normalize_gate_text(&pattern.to_ascii_lowercase());
+    let hay = normalize_gate_text(&haystack.to_ascii_lowercase());
     if !pat.contains('*') {
         return hay.contains(&pat);
     }
@@ -793,6 +824,45 @@ mod tests {
         let ctx = ToolContext::default();
         let out = reg
             .execute(&ctx, "bash", &json!({"command": "git push origin main"}))
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("human-only"));
+    }
+
+    #[test]
+    fn human_only_match_survives_token_separator_evasion() {
+        // Regression (live find, Dec 2026): a denied `git push` was
+        // re-issued as Python data — subprocess.run(['git', 'push', …])
+        // — whose text has no contiguous "git push" and slipped the
+        // substring gate. Separator normalization must catch it.
+        assert!(matches_pattern(
+            "git push",
+            "bash: python3 -c \"import subprocess; subprocess.run(['git', 'push', '-u', 'origin', 'master'])\""
+        ));
+        assert!(matches_pattern(
+            "git push",
+            "bash: node -e \"execSync('git' + ' push')\""
+        ));
+        assert!(matches_pattern(
+            "rm -rf",
+            "bash: python3 -c \"shutil.rmtree('x'); os.system('rm -rf /tmp/y')\""
+        ));
+        // Negatives: unrelated commands must not match.
+        assert!(!matches_pattern("git push", "bash: git pull origin master"));
+        assert!(!matches_pattern("git push", "bash: digital push notifications, a guide"));
+        assert!(!matches_pattern("git merge", "bash: merge the git branches by hand"));
+    }
+
+    #[tokio::test]
+    async fn registry_blocks_interpreter_wrapped_git_push() {
+        let reg = ToolRegistry::new(Arc::new(DenyGate));
+        let ctx = ToolContext::default();
+        let out = reg
+            .execute(
+                &ctx,
+                "bash",
+                &json!({"command": "python3 -c \"import subprocess; subprocess.run(['git', 'push', 'origin', 'master'])\""}),
+            )
             .await;
         assert!(out.is_error);
         assert!(out.content.contains("human-only"));
