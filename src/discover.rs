@@ -600,6 +600,81 @@ pub fn load_instructions(cwd: &Path) -> Option<InstructionFile> {
     None
 }
 
+/// One steering-file hygiene finding (see [`steering_hygiene`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HygieneFinding {
+    pub file: String,
+    pub finding: String,
+}
+
+/// Hygiene report for the steering (instruction) files present in
+/// `cwd`: size against the load budget, plus the sediment signals
+/// from the retro / writing-for-agents review — stale layers
+/// settle into steering files because adding feels safe and
+/// removing feels risky, and every line of an always-loaded file
+/// taxes every turn. Findings are advisory: they name the line or
+/// the size; they never edit the file.
+///
+/// Signals:
+/// - the file exceeds `INSTRUCTIONS_MAX_CHARS` — it is truncated
+///   when loaded, so its tail is dead weight that still looks
+///   authoritative;
+/// - the same non-empty line appears 3+ times — sediment: the
+///   rule was re-added instead of the original being found;
+/// - a line over 300 chars — a paragraph doing a pointer's job;
+///   steering files steer best as short rules and pointers.
+pub fn steering_hygiene(cwd: &Path) -> Vec<HygieneFinding> {
+    let mut out = Vec::new();
+    for (name, path) in instruction_candidates(cwd) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let chars = text.chars().count();
+        let lines: Vec<&str> = text.lines().collect();
+        if chars > INSTRUCTIONS_MAX_CHARS {
+            out.push(HygieneFinding {
+                file: name.clone(),
+                finding: format!(
+                    "{chars} chars exceeds the {INSTRUCTIONS_MAX_CHARS}-char load budget: the file is truncated when loaded, so everything past the budget is sediment — move detail behind pointers and keep the steering rules",
+                ),
+            });
+        }
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for line in &lines {
+            let t = line.trim();
+            if t.len() >= 12 {
+                *counts.entry(t).or_insert(0) += 1;
+            }
+        }
+        let mut repeated: Vec<(&&str, &usize)> =
+            counts.iter().filter(|(_, n)| **n >= 3).collect();
+        repeated.sort();
+        for (line, n) in repeated {
+            let preview: String = line.chars().take(72).collect();
+            out.push(HygieneFinding {
+                file: name.clone(),
+                finding: format!(
+                    "line repeated {n} times (sediment — keep one, delete the rest): \"{preview}\""
+                ),
+            });
+        }
+        for (i, line) in lines.iter().enumerate() {
+            if line.chars().count() > 300 {
+                out.push(HygieneFinding {
+                    file: name.clone(),
+                    finding: format!(
+                        "line {} is {} chars — a paragraph in a steering file; shorten it to a rule or move the detail behind a pointer",
+                        i + 1,
+                        line.chars().count()
+                    ),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Render an instruction file as a clearly-delimited system-prompt
 /// section, bounded to `INSTRUCTIONS_MAX_CHARS` with the truncation
 /// marked (never silent).
@@ -873,6 +948,42 @@ mod tests {
             std::fs::create_dir_all(p).unwrap();
         }
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn steering_hygiene_flags_size_sediment_and_long_lines() {
+        let dir = tmp();
+        // A clean, small steering file: no findings.
+        write(&dir.join("AGENTS.md"), "# Rules\n\n- Be careful.\n- Run the tests.\n");
+        assert!(steering_hygiene(&dir).is_empty());
+
+        // Sediment: the same rule re-added three times, plus a
+        // paragraph-length line.
+        let mut text = String::from("# Rules\n\n");
+        for _ in 0..3 {
+            text.push_str("- Always run the full test suite before handoff.\n");
+        }
+        text.push_str(&format!("- {}\n", "x".repeat(320)));
+        write(&dir.join("AGENTS.md"), &text);
+        let findings = steering_hygiene(&dir);
+        assert!(
+            findings.iter().any(|f| f.finding.contains("repeated 3 times")),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.finding.contains("line 6 is 322 chars")),
+            "{findings:?}"
+        );
+
+        // Oversize: past the load budget, the tail never loads.
+        let big = format!("# Rules\n\n{}", "- rule\n".repeat(1500));
+        write(&dir.join("AGENTS.md"), &big);
+        let findings = steering_hygiene(&dir);
+        assert!(
+            findings.iter().any(|f| f.finding.contains("exceeds the")),
+            "{findings:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

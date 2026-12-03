@@ -3675,16 +3675,32 @@ fn cmd_discover(import: bool) -> Result<i32> {
     println!("\nInstruction files (first present wins):");
     let mut loaded: Option<String> = None;
     for name in discover::INSTRUCTION_FILES {
-        let exists = cwd.join(name).exists();
+        let path = cwd.join(name);
+        let exists = path.exists();
         if exists && loaded.is_none() {
             loaded = Some(name.to_string());
         }
+        let size = if exists {
+            std::fs::read_to_string(&path)
+                .map(|t| format!(" — {} chars, {} lines", t.chars().count(), t.lines().count()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         println!(
-            "  {} — {}{}",
+            "  {} — {}{}{}",
             name,
             if exists { "present" } else { "absent" },
-            if loaded.as_deref() == Some(name) { " (loaded)" } else { "" }
+            if loaded.as_deref() == Some(name) { " (loaded)" } else { "" },
+            size
         );
+    }
+    let hygiene = discover::steering_hygiene(&cwd);
+    if !hygiene.is_empty() {
+        println!("\nSteering-file hygiene (advisory — likely no-ops and sediment):");
+        for f in &hygiene {
+            println!("  {}: {}", f.file, f.finding);
+        }
     }
 
     // Graph-recorded discoveries (idempotent upserts).
