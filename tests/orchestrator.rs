@@ -354,6 +354,13 @@ fn swarm_fixture(dir: &Path, script_steps: &str) -> PathBuf {
 fn swarm_command(dir: &Path, script: &Path, trace_out: &Path, extra: &[&str]) -> Output {
     let mut cmd = Command::new(oah_bin());
     clean_env(&mut cmd, dir);
+    // Pin the child's data dir explicitly. The platform default
+    // differs per OS (Linux ~/.local/share, macOS ~/Library/
+    // Application Support), and the delegation-log assertion in
+    // the fan-out test needs one path that holds everywhere.
+    // oah honors an absolute XDG_DATA_HOME on every platform
+    // (src/paths.rs), so this is deterministic across OSes.
+    cmd.env("XDG_DATA_HOME", dir.join("xdg-data"));
     let mut args: Vec<std::ffi::OsString> = vec![
         "orchestrate".into(),
         "Build the thing".into(),
@@ -439,9 +446,9 @@ fn swarm_fanout_runs_workers_and_verifier_and_ships() {
     assert!(child_names.contains(&"swarm/verifier:0"));
     // Delegation log: one entry per worker, with the fan-out reason.
     let log = std::fs::read_to_string(
-        dir.join(".local").join("share").join("oah").join("delegations.jsonl"),
+        dir.join("xdg-data").join("oah").join("delegations.jsonl"),
     )
-    .expect("delegation log written under the isolated HOME");
+    .expect("delegation log written under the isolated data dir");
     let fanout: Vec<&str> = log
         .lines()
         .filter(|l| l.contains("\"reason\":\"swarm fan-out\""))
