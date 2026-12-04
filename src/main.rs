@@ -735,8 +735,40 @@ struct PromptGate;
 
 impl ApprovalGate for PromptGate {
     fn approve(&self, action: &str) -> Approval {
+        // The step spinner owns the stderr line while a step
+        // runs and repaints on its own thread; a bare eprint
+        // here was overwritten and scrolled away before the
+        // user could read it — a buried "[y/N]" reads as "it is
+        // not taking my answer". Suspend the spinner for the
+        // whole wait so the question stays the last line on
+        // screen. No-op when output is not rich (no spinner is
+        // registered), so piped behavior is byte-identical.
+        let _suspension = ui::suspend_spinners();
         eprint!("\nHuman-only action requested: {action}\nAllow it this once? [y/N] ");
         let _ = std::io::stderr().flush();
+        // Single keypress where the terminal allows it (unix
+        // TTY, raw mode): the feel of the single-owner-terminal
+        // CLIs — y allows, everything else denies, no Enter
+        // needed. Raw mode restores itself when the guard
+        // drops. Everywhere else (pipes, Windows, or any
+        // engage failure) the line-based read below is the
+        // contract, unchanged.
+        #[cfg(unix)]
+        if let Some(raw) = ui::RawTerminal::engage() {
+            let decision = loop {
+                match gate_key_decision(raw.next_key()) {
+                    Some(d) => break d,
+                    None => continue, // an escape sequence: not a decision
+                }
+            };
+            // Raw mode has no echo: confirm on screen that the
+            // keypress landed and what it decided.
+            match decision {
+                Approval::Allow => eprintln!("\n[oah] approved — running it once"),
+                Approval::Deny => eprintln!("\n[oah] denied"),
+            }
+            return decision;
+        }
         let mut line = String::new();
         let stdin = std::io::stdin();
         let mut lock = stdin.lock();
@@ -751,6 +783,22 @@ impl ApprovalGate for PromptGate {
             }
             Err(_) => Approval::Deny,
         }
+    }
+}
+
+/// The gate's keypress contract as a pure mapping (unix raw
+/// mode): only an explicit y/Y allows. Every other character
+/// key denies — n, Enter, Ctrl+C (byte 0x03 with ISIG off),
+/// any stray key — and so do a bare Esc and the end of input.
+/// Escape *sequences* (arrow keys, function keys) are not
+/// decisions: the gate keeps waiting.
+#[cfg(unix)]
+fn gate_key_decision(key: ui::PromptKey) -> Option<Approval> {
+    use ui::PromptKey;
+    match key {
+        PromptKey::Char(b'y') | PromptKey::Char(b'Y') => Some(Approval::Allow),
+        PromptKey::Char(_) | PromptKey::Esc | PromptKey::Eof => Some(Approval::Deny),
+        PromptKey::Sequence => None,
     }
 }
 
@@ -820,6 +868,11 @@ impl TerminalWaitPrompter {
 
 impl HumanWaitPrompter for TerminalWaitPrompter {
     fn wait_for_human(&self, block: &HumanBlock, attempt: u32) -> WaitDecision {
+        // Same spinner rule as the approval gate: suspend the
+        // step spinner for the whole wait so the panel and the
+        // prompt stay on screen instead of being repainted
+        // over. No-op when output is not rich.
+        let _suspension = ui::suspend_spinners();
         Self::render_panel(block, attempt);
         loop {
             eprint!("[oah] press Enter when done — or type 'skip' to continue without it, 'abort' to end: ");
@@ -8805,6 +8858,27 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_key_decision_only_y_allows() {
+        use ui::PromptKey;
+        assert_eq!(gate_key_decision(PromptKey::Char(b'y')), Some(Approval::Allow));
+        assert_eq!(gate_key_decision(PromptKey::Char(b'Y')), Some(Approval::Allow));
+        // The deny side of the contract: n, Enter, Ctrl+C
+        // (0x03), Ctrl+D (0x04), and any other character key.
+        for b in [b'n', b'N', b'\r', b'\n', 0x03, 0x04, b'x', b' '] {
+            assert_eq!(
+                gate_key_decision(PromptKey::Char(b)),
+                Some(Approval::Deny),
+                "byte {b:#04x} must deny"
+            );
+        }
+        assert_eq!(gate_key_decision(PromptKey::Esc), Some(Approval::Deny));
+        assert_eq!(gate_key_decision(PromptKey::Eof), Some(Approval::Deny));
+        // Arrow keys and friends are sequences, not decisions.
+        assert_eq!(gate_key_decision(PromptKey::Sequence), None);
+    }
 
     #[test]
     fn extract_code_splits_combined_code_state() {

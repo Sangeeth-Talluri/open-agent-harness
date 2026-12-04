@@ -31,6 +31,24 @@
   held the stdin lock for its whole lifetime, which deadlocked
   the panel's answer read in a real terminal — the REPL (and
   `/grill`) now take the lock per line.
+- **Prompts own the terminal.** The approval gate's "[y/N]"
+  question could be buried by the step spinner — the spinner's
+  text was the full tool label, which wrapped across lines its
+  one-line erase could not clear and flooded the screen, and
+  the gate printed outside the spinner's clear/redraw protocol
+  (user report: "it is not taking my answer"). Now the spinner
+  line is fitted to the terminal width at paint time; while
+  any blocking prompt waits (the gate, the human-wait panel),
+  every spinner is suspended — "waiting for the human" is a UI
+  state, a spinner born during the wait starts paused, and
+  `redraw` never repaints over a prompt — so the question
+  stays the last line on screen. On a unix TTY the gate also
+  reads a single keypress (hand-rolled termios in the tree's
+  FFI style, restored verbatim on drop): y/Y allows, any other
+  character key, Esc, or Ctrl+C denies, escape sequences are
+  drained and ignored — no Enter needed. Pipes and Windows
+  keep the line-based read, and the deny-on-anything-else
+  contract is unchanged everywhere.
 
 ## 0.5.0 — 2026-12-04
 
