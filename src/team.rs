@@ -647,6 +647,11 @@ pub struct Team {
     pending_traces: Mutex<Vec<(String, crate::trace::Trace)>>,
     pending_entries: Mutex<Vec<SpendEntry>>,
     graph_dir: Option<PathBuf>,
+    /// Serializes `persist_roster`: held across the snapshot AND
+    /// the file write, so concurrent persists (lead + member
+    /// runner tasks) publish in snapshot order and an older
+    /// snapshot can never overwrite a newer roster file.
+    roster_write_lock: Mutex<()>,
 }
 
 pub fn now_ts() -> f64 {
@@ -758,6 +763,7 @@ impl Team {
             pending_traces: Mutex::new(Vec::new()),
             pending_entries: Mutex::new(Vec::new()),
             graph_dir,
+            roster_write_lock: Mutex::new(()),
         });
         team.persist_roster();
         Ok(team)
@@ -1901,13 +1907,26 @@ impl Team {
     // ---------------- persistence ----------------
 
     fn persist_roster(&self) {
+        // Hold the write lock across the snapshot and the write:
+        // persists run concurrently (lead + member runners), and
+        // without this an older snapshot whose write was delayed
+        // could land after a newer one and silently drop agents
+        // from the persisted roster. With the lock, writes publish
+        // in snapshot order, and every mutation is followed by its
+        // own persist, so the final file reflects every mutation.
+        // The publish itself is write-temp-then-rename, so a
+        // concurrent reader (`oah agents`) never sees a torn file.
+        let _guard = self.roster_write_lock.lock().unwrap();
         let v = json!({
             "session_id": self.session_id,
             "created_at": now_ts(),
             "agents": self.snapshots(),
         });
         if let Ok(text) = serde_json::to_string_pretty(&v) {
-            let _ = std::fs::write(self.dir.join("team.json"), text);
+            let tmp = self.dir.join("team.json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, self.dir.join("team.json"));
+            }
         }
     }
 
