@@ -65,6 +65,21 @@ knowledge graph that records what was decided, built, and verified.
   reading files blindly, and checks blast radius with
   `code_search` / `code_deps` — no external indexer to configure.
   See [docs/CODE-INDEX.md](docs/CODE-INDEX.md).
+- **Human waits** — when a step is blocked on something only a
+  human can do — the classic case is a CLI refusing to run
+  until you sign in (`Reauthentication failed. cannot prompt
+  during non-interactive execution. Please run: gcloud auth
+  login`) — the harness detects it instead of treating it as an
+  ordinary failure. In chat it pauses with a panel naming the
+  exact action; press Enter when done and the original command
+  is retried automatically, or skip the step, or abort. In
+  `run` / `loop` / `orchestrate` the run ends as
+  **`waiting_human`** — recorded in the session, the artifacts,
+  and the outcomes ledger with the blocked command and the
+  action — and resuming the session surfaces the action and
+  retries on confirmation. The harness never runs the login
+  itself and never sees a password or token.
+  See [docs/HUMAN-WAITS.md](docs/HUMAN-WAITS.md).
 
 ## Quick start
 
@@ -146,6 +161,7 @@ Details: [docs/ARTIFACTS.md](docs/ARTIFACTS.md).
 | [docs/UI.md](docs/UI.md) | The CLI design language and the plain-when-piped contract |
 | [docs/ARTIFACTS.md](docs/ARTIFACTS.md) | Run artifact bundles, Mermaid/dot graph export, the diagram tool, `oah stats` |
 | [docs/CODE-INDEX.md](docs/CODE-INDEX.md) | The built-in tree-sitter code index: extraction, resolution, ranking, the code tools and `oah code` CLI, honest limits |
+| [docs/HUMAN-WAITS.md](docs/HUMAN-WAITS.md) | Human waits: detection of interactive-auth blocks, the chat panel, the `waiting_human` run status, resume, safety rules, honest limits |
 | [docs/AUTH.md](docs/AUTH.md) | Provider auth: API keys, OAuth flows, AWS chain, ADC |
 | [docs/GAPS.md](docs/GAPS.md) | The field's missing safety practices, mapped to the features that close them |
 | [docs/LANDSCAPE.md](docs/LANDSCAPE.md) | The survey of harnesses and factories behind the design |
@@ -390,10 +406,10 @@ each credential comes from (never the secret).
   never lift an unknown-fit model above a known-fit one, and with
   an empty ledger the decisions are identical to the static router.
   `oah models` shows each model's track record.
-- **Lifecycle hooks** — the loop emits ten events (`run_started`,
+- **Lifecycle hooks** — the loop emits eleven events (`run_started`,
   `run_finished`, `pre_tool`, `post_tool`, `pre_compaction`,
   `budget_warning`, `budget_stopped`, `eval_finished`,
-  `model_switched`, `skill_loaded`), each recorded as a trace span
+  `model_switched`, `skill_loaded`, `human_wait`), each recorded as a trace span
   so evals can grade them. `[[hooks]]` entries in `oah.toml` run a
   shell command per event with the event JSON on stdin; stdout is
   captured into the span. A failing or slow hook warns and never

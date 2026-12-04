@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+- **Human waits.** A bash step blocked on an out-of-band human
+  action — the classic case is an interactive sign-in wall
+  (`Reauthentication failed. cannot prompt during
+  non-interactive execution. Please run: gcloud auth login`) —
+  is now detected by a conservative classifier (gcloud, AWS
+  SSO, Azure, GitHub CLI, Docker, npm, and the generic
+  reauthentication phrasings; ordinary failures never classify)
+  instead of surfacing as an ordinary tool error. In chat, the
+  harness pauses with a panel naming the exact action: Enter
+  retries the original command automatically, `skip` continues
+  without the step, `abort` ends the run; a re-block
+  re-presents the panel up to 3 times, then pauses. In `run`,
+  `loop`, and `orchestrate` the run ends with a distinct
+  `waiting_human` status — recorded in the session file, the
+  trace, the outcomes ledger (with `blocked_command` /
+  `human_action`, counted as neither success nor failure), and
+  the artifact bundle — and resuming the session
+  (`oah sessions resume`, `oah chat --resume`,
+  `oah run --resume`) surfaces the pending action and retries
+  the step on confirmation; with no terminal it prints the
+  action and leaves the wait pending rather than hanging. The
+  model sees the step as PAUSED (or SKIPPED), never as a
+  failure to retry or work around. The harness never runs the
+  login itself and never asks for, sees, or stores credentials.
+  New `human_wait` lifecycle event; see docs/HUMAN-WAITS.md.
+  Found in verification and fixed along the way: the chat REPL
+  held the stdin lock for its whole lifetime, which deadlocked
+  the panel's answer read in a real terminal — the REPL (and
+  `/grill`) now take the lock per line.
+
 ## 0.5.0 — 2026-12-04
 
 - **Zero-warning build.** The tree now compiles with no
