@@ -60,6 +60,7 @@
 //!   deterministic trace extraction + the three invariants.
 
 pub mod agent;
+pub mod artifacts;
 pub mod auth;
 pub mod cloud;
 pub mod config;

@@ -133,6 +133,14 @@ enum Command {
         #[command(subcommand)]
         action: GraphAction,
     },
+    /// Run artifact bundles: the human-openable report (HTML +
+    /// Markdown) every completed run leaves in the data dir.
+    /// `oah artifacts` lists them; `oah artifacts show <id>`
+    /// shows one. See docs/ARTIFACTS.md.
+    Artifacts {
+        #[command(subcommand)]
+        action: Option<ArtifactsAction>,
+    },
     /// List providers, models, families, and auth status.
     Models {
         #[arg(long)]
@@ -219,6 +227,19 @@ enum Command {
         /// (access / knowledge / tools) instead of the roster.
         #[arg(long)]
         provision: Option<String>,
+    },
+}
+
+/// Subcommands for `oah artifacts`.
+#[derive(Subcommand)]
+enum ArtifactsAction {
+    /// List bundles, newest first (the default with no subcommand).
+    List,
+    /// Show one bundle: its file paths, and the Markdown report
+    /// on stdout when piped.
+    Show {
+        /// Bundle id (a run's trace id), or a unique prefix of one.
+        id: String,
     },
 }
 
@@ -2111,6 +2132,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             record_run_in_graph_and_memory(&trace, &session_path);
             capture_lessons(&trace, None);
             capture_outcome(&trace, None);
+            capture_artifact(&trace, None, Vec::new());
         }
         return Ok(0);
     }
@@ -2195,6 +2217,7 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
     // trace (and its eval verdict, when graded). Best-effort.
     capture_lessons(&outcome.trace, eval_verdict.as_ref());
     capture_outcome(&outcome.trace, eval_verdict.as_ref());
+    capture_artifact(&outcome.trace, None, Vec::new());
     Ok(if eval_failed {
         // A run that fails its eval is reported as failed, not completed.
         2
@@ -2651,6 +2674,11 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         record_run_in_graph_and_memory(&outcome.trace, &session_path);
         capture_lessons(&outcome.trace, None);
         capture_outcome(&outcome.trace, None);
+        // Only the completing cycle is a finished run worth a
+        // bundle; failed cycles are attempts, not artifacts.
+        if check.passed {
+            capture_artifact(&outcome.trace, None, Vec::new());
+        }
         let human_blocks = outcome.human_only_blocks.clone();
         cycles.push(record);
         if check.passed {
@@ -3667,6 +3695,9 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     }
     let tp = trace_path(&run_args)?;
     let mut swarm_build: Option<SwarmBuild> = None;
+    // The build trace, kept so the final artifact bundle (after
+    // review + scope) can be regenerated from it at the end.
+    let mut build_trace_for_artifact: Option<Trace> = None;
     // Surgical scope (the surgical-changes principle, mechanized): the build's diff
     // partitioned against the declared ownership (contract +
     // swarm tracks). Filled in by whichever build path runs.
@@ -3705,6 +3736,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
         capture_lessons(&swarm.trace, None);
         capture_outcome(&swarm.trace, None);
+        capture_artifact(&swarm.trace, None, Vec::new());
         if let Some(stop) = &swarm.stopped {
             eprintln!(
                 "[oah orchestrate] swarm build stopped ({}): {}; stopping before test",
@@ -3750,6 +3782,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         }
         let steps = swarm.total_steps;
         let text = swarm.combined_text.clone();
+        build_trace_for_artifact = Some(swarm.trace.clone());
         swarm_build = Some(swarm);
         (text, "completed".to_string(), steps)
     } else {
@@ -3802,6 +3835,8 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
         capture_lessons(&build_trace, None);
         capture_outcome(&build_trace, None);
+        capture_artifact(&build_trace, None, Vec::new());
+        build_trace_for_artifact = Some(build_trace);
         if exec_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
             if !exec_outcome.human_only_blocks.is_empty() {
                 match open_agent_harness::wizard::emit_handoff_wizard(
@@ -3905,6 +3940,12 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     } else {
         println!("[oah orchestrate] phase: review");
     }
+    // The two-axis report, kept for the run's artifact bundle
+    // (the swarm path's verdicts live in the build trace itself).
+    let mut review_summary: Option<(
+        open_agent_harness::artifacts::AxisSummary,
+        open_agent_harness::artifacts::AxisSummary,
+    )> = None;
     let (critic_passed, review_stop_label) = if let Some(swarm) = &swarm_build {
         let mut combined = if swarm.verdicts.iter().any(|v| *v == Some(false)) {
             Some(false)
@@ -3974,6 +4015,16 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
             &build_text,
         )
         .await;
+        review_summary = Some((
+            open_agent_harness::artifacts::AxisSummary {
+                verdict: report.standards.verdict.label(),
+                findings: report.standards.findings.clone(),
+            },
+            open_agent_harness::artifacts::AxisSummary {
+                verdict: report.spec.verdict.label(),
+                findings: report.spec.findings.clone(),
+            },
+        ));
         (report.critic_passed(), "two-axis".to_string())
     };
 
@@ -4098,6 +4149,20 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
                 break;
             }
         }
+    }
+    // The orchestration's artifact bundle: regenerate the build
+    // trace's bundle now that review and scope evidence exists,
+    // so the bundle tells the whole run's story (same trace id,
+    // same bundle dir — the richer report replaces the build's).
+    if let Some(trace) = &build_trace_for_artifact {
+        capture_artifact(
+            trace,
+            review_summary,
+            scope_report
+                .as_ref()
+                .map(|s| s.incidental.clone())
+                .unwrap_or_default(),
+        );
     }
     if shipped {
         if rich {
@@ -4902,6 +4967,7 @@ fn record_verify_in_graph_scoped(
     record_run_in_graph_and_memory(&trace, std::path::Path::new("oah-verify"));
     capture_lessons(&trace, None);
     capture_outcome(&trace, None);
+    capture_artifact(&trace, None, Vec::new());
 }
 
 /// Record a finished run's outcome in the outcome ledger
@@ -4913,6 +4979,48 @@ fn record_verify_in_graph_scoped(
 fn capture_outcome(trace: &Trace, eval: Option<&open_agent_harness::eval::EvalVerdict>) {
     if let Err(e) = open_agent_harness::outcomes::record_trace(trace, eval) {
         eprintln!("[oah] warning: outcome capture failed: {e}");
+    }
+}
+
+/// Generate the run's artifact bundle (artifacts.rs): the
+/// human-openable report (self-contained HTML + Markdown with
+/// the run graph as Mermaid + meta.json) under the data dir's
+/// artifacts folder. Called at the same points as
+/// `capture_lessons`. Best-effort, like the other captures: an
+/// artifact failure is a warning, never a run failure.
+fn capture_artifact(
+    trace: &Trace,
+    review: Option<(
+        open_agent_harness::artifacts::AxisSummary,
+        open_agent_harness::artifacts::AxisSummary,
+    )>,
+    scope_incidental: Vec<String>,
+) {
+    let mut extras = open_agent_harness::artifacts::ArtifactExtras {
+        review,
+        scope_incidental,
+        ..Default::default()
+    };
+    // Lessons this run produced or confirmed: the lessons store
+    // keys them by trace ref (`trace:<trace_id>` in `evidence`).
+    if let Ok(store) = LessonStore::open() {
+        let needle = format!("trace:{}", trace.trace_id);
+        extras.lessons = store
+            .lessons()
+            .iter()
+            .filter(|l| l.evidence.iter().any(|e| e == &needle))
+            .map(|l| {
+                let status = match l.status {
+                    open_agent_harness::lessons::LessonStatus::Established => "established",
+                    open_agent_harness::lessons::LessonStatus::Candidate => "candidate",
+                };
+                format!("[{status}] {}", l.text)
+            })
+            .collect();
+    }
+    match open_agent_harness::artifacts::generate(trace, &extras) {
+        Ok(dir) => eprintln!("[oah] artifact: {}", dir.display()),
+        Err(e) => eprintln!("[oah] warning: artifact generation failed: {e}"),
     }
 }
 
@@ -6413,6 +6521,92 @@ fn cmd_ui_preview() -> Result<i32> {
     Ok(0)
 }
 
+/// `oah artifacts [list|show <id>]`: the run artifact bundles.
+/// Listing reads each bundle's meta.json (never the reports);
+/// `show` prints the bundle's paths and — when piped — the
+/// Markdown report itself, which is the script-friendly form.
+fn cmd_artifacts(action: Option<ArtifactsAction>) -> Result<i32> {
+    use open_agent_harness::artifacts as art;
+    let root = art::artifacts_root()?;
+    match action.unwrap_or(ArtifactsAction::List) {
+        ArtifactsAction::List => {
+            let bundles = art::list_bundles(&root);
+            if bundles.is_empty() {
+                println!("no artifacts yet — every completed run leaves one (try: oah run \"say hi\")");
+                return Ok(0);
+            }
+            let u = ui::out();
+            if u.rich {
+                let rows: Vec<Vec<String>> = bundles
+                    .iter()
+                    .map(|(m, _)| {
+                        vec![
+                            m.id.clone(),
+                            art::fmt_ts(m.started_at),
+                            ui::truncate(&m.task.replace('\n', " "), 44),
+                            format!("{}/{}", m.provider, m.model),
+                            u.chip(
+                                &m.status,
+                                if m.status == "completed" {
+                                    ui::Role::Success
+                                } else {
+                                    ui::Role::Danger
+                                },
+                            ),
+                        ]
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    u.table(&["run", "when", "task", "model", "outcome"], &rows)
+                );
+            } else {
+                for (m, _) in &bundles {
+                    println!(
+                        "{}  {}  {}/{}  {}  {}",
+                        m.id,
+                        art::fmt_ts(m.started_at),
+                        m.provider,
+                        m.model,
+                        m.status,
+                        ui::truncate(&m.task.replace('\n', " "), 60)
+                    );
+                }
+            }
+            Ok(0)
+        }
+        ArtifactsAction::Show { id } => {
+            let Some(dir) = art::find_bundle(&root, &id) else {
+                eprintln!("[oah] artifacts: no bundle '{id}' (see: oah artifacts)");
+                return Ok(1);
+            };
+            println!("bundle: {}", dir.display());
+            let mut files: Vec<PathBuf> = ["report.html", "report.md", "meta.json"]
+                .iter()
+                .map(|f| dir.join(f))
+                .filter(|p| p.exists())
+                .collect();
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut mmds: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().map(|x| x == "mmd").unwrap_or(false))
+                    .collect();
+                mmds.sort();
+                files.append(&mut mmds);
+            }
+            for f in &files {
+                println!("  {}", f.display());
+            }
+            if !ui::out().rich {
+                let md = std::fs::read_to_string(dir.join("report.md")).unwrap_or_default();
+                println!("\n{md}");
+            }
+            Ok(0)
+        }
+    }
+}
+
 fn cmd_graph(action: GraphAction) -> Result<i32> {
     let graph = Graph::open()?;
     match action {
@@ -7352,6 +7546,7 @@ async fn main() {
         } => cmd_verify(revert_test, cwd, release_check, contract, owned, review).await,
         Command::Memory { action } => cmd_memory(action),
         Command::Graph { action } => cmd_graph(action),
+        Command::Artifacts { action } => cmd_artifacts(action),
         Command::Models { provider } => cmd_models(provider).map(|_| 0),
         Command::Orchestrate(args) => cmd_orchestrate(args).await,
         Command::Init => cmd_init().map(|_| 0),
