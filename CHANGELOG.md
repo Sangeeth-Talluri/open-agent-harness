@@ -1,7 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 — 2026-12-03
 
+- **Fix (macOS): data-dir resolution.** Every oah store
+  resolved its location through the `dirs` crate, which
+  honors `XDG_DATA_HOME`/`XDG_CONFIG_HOME` only on Linux —
+  on macOS it always uses `~/Library/Application Support`,
+  so tooling (and tests) that isolate the data dir via XDG
+  silently wrote and read different locations, and
+  discovery recorded no graph nodes under an isolated dir.
+  A single shared paths helper now honors an absolute XDG
+  value on every platform; when unset, the platform default
+  is unchanged, so no existing data moves. CI runs on macOS
+  again and is green on both platforms.
 - **Artifacts, diagrams, stats** (see `docs/ARTIFACTS.md`):
   every completed run now leaves an artifact bundle in the
   data dir (`artifacts/<run-id>/`) — a self-contained
