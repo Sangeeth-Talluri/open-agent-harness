@@ -1,7 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-04
 
+- **Zero-warning build.** The tree now compiles with no
+  compiler warnings on Linux or macOS: the sandbox backend
+  variants and the Linux-only `PATH` lookup are gated to the
+  platforms that construct/use them, a never-read `Team`
+  field left over from the worktree-isolation build was
+  removed, and a handful of unused imports, unneeded `mut`
+  bindings, a dead initial assignment, and a redundant
+  manifest field were cleaned up. No behavior change.
 - **Sessions browser.** `oah sessions` lists the chat
   sessions in the sessions directory, newest first, numbered
   from 1: last-modified time, message count (the count a
