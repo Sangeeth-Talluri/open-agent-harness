@@ -57,6 +57,14 @@ knowledge graph that records what was decided, built, and verified.
   lands in a JSONL knowledge graph with checkable invariants, so
   "what did the harness change about itself, and which failures
   caused it" is one query.
+- **A built-in code index** — inside any Git repo, the harness
+  parses the code itself (tree-sitter; Rust, Python, JS/TS, Go,
+  Java): symbols, call sites, imports, dependencies, routes and
+  outbound HTTP calls, refreshed incrementally by content hash.
+  The agent orients with a ranked, budgeted `code_map` instead of
+  reading files blindly, and checks blast radius with
+  `code_search` / `code_deps` — no external indexer to configure.
+  See [docs/CODE-INDEX.md](docs/CODE-INDEX.md).
 
 ## Quick start
 
@@ -137,6 +145,7 @@ Details: [docs/ARTIFACTS.md](docs/ARTIFACTS.md).
 | [docs/SKILLS-AND-WORKFLOW.md](docs/SKILLS-AND-WORKFLOW.md) | The built-in skills and the workflow adaptations behind them |
 | [docs/UI.md](docs/UI.md) | The CLI design language and the plain-when-piped contract |
 | [docs/ARTIFACTS.md](docs/ARTIFACTS.md) | Run artifact bundles, Mermaid/dot graph export, the diagram tool, `oah stats` |
+| [docs/CODE-INDEX.md](docs/CODE-INDEX.md) | The built-in tree-sitter code index: extraction, resolution, ranking, the code tools and `oah code` CLI, honest limits |
 | [docs/AUTH.md](docs/AUTH.md) | Provider auth: API keys, OAuth flows, AWS chain, ADC |
 | [docs/GAPS.md](docs/GAPS.md) | The field's missing safety practices, mapped to the features that close them |
 | [docs/LANDSCAPE.md](docs/LANDSCAPE.md) | The survey of harnesses and factories behind the design |

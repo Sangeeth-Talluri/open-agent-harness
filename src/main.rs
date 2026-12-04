@@ -133,6 +133,15 @@ enum Command {
         #[command(subcommand)]
         action: GraphAction,
     },
+    /// Built-in code index: tree-sitter structural understanding
+    /// of the working repository (symbols, references, imports,
+    /// dependencies, HTTP surface) — no third-party indexer to
+    /// configure. See docs/CODE-INDEX.md. (Not `oah map`, which
+    /// is the wayfinder.)
+    Code {
+        #[command(subcommand)]
+        action: CodeAction,
+    },
     /// Run artifact bundles: the human-openable report (HTML +
     /// Markdown) every completed run leaves in the data dir.
     /// `oah artifacts` lists them; `oah artifacts show <id>`
@@ -415,6 +424,54 @@ enum GraphAction {
     },
 }
 
+/// Subcommands for `oah code`.
+#[derive(Subcommand)]
+enum CodeAction {
+    /// Build or refresh the code index for the repository at
+    /// --cwd (default: current dir) and print its stats. Only
+    /// changed files are re-parsed.
+    Index {
+        /// Repository directory (default: current dir; the Git
+        /// top-level is used when inside a work tree).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
+    /// Print the ranked, budgeted structural map of the repo:
+    /// important files, their key symbols, routes and outbound
+    /// HTTP calls. --focus ranks by relevance to a task or area.
+    Map {
+        /// Focus text: task words or a symbol/area name.
+        #[arg(long)]
+        focus: Option<String>,
+        /// Character budget for the map (default: [code]
+        /// map_max_chars, 8000).
+        #[arg(long)]
+        budget: Option<usize>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
+    /// Find a symbol's definitions and/or its callers across the
+    /// repo (structural search over the index, not text grep).
+    Search {
+        /// The symbol name.
+        symbol: String,
+        /// defs | refs | all (default all).
+        #[arg(long, default_value = "all")]
+        kind: String,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
+    /// Dependencies of a file (what it depends on, what depends
+    /// on it, its HTTP surface) or of a symbol (definition,
+    /// callees, callers).
+    Deps {
+        /// A repo-relative file path or a symbol name.
+        target: String,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
+}
+
 #[derive(clap::Args)]
 struct RunArgs {
     /// The task (for `run`). For `chat`, an optional opening message.
@@ -490,6 +547,11 @@ struct RunArgs {
     /// default for run/chat; see `oah rewind`).
     #[arg(long)]
     no_checkpoints: bool,
+    /// Disable the built-in code index for this run (no refresh,
+    /// no code_map/code_search/code_deps tools). Same as
+    /// `[code] code_index = false` in oah.toml.
+    #[arg(long)]
+    no_code_index: bool,
 }
 
 /// Arguments for `oah orchestrate`.
@@ -1051,6 +1113,42 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     match open_agent_harness::diagrams::DiagramTool::with_default_paths() {
         Ok(tool) => registry.register_external(Box::new(tool)),
         Err(e) => eprintln!("[oah] diagram: tool unavailable, continuing without it: {e}"),
+    }
+
+    // The built-in code index (codeindex.rs): inside a Git repo,
+    // refresh the tree-sitter index (only changed files re-parse)
+    // and register code_map / code_search / code_deps. Opt out
+    // with --no-code-index or `[code] code_index = false`. A
+    // failure here never fails the run — the agent simply works
+    // without the index, as it did before the index existed.
+    let code_settings = cfg.code_settings();
+    if code_settings.enabled && !args.no_code_index {
+        if let Some(repo_root) = open_agent_harness::worktree::repo_root(&project_root) {
+            match open_agent_harness::codeindex::refresh(&repo_root, &code_settings) {
+                Ok((index, report)) => {
+                    if report.parsed > 0 || report.removed > 0 {
+                        eprintln!(
+                            "[oah] code index: {} files, {} symbols ({} parsed, {} reused{})",
+                            report.total_files,
+                            report.total_symbols,
+                            report.parsed,
+                            report.reused,
+                            if report.truncated {
+                                ", file cap reached — index truncated"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    for tool in open_agent_harness::codeindex::code_tools(index, &code_settings) {
+                        registry.register_external(tool);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[oah] code index: unavailable, continuing without it: {e}")
+                }
+            }
+        }
     }
 
     // Project instructions: ./AGENTS.md, falling back to
@@ -2806,6 +2904,7 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         scope: Vec::new(),
         plan: false,
         no_checkpoints: false,
+        no_code_index: false,
     };
     let setup = setup(&run_args, false).await?;
     let mut budget = LoopBudget::new(
@@ -3052,6 +3151,7 @@ fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
         scope: Vec::new(),
         plan: false,
         no_checkpoints: false,
+        no_code_index: false,
     }
 }
 
@@ -7292,9 +7392,91 @@ async fn cmd_sessions(action: Option<SessionsAction>) -> Result<i32> {
                 scope: Vec::new(),
                 plan: false,
                 no_checkpoints: false,
+                no_code_index: false,
             };
             cmd_run(args, true).await
         }
+    }
+}
+
+/// Resolve the repo root for `oah code *`: the Git top-level of
+/// --cwd (or the current dir), falling back to the directory
+/// itself when it is not a work tree (the walker then applies
+/// its built-in skip list instead of .gitignore).
+fn code_repo_root(cwd: &Option<PathBuf>) -> Result<PathBuf> {
+    let dir = match cwd {
+        Some(d) => d.clone(),
+        None => std::env::current_dir()?,
+    };
+    let dir = dir.canonicalize().unwrap_or(dir);
+    Ok(open_agent_harness::worktree::repo_root(&dir).unwrap_or(dir))
+}
+
+fn cmd_code(action: CodeAction) -> Result<i32> {
+    use open_agent_harness::codeindex as ci;
+    let cfg = open_agent_harness::config::load()?;
+    let settings = cfg.code_settings();
+    match action {
+        CodeAction::Index { cwd } => {
+            let root = code_repo_root(&cwd)?;
+            let (_index, report) = ci::refresh(&root, &settings)?;
+            println!(
+                "code index for {} — {} files, {} symbols",
+                root.display(),
+                report.total_files,
+                report.total_symbols
+            );
+            println!(
+                "  {} parsed, {} reused (unchanged), {} removed, {} skipped (over the {}-byte cap)",
+                report.parsed,
+                report.reused,
+                report.removed,
+                report.skipped_large,
+                settings.max_file_bytes
+            );
+            if report.truncated {
+                println!(
+                    "  note: file cap of {} reached — the index is truncated; raise [code] max_files to widen it",
+                    settings.max_files
+                );
+            }
+            Ok(0)
+        }
+        CodeAction::Map { focus, budget, cwd } => {
+            let root = code_repo_root(&cwd)?;
+            let index = load_or_build_index(&root, &settings)?;
+            let view = std::sync::Arc::new(index).view();
+            let budget = budget.unwrap_or(settings.map_max_chars);
+            print!("{}", ci::render_map(&view, focus.as_deref(), budget));
+            Ok(0)
+        }
+        CodeAction::Search { symbol, kind, cwd } => {
+            let root = code_repo_root(&cwd)?;
+            let index = load_or_build_index(&root, &settings)?;
+            let view = std::sync::Arc::new(index).view();
+            print!("{}", ci::search_symbol(&view, &symbol, &kind));
+            Ok(0)
+        }
+        CodeAction::Deps { target, cwd } => {
+            let root = code_repo_root(&cwd)?;
+            let index = load_or_build_index(&root, &settings)?;
+            let view = std::sync::Arc::new(index).view();
+            print!("{}", ci::deps_of(&view, &target));
+            Ok(0)
+        }
+    }
+}
+
+/// The stored index if one exists, else a fresh build (so the
+/// query commands work in a repo nobody has indexed yet).
+fn load_or_build_index(
+    root: &Path,
+    settings: &open_agent_harness::codeindex::CodeSettings,
+) -> Result<open_agent_harness::codeindex::CodeIndex> {
+    use open_agent_harness::codeindex as ci;
+    match ci::load(root)? {
+        Some(index) => Ok(index),
+        None => Ok(ci::refresh(root, settings)?.0),
     }
 }
 
@@ -7753,6 +7935,7 @@ async fn cmd_diagnose(
         scope: Vec::new(),
         plan: false,
         no_checkpoints: false,
+        no_code_index: false,
     };
     let setup = setup(&run_args, false).await?;
     let mut agent = make_agent(&setup, &run_args);
@@ -8160,6 +8343,7 @@ async fn cmd_verify(
             scope: Vec::new(),
             plan: false,
             no_checkpoints: false,
+            no_code_index: false,
         };
         let setup = setup(&run_args, false).await?;
         let report = run_two_axis_review(
@@ -8245,6 +8429,7 @@ async fn main() {
         } => cmd_verify(revert_test, cwd, release_check, contract, owned, review).await,
         Command::Memory { action } => cmd_memory(action),
         Command::Graph { action } => cmd_graph(action),
+        Command::Code { action } => cmd_code(action),
         Command::Artifacts { action } => cmd_artifacts(action),
         Command::Sessions { action } => cmd_sessions(action).await,
         Command::Rewind {

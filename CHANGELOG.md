@@ -18,6 +18,31 @@
   ("this is session #N — resume it later with:
   oah sessions resume N", stderr) when the session lives in
   the sessions directory.
+- **Built-in code index.** Inside a Git repository, `oah run` /
+  `oah chat` now build or refresh a tree-sitter index of the
+  repo (Rust, Python, JavaScript/TypeScript/TSX, Go, Java):
+  symbol definitions, reference/call sites, imports resolved
+  to files, file dependencies, and the HTTP surface (routes +
+  outbound client calls). Refresh is incremental by content
+  hash — only changed files re-parse — and a first build
+  prints a one-line stderr notice with file/symbol counts.
+  The agent gets three tools automatically when an index
+  exists: `code_map` (a PageRank-ranked, character-budgeted
+  repo map with optional focus), `code_search` (definitions
+  and callers of a symbol), and `code_deps` (file/symbol
+  dependency relations, both directions). New CLI: `oah code
+  index|map|search|deps`. Opt out with `--no-code-index` or
+  `[code] code_index = false`; caps and the map budget live
+  in the same `[code]` section. Resolution is name-based in
+  documented tiers — an ambiguous name resolves to nothing
+  rather than to every candidate. The index is its own store,
+  deliberately not part of the Agent Graph (derived cache
+  data vs. provenance). Design, per-language depth, and
+  limits: docs/CODE-INDEX.md. New dependencies: tree-sitter
+  and the six grammar crates (Rust, Python, JavaScript,
+  TypeScript, Go, Java) — a real AST was the point of the
+  feature; the grammars are C sources compiled by the
+  existing cc-based build path and add no runtime services.
 
 ## 0.4.0 — 2026-12-04
 
