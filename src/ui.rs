@@ -797,12 +797,127 @@ pub fn preview() -> Ui {
 const SPINNER_UNICODE: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_ASCII: [&str; 4] = ["|", "/", "-", "\\"];
 
+/// Shared control block for one running spinner: the paint
+/// thread's stop flag plus the suspension protocol
+/// ([`suspend_spinners`]). `paused` asks the paint thread to
+/// erase its line and go quiet; `quiet` is its acknowledgement,
+/// so a suspender knows the terminal is really free before it
+/// prints a prompt.
+struct SpinnerCtl {
+    stop: AtomicBool,
+    paused: AtomicBool,
+    quiet: AtomicBool,
+}
+
+/// Every currently-running spinner, so code that needs the
+/// terminal for a blocking prompt (the approval gate, the
+/// human-wait panel) can suspend paint threads it has no handle
+/// to. Empty whenever output is not rich — spinners only run on
+/// a TTY — which is what makes suspension a no-op for pipes.
+static ACTIVE_SPINNERS: Mutex<Vec<Arc<SpinnerCtl>>> = Mutex::new(Vec::new());
+
+/// How many prompt suspensions are live. "Waiting for the
+/// human" is a UI state, not a per-spinner coincidence: a
+/// spinner started while a prompt owns the terminal (a
+/// background team member's step can begin during the lead's
+/// wait) starts paused, and the last suspension to end wakes
+/// every spinner registered by then.
+static SUSPENSIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn unregister_spinner(ctl: &Arc<SpinnerCtl>) {
+    if let Ok(mut v) = ACTIVE_SPINNERS.lock() {
+        v.retain(|c| !Arc::ptr_eq(c, ctl));
+    }
+}
+
+/// A live suspension of every running spinner; see
+/// [`suspend_spinners`]. Dropping the guard resumes painting.
+pub struct SpinnerSuspension {
+    ctls: Vec<Arc<SpinnerCtl>>,
+}
+
+impl Drop for SpinnerSuspension {
+    fn drop(&mut self) {
+        for c in &self.ctls {
+            c.paused.store(false, Ordering::SeqCst);
+        }
+        if SUSPENSIONS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // Last prompt out: also wake any spinner that was
+            // born during the wait (it started paused and is
+            // not on this guard's list).
+            let all: Vec<Arc<SpinnerCtl>> = ACTIVE_SPINNERS
+                .lock()
+                .map(|v| v.clone())
+                .unwrap_or_default();
+            for c in &all {
+                c.paused.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Suspend every running spinner while the caller waits for
+/// blocking input, and return the guard that resumes them.
+///
+/// A spinner repaints its line on a thread; a prompt printed
+/// around it is overwritten and scrolled away — the user sees a
+/// question they cannot answer (this is exactly how the
+/// approval gate's "[y/N]" got buried). While suspended, each
+/// paint thread erases its line and stays quiet, so the
+/// caller's prompt is the last line on screen for the whole
+/// wait. The wait for the quiet acknowledgement is bounded
+/// (300 ms): a wedged painter must never hang a prompt. With
+/// no spinner running — every piped/plain run — this is a
+/// no-op and changes no output bytes.
+pub fn suspend_spinners() -> SpinnerSuspension {
+    let ctls: Vec<Arc<SpinnerCtl>> = ACTIVE_SPINNERS
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    suspend_all(ctls)
+}
+
+/// The suspension itself, over an explicit control list —
+/// split from [`suspend_spinners`] so tests can drive the
+/// pause/acknowledge/resume protocol without touching the
+/// process-wide registry (parallel tests share it).
+fn suspend_all(ctls: Vec<Arc<SpinnerCtl>>) -> SpinnerSuspension {
+    SUSPENSIONS.fetch_add(1, Ordering::SeqCst);
+    for c in &ctls {
+        c.paused.store(true, Ordering::SeqCst);
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    for c in &ctls {
+        while !c.quiet.load(Ordering::SeqCst)
+            && !c.stop.load(Ordering::SeqCst)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    SpinnerSuspension { ctls }
+}
+
+/// The spinner's line body: frame glyph + the step text fitted
+/// to the layout width. The line is erased with `\r\x1b[K`
+/// before every repaint, and that erase covers ONE terminal
+/// line — text long enough to wrap (a full bash command as a
+/// step label did exactly this) leaves residue on every repaint
+/// and floods the screen, so the text is truncated here, at
+/// paint time: the single choke point that start, `set_text`,
+/// and `redraw` all pass through.
+fn spinner_body(ui: &Ui, frame: &str, text: &str) -> String {
+    let fitted = truncate(text, ui.width.saturating_sub(2));
+    format!("{} {fitted}", ui.paint(Role::Accent, frame))
+}
+
 /// An animated one-line progress indicator on stderr. The line is
 /// owned by the spinner while it runs: other stderr output goes
 /// through [`Spinner::clear_line`] + [`Spinner::redraw`] (see
-/// [`StepLog::notice`]) so the two never garble each other.
+/// [`StepLog::notice`]) so the two never garble each other, and
+/// blocking prompts go through [`suspend_spinners`].
 pub struct Spinner {
-    stop: Arc<AtomicBool>,
+    ctl: Arc<SpinnerCtl>,
     frame: Arc<AtomicUsize>,
     text: Arc<Mutex<String>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -816,13 +931,34 @@ impl Spinner {
         if !ui.rich {
             return None;
         }
-        let stop = Arc::new(AtomicBool::new(false));
+        let ctl = Arc::new(SpinnerCtl {
+            stop: AtomicBool::new(false),
+            // Born during a prompt's wait: start quiet (see
+            // SUSPENSIONS). The last suspension to end wakes
+            // every registered spinner, this one included.
+            paused: AtomicBool::new(SUSPENSIONS.load(Ordering::SeqCst) > 0),
+            quiet: AtomicBool::new(false),
+        });
         let frame = Arc::new(AtomicUsize::new(0));
         let text = Arc::new(Mutex::new(text));
-        let (s2, f2, t2) = (stop.clone(), frame.clone(), text.clone());
+        let (c2, f2, t2) = (ctl.clone(), frame.clone(), text.clone());
         let handle = std::thread::spawn(move || loop {
-            if s2.load(Ordering::Relaxed) {
+            if c2.stop.load(Ordering::Relaxed) {
                 break;
+            }
+            if c2.paused.load(Ordering::SeqCst) {
+                // Suspended: erase the line once, acknowledge,
+                // and idle. Whoever suspended us owns the
+                // terminal (a prompt is on screen) until the
+                // suspension guard drops.
+                eprint!("\r\x1b[K");
+                let _ = std::io::stderr().flush();
+                c2.quiet.store(true, Ordering::SeqCst);
+                while c2.paused.load(Ordering::SeqCst) && !c2.stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                c2.quiet.store(false, Ordering::SeqCst);
+                continue;
             }
             let i = f2.fetch_add(1, Ordering::Relaxed);
             let fr = if ui.unicode {
@@ -831,20 +967,20 @@ impl Spinner {
                 SPINNER_ASCII[i % SPINNER_ASCII.len()]
             };
             let txt = t2.lock().map(|t| t.clone()).unwrap_or_default();
-            eprint!("\r\x1b[K{} {}", ui.paint(Role::Accent, fr), txt);
+            eprint!("\r\x1b[K{}", spinner_body(&ui, fr, &txt));
             let _ = std::io::stderr().flush();
             for _ in 0..11 {
-                if s2.load(Ordering::Relaxed) {
+                if c2.stop.load(Ordering::Relaxed) || c2.paused.load(Ordering::SeqCst) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            if s2.load(Ordering::Relaxed) {
-                break;
-            }
         });
+        if let Ok(mut v) = ACTIVE_SPINNERS.lock() {
+            v.push(ctl.clone());
+        }
         Some(Spinner {
-            stop,
+            ctl,
             frame,
             text,
             handle: Some(handle),
@@ -865,7 +1001,13 @@ impl Spinner {
     }
 
     /// Repaint the spinner line (after printing something else).
+    /// Never repaints while suspended: a prompt owns the screen
+    /// then, and this main-thread path would otherwise bypass
+    /// the paint thread's pause.
     pub fn redraw(&self) {
+        if self.ctl.paused.load(Ordering::SeqCst) {
+            return;
+        }
         let i = self.frame.load(Ordering::Relaxed);
         let fr = if self.ui.unicode {
             SPINNER_UNICODE[i % SPINNER_UNICODE.len()]
@@ -873,7 +1015,7 @@ impl Spinner {
             SPINNER_ASCII[i % SPINNER_ASCII.len()]
         };
         let txt = self.text.lock().map(|t| t.clone()).unwrap_or_default();
-        eprint!("\r\x1b[K{} {}", self.ui.paint(Role::Accent, fr), txt);
+        eprint!("\r\x1b[K{}", spinner_body(&self.ui, fr, &txt));
         let _ = std::io::stderr().flush();
     }
 
@@ -883,10 +1025,11 @@ impl Spinner {
     }
 
     fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.ctl.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        unregister_spinner(&self.ctl);
         self.clear_line();
     }
 }
@@ -1026,6 +1169,216 @@ impl StepLog {
 }
 
 // ---------------------------------------------------------------------------
+// Raw terminal input (unix) — single-keypress prompts
+// ---------------------------------------------------------------------------
+
+/// One classified keypress, for a blocking prompt that reads
+/// single keys in raw mode (see [`RawTerminal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKey {
+    /// A deciding character key (the byte: `b'y'`, `b'n'`, …;
+    /// Ctrl+C arrives as byte 0x03 with ISIG off).
+    Char(u8),
+    /// A bare Esc keypress.
+    Esc,
+    /// A multi-byte escape sequence (arrow keys, function
+    /// keys): drained by the reader, never a decision.
+    Sequence,
+    /// Input ended or errored.
+    Eof,
+}
+
+/// The termios word type and the offsets of the fields raw
+/// mode touches. `termios` itself stays an opaque buffer
+/// (below): the saved bytes are restored verbatim, so only
+/// these documented positions need platform values.
+#[cfg(all(unix, target_os = "macos"))]
+type TcFlag = u64;
+#[cfg(all(unix, not(target_os = "macos")))]
+type TcFlag = u32;
+/// Byte offset of `c_lflag` in struct termios.
+#[cfg(all(unix, target_os = "macos"))]
+const LFLAG_OFF: usize = 24; // after three u64 tcflag_t fields
+#[cfg(all(unix, not(target_os = "macos")))]
+const LFLAG_OFF: usize = 12; // after three u32 tcflag_t fields
+/// ECHO | ICANON | ISIG in `c_lflag`.
+#[cfg(all(unix, target_os = "macos"))]
+const RAW_CLEAR: TcFlag = 0x8 | 0x100 | 0x80;
+#[cfg(all(unix, not(target_os = "macos")))]
+const RAW_CLEAR: TcFlag = 0x8 | 0x2 | 0x1;
+/// Byte offsets of `c_cc[VMIN]` / `c_cc[VTIME]`.
+#[cfg(all(unix, target_os = "macos"))]
+const VMIN_OFF: usize = 32 + 16;
+#[cfg(all(unix, not(target_os = "macos")))]
+const VMIN_OFF: usize = 17 + 6;
+#[cfg(all(unix, target_os = "macos"))]
+const VTIME_OFF: usize = 32 + 17;
+#[cfg(all(unix, not(target_os = "macos")))]
+const VTIME_OFF: usize = 17 + 5;
+
+#[cfg(unix)]
+extern "C" {
+    fn tcgetattr(fd: i32, termios: *mut u8) -> i32;
+    fn tcsetattr(fd: i32, action: i32, termios: *const u8) -> i32;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(unix)]
+const TCSANOW: i32 = 0;
+#[cfg(unix)]
+const POLLIN: i16 = 1;
+
+/// The raw-mode transform of a saved termios buffer: clear
+/// ECHO/ICANON/ISIG, VMIN=1, VTIME=0; every other byte is the
+/// saved byte. Pure, so the flag math is unit-testable without
+/// a terminal.
+#[cfg(unix)]
+fn make_raw(saved: &[u8; 128]) -> [u8; 128] {
+    let mut raw = *saved;
+    let w = std::mem::size_of::<TcFlag>();
+    let mut lf_bytes = [0u8; 8];
+    lf_bytes[..w].copy_from_slice(&raw[LFLAG_OFF..LFLAG_OFF + w]);
+    let lf = TcFlag::from_ne_bytes(lf_bytes[..w].try_into().unwrap());
+    let cleared = (lf & !RAW_CLEAR).to_ne_bytes();
+    raw[LFLAG_OFF..LFLAG_OFF + w].copy_from_slice(&cleared[..w]);
+    raw[VMIN_OFF] = 1;
+    raw[VTIME_OFF] = 0;
+    raw
+}
+
+/// RAII raw mode for stdin (unix): canonical input, echo, and
+/// ISIG off, so a blocking prompt can read single keypresses —
+/// the interaction the single-owner-terminal CLIs have
+/// (y = yes, no Enter). Restores the exact saved termios on
+/// drop, on every path.
+///
+/// Hand-rolled FFI in the tree's existing style (see
+/// `ioctl_width`): no new dependencies. There is no equivalent
+/// clean path on Windows without a console-input layer, so
+/// `engage` returns `None` there (and whenever stdin is not a
+/// TTY or the calls fail) and callers fall back to line input.
+#[cfg(unix)]
+pub struct RawTerminal {
+    fd: i32,
+    saved: [u8; 128],
+}
+
+#[cfg(unix)]
+impl RawTerminal {
+    /// Engage raw mode on stdin. `None` when stdin is not a
+    /// terminal or the termios calls fail.
+    pub fn engage() -> Option<RawTerminal> {
+        use std::io::IsTerminal as _;
+        if !std::io::stdin().is_terminal() {
+            return None;
+        }
+        let mut saved = [0u8; 128];
+        let rc = unsafe { tcgetattr(0, saved.as_mut_ptr()) };
+        if rc != 0 {
+            return None;
+        }
+        let raw = make_raw(&saved);
+        let rc = unsafe { tcsetattr(0, TCSANOW, raw.as_ptr()) };
+        if rc != 0 {
+            return None;
+        }
+        Some(RawTerminal { fd: 0, saved })
+    }
+
+    /// Read and classify the next keypress. Bytes come through
+    /// std's buffered stdin, so type-ahead already sitting in
+    /// that buffer is honored; escape sequences are detected
+    /// against both the buffer and the fd (a sequence's bytes
+    /// may be split between them) and drained, so they never
+    /// leak into the next reader.
+    pub fn next_key(&self) -> PromptKey {
+        use std::io::{BufRead as _, Read as _};
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        let mut byte = [0u8; 1];
+        match lock.read(&mut byte) {
+            Ok(1) => {}
+            _ => return PromptKey::Eof,
+        }
+        if byte[0] != 0x1b {
+            return PromptKey::Char(byte[0]);
+        }
+        // Escape: a sequence's remaining bytes are already on
+        // their way; a bare Esc stands alone. Buffered bytes
+        // count as arrived; otherwise give the fd a short
+        // window.
+        let buffered = lock.fill_buf().map(|b| !b.is_empty()).unwrap_or(false);
+        if !buffered && !self.poll_readable(60) {
+            return PromptKey::Esc;
+        }
+        // Drain the sequence: CSI (ESC [ …) ends at a final
+        // byte in @..=~; SS3 (ESC O) is one more byte; any
+        // other follower is a single modified key — one byte.
+        let mut next = [0u8; 1];
+        match lock.read(&mut next) {
+            Ok(1) if next[0] == b'[' => loop {
+                let mut b = [0u8; 1];
+                match lock.read(&mut b) {
+                    Ok(1) if ('@'..='~').contains(&(b[0] as char)) => break,
+                    Ok(1) => continue,
+                    _ => break,
+                }
+            },
+            Ok(1) if next[0] == b'O' => {
+                let _ = lock.read(&mut next);
+            }
+            _ => {}
+        }
+        PromptKey::Sequence
+    }
+
+    fn poll_readable(&self, timeout_ms: i32) -> bool {
+        let mut pfd = PollFd {
+            fd: self.fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        rc > 0 && pfd.revents & POLLIN != 0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        unsafe {
+            tcsetattr(self.fd, TCSANOW, self.saved.as_ptr());
+        }
+    }
+}
+
+/// Non-unix stub: raw mode is not available, prompts fall back
+/// to line input.
+#[cfg(not(unix))]
+pub struct RawTerminal {
+    _private: (),
+}
+
+#[cfg(not(unix))]
+impl RawTerminal {
+    pub fn engage() -> Option<RawTerminal> {
+        None
+    }
+
+    pub fn next_key(&self) -> PromptKey {
+        PromptKey::Eof
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1102,6 +1455,120 @@ mod tests {
         // Short strings pass through untouched.
         assert_eq!(truncate("abc", 10), "abc");
         assert_eq!(truncate("abcdefghij", 4), "abc…");
+    }
+
+    #[test]
+    fn spinner_body_fits_the_layout_width() {
+        let ui = Ui::styled(40);
+        // The screen flood from the field: a full bash command
+        // as the step label, far wider than the terminal. The
+        // painted body must fit one line, or \r\x1b[K cannot
+        // erase it and every repaint leaves a wrapped copy.
+        let body = spinner_body(
+            &ui,
+            "⠋",
+            "bash cd /tmp && rm -rf oahtest && mkdir oahtest && cd oahtest && cargo test",
+        );
+        assert!(
+            visible_width(&body) <= 40,
+            "spinner body was {} cols wide",
+            visible_width(&body)
+        );
+        assert!(body.contains('…'), "cut text carries the ellipsis: {body:?}");
+        // A painted (ANSI) label is measured by visible width.
+        let painted = format!("{} {}", ui.paint(Role::Bold, "bash"), "x".repeat(100));
+        let body = spinner_body(&ui, "⠋", &painted);
+        assert!(visible_width(&body) <= 40);
+        // Short text passes through untouched.
+        let body = spinner_body(&ui, "⠋", "bash ls");
+        assert!(body.ends_with("bash ls"));
+        assert!(!body.contains('…'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_raw_clears_only_the_raw_mode_bits() {
+        // A patterned buffer: every byte distinct, so any
+        // unintended write shows up as a changed neighbour.
+        let mut saved = [0u8; 128];
+        for (i, b) in saved.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        // Set every lflag bit the raw mode clears.
+        let w = std::mem::size_of::<TcFlag>();
+        let mut all = [0u8; 8];
+        all[..w].copy_from_slice(&saved[LFLAG_OFF..LFLAG_OFF + w]);
+        let lf = TcFlag::from_ne_bytes(all[..w].try_into().unwrap()) | RAW_CLEAR;
+        saved[LFLAG_OFF..LFLAG_OFF + w].copy_from_slice(&lf.to_ne_bytes()[..w]);
+
+        let raw = make_raw(&saved);
+        let mut got = [0u8; 8];
+        got[..w].copy_from_slice(&raw[LFLAG_OFF..LFLAG_OFF + w]);
+        let got_lf = TcFlag::from_ne_bytes(got[..w].try_into().unwrap());
+        assert_eq!(got_lf & RAW_CLEAR, 0, "ECHO/ICANON/ISIG cleared");
+        assert_eq!(
+            got_lf | RAW_CLEAR,
+            lf,
+            "no other lflag bit was touched"
+        );
+        assert_eq!(raw[VMIN_OFF], 1, "VMIN=1: reads block for one byte");
+        assert_eq!(raw[VTIME_OFF], 0, "VTIME=0: no read timer");
+        for (i, (a, b)) in saved.iter().zip(raw.iter()).enumerate() {
+            let in_lflag = (LFLAG_OFF..LFLAG_OFF + w).contains(&i);
+            if !in_lflag && i != VMIN_OFF && i != VTIME_OFF {
+                assert_eq!(a, b, "byte {i} outside the raw fields changed");
+            }
+        }
+    }
+
+    #[test]
+    fn suspend_with_no_spinner_is_a_noop() {
+        // Piped/plain runs register no spinner; suspending must
+        // return at once and dropping must not panic.
+        let guard = suspend_spinners();
+        drop(guard);
+    }
+
+    #[test]
+    fn suspension_pauses_a_spinner_until_dropped() {
+        let ctl = Arc::new(SpinnerCtl {
+            stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            quiet: AtomicBool::new(false),
+        });
+        // A stand-in paint thread following the spinner's own
+        // pause protocol (erase, acknowledge, idle).
+        let c2 = ctl.clone();
+        let painter = std::thread::spawn(move || {
+            while !c2.stop.load(Ordering::SeqCst) {
+                if c2.paused.load(Ordering::SeqCst) {
+                    c2.quiet.store(true, Ordering::SeqCst);
+                    while c2.paused.load(Ordering::SeqCst) && !c2.stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    c2.quiet.store(false, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        // Drive the protocol over an explicit list, not the
+        // shared registry: parallel tests suspend too, and a
+        // foreign guard dropping mid-assertion would resume
+        // this painter and flake the checks below.
+        let guard = suspend_all(vec![ctl.clone()]);
+        assert!(
+            ctl.quiet.load(Ordering::SeqCst),
+            "suspend returned before the painter acknowledged"
+        );
+        drop(guard);
+        // Resume: the painter leaves the quiet state on its own.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ctl.quiet.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ctl.quiet.load(Ordering::SeqCst), "painter never resumed");
+        ctl.stop.store(true, Ordering::SeqCst);
+        painter.join().unwrap();
     }
 
     #[test]
