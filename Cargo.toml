@@ -43,6 +43,13 @@ dirs = "6"
 uuid = { version = "1", features = ["v4"] }
 jsonwebtoken = "9"
 regex = "1"
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

@@ -54,6 +54,12 @@
 //! - [`http`] — the one shared `reqwest::Client` construction
 //!   point: TLS trust is webpki roots ∪ the OS native root store,
 //!   so SSO / corporate-proxy machines can complete handshakes.
+//! - [`codeindex`] — the built-in code index: tree-sitter
+//!   extraction (symbols, references, imports, HTTP surface)
+//!   over the working repo, incremental refresh by content
+//!   hash, a PageRank-ranked budgeted map, and the
+//!   code_map / code_search / code_deps tools. See
+//!   docs/CODE-INDEX.md.
 //! - [`config`] — `oah.toml`.
 //! - [`eval`] — auto-evals: grade a run's trace with OpenAgentEval.
 //! - [`pricing`] — the model price table (unknown stays unknown).
@@ -67,6 +73,7 @@ pub mod artifacts;
 pub mod checkpoints;
 pub mod auth;
 pub mod cloud;
+pub mod codeindex;
 pub mod config;
 pub mod discover;
 pub mod economics;

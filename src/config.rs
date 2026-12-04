@@ -44,6 +44,11 @@ pub struct Config {
     pub verify: Option<VerifySection>,
     pub compaction: Option<CompactionSection>,
     pub sandbox: Option<SandboxSection>,
+    /// Built-in code index (`[code]`): tree-sitter repo index
+    /// refreshed automatically in Git repos, feeding the
+    /// code_map / code_search / code_deps tools. See
+    /// docs/CODE-INDEX.md.
+    pub code: Option<CodeSection>,
     /// Per-turn file checkpoints for run/chat (default on).
     /// Set false to disable; see `oah rewind`.
     pub checkpoints: Option<bool>,
@@ -192,6 +197,26 @@ pub struct SandboxSection {
     pub network: Option<bool>,
     #[serde(default)]
     pub writable: Vec<PathBuf>,
+}
+
+/// Built-in code index (`[code]`). See docs/CODE-INDEX.md.
+/// ```toml
+/// [code]
+/// code_index = true        # set false to opt out entirely
+/// max_files = 5000         # index size cap (truncation is reported)
+/// max_file_bytes = 1048576 # larger files are skipped, and counted
+/// map_max_chars = 8000     # code_map tool / `oah code map` budget
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodeSection {
+    #[serde(default)]
+    pub code_index: Option<bool>,
+    #[serde(default)]
+    pub max_files: Option<usize>,
+    #[serde(default)]
+    pub max_file_bytes: Option<u64>,
+    #[serde(default)]
+    pub map_max_chars: Option<usize>,
 }
 
 impl SandboxSection {
@@ -591,6 +616,27 @@ impl Config {
             },
             None => crate::skills::SkillsSettings::default(),
         }
+    }
+
+    /// The `[code]` section as runtime settings (defaults:
+    /// index enabled, 5000 files, 1 MiB per file, 8000-char map).
+    pub fn code_settings(&self) -> crate::codeindex::CodeSettings {
+        let mut s = crate::codeindex::CodeSettings::default();
+        if let Some(c) = &self.code {
+            if let Some(v) = c.code_index {
+                s.enabled = v;
+            }
+            if let Some(v) = c.max_files {
+                s.max_files = v;
+            }
+            if let Some(v) = c.max_file_bytes {
+                s.max_file_bytes = v;
+            }
+            if let Some(v) = c.map_max_chars {
+                s.map_max_chars = v;
+            }
+        }
+        s
     }
 
     pub fn human_only_list(&self) -> Vec<String> {
