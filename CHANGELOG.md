@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-04
 
 - **Prompt caching (Anthropic).** Requests now carry
   `cache_control` breakpoints — the last system block, the
