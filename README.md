@@ -119,13 +119,6 @@ The full design language is in [docs/UI.md](docs/UI.md).
 | [docs/live-verification-2026-12-03.md](docs/live-verification-2026-12-03.md) | The 24-item live feature-verification matrix, including the bugs it found |
 | [docs/code-smells.md](docs/code-smells.md) | The smell baseline the Standards review axis judges against |
 
-It is the fourth piece of a small open-source stack:
-
-- [OpenAgentEval](https://github.com/Sangeeth-Talluri/open-agent-eval) — **evaluates** agents
-- [OpenScrapeAgent](https://github.com/Sangeeth-Talluri/open-scrape-agent) — **gathers** the material
-- [OpenSoftwareFactory](https://github.com/Sangeeth-Talluri/open-software-factory) — **builds** software with agents
-- **OpenAgentHarness** — **runs** agents, against any model, with the guardrails on
-
 Why another harness? We surveyed the field first
 ([docs/LANDSCAPE.md](docs/LANDSCAPE.md)): the practices that keep agents
 honest are exactly the ones nobody ships — revert test **0 of 18**
