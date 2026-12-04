@@ -53,6 +53,9 @@ pub struct ProviderConfig {
     pub aws_region: Option<String>,
     /// Extra static headers (e.g. chatgpt-account-id for Codex OAuth).
     pub extra_headers: Vec<(String, String)>,
+    /// Prompt caching where the API needs explicit breakpoints
+    /// (Anthropic). `None` = the provider default (on).
+    pub prompt_cache: Option<bool>,
 }
 
 impl ProviderConfig {
@@ -89,6 +92,7 @@ pub fn build_provider(
             client,
             base_url,
             credentials: resolved.credentials.clone(),
+            prompt_cache: cfg.prompt_cache.unwrap_or(true),
         })),
         ProviderKind::OpenAiChat => Ok(Box::new(crate::providers::openai::OpenAiProvider {
             id: provider_id.to_string(),

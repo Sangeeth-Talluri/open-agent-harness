@@ -39,6 +39,48 @@ pub struct AnthropicProvider {
     pub client: reqwest::Client,
     pub base_url: String,
     pub credentials: ResolvedCredentials,
+    /// Prompt caching: place `cache_control` breakpoints on the
+    /// stable prefix (system prompt, tool schemas) and a rolling
+    /// breakpoint on the conversation, so the API bills the resent
+    /// prefix at the cache-read rate instead of full input price.
+    /// On by default; caching never changes the response, only its
+    /// price. See docs/research/landscape-and-gaps-2026-12-04.md.
+    pub prompt_cache: bool,
+}
+
+/// Add prompt-cache breakpoints to a request body: the last system
+/// block, the last tool definition, and the last block of the last
+/// message (the rolling conversation breakpoint — each turn reads
+/// the prefix the previous turn wrote). Anthropic allows up to four
+/// breakpoints per request; this uses at most three. Nothing before
+/// a breakpoint may change between turns or the cache is void, so
+/// the harness keeps its system prompt and tool list stable within
+/// a run and appends new content at the end only.
+fn apply_cache_breakpoints(body: &mut Value) {
+    let mark = |block: &mut Value| {
+        if block.is_object() {
+            block["cache_control"] = json!({"type": "ephemeral"});
+        }
+    };
+    if let Some(blocks) = body.get_mut("system").and_then(|s| s.as_array_mut()) {
+        if let Some(last) = blocks.last_mut() {
+            mark(last);
+        }
+    }
+    if let Some(tools) = body.get_mut("tools").and_then(|t| t.as_array_mut()) {
+        if let Some(last) = tools.last_mut() {
+            mark(last);
+        }
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
+        if let Some(last_msg) = messages.last_mut() {
+            if let Some(blocks) = last_msg.get_mut("content").and_then(|c| c.as_array_mut()) {
+                if let Some(last) = blocks.last_mut() {
+                    mark(last);
+                }
+            }
+        }
+    }
 }
 
 pub fn to_wire_messages(messages: &[Message]) -> Vec<Value> {
@@ -164,7 +206,13 @@ impl AnthropicProvider {
             }
             body["system"] = Value::Array(blocks);
         } else if let Some(sys) = system {
-            body["system"] = json!(sys);
+            if self.prompt_cache {
+                // Array form so the system block can carry a cache
+                // breakpoint; the API accepts both shapes.
+                body["system"] = json!([{"type": "text", "text": sys}]);
+            } else {
+                body["system"] = json!(sys);
+            }
         }
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);
@@ -182,6 +230,9 @@ impl AnthropicProvider {
                     })
                     .collect(),
             );
+        }
+        if self.prompt_cache {
+            apply_cache_breakpoints(&mut body);
         }
         body
     }
@@ -347,5 +398,81 @@ impl Provider for AnthropicProvider {
             stop_reason: stop,
             cost_usd: cost,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(prompt_cache: bool, oauth: bool) -> AnthropicProvider {
+        AnthropicProvider {
+            id: "anthropic".to_string(),
+            client: crate::http::client(),
+            base_url: "https://api.anthropic.com".to_string(),
+            credentials: if oauth {
+                ResolvedCredentials::BearerToken("tok".to_string())
+            } else {
+                ResolvedCredentials::ApiKey("key".to_string())
+            },
+            prompt_cache,
+        }
+    }
+
+    fn request() -> ChatRequest {
+        let mut req = ChatRequest::new(
+            "claude-sonnet-4-5",
+            vec![
+                Message::user_text("first"),
+                Message::assistant_text("second"),
+                Message::user_text("third"),
+            ],
+        );
+        req.system = Some("you are a harness".to_string());
+        req.tools = vec![ToolDef {
+            name: "read".to_string(),
+            description: "read a file".to_string(),
+            input_schema: json!({"type": "object"}),
+        }];
+        req
+    }
+
+    fn marked(v: &Value) -> bool {
+        v.get("cache_control").and_then(|c| c.get("type")).and_then(|t| t.as_str())
+            == Some("ephemeral")
+    }
+
+    #[test]
+    fn cache_breakpoints_on_system_tools_and_last_message() {
+        let body = provider(true, false).request_body(&request(), false);
+        let system = body["system"].as_array().expect("system is an array");
+        assert!(marked(system.last().unwrap()), "system block marked");
+        let tools = body["tools"].as_array().unwrap();
+        assert!(marked(tools.last().unwrap()), "last tool marked");
+        let messages = body["messages"].as_array().unwrap();
+        let last_blocks = messages.last().unwrap()["content"].as_array().unwrap();
+        assert!(marked(last_blocks.last().unwrap()), "rolling breakpoint on last message");
+        // Earlier messages stay unmarked: the prefix is written once,
+        // then read — not re-marked at every position.
+        let first_blocks = messages[0]["content"].as_array().unwrap();
+        assert!(!marked(first_blocks.last().unwrap()));
+    }
+
+    #[test]
+    fn cache_disabled_keeps_the_plain_shape() {
+        let body = provider(false, false).request_body(&request(), false);
+        assert_eq!(body["system"], json!("you are a harness"));
+        assert!(body["tools"][0].get("cache_control").is_none());
+        let messages = body["messages"].as_array().unwrap();
+        let last_blocks = messages.last().unwrap()["content"].as_array().unwrap();
+        assert!(!marked(last_blocks.last().unwrap()));
+    }
+
+    #[test]
+    fn cache_marking_preserves_the_oauth_identity_block() {
+        let body = provider(true, true).request_body(&request(), false);
+        let system = body["system"].as_array().unwrap();
+        assert_eq!(system[0]["text"], json!(OAUTH_SYSTEM_IDENTITY));
+        assert!(marked(system.last().unwrap()));
     }
 }

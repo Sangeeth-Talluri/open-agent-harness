@@ -860,6 +860,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
 
     let mut provider_config = ProviderConfig::new();
     provider_config.base_url = args.base_url.clone().or_else(|| cfg.base_url.clone());
+    provider_config.prompt_cache = cfg.prompt_cache;
     if provider_id == "azure" {
         if let Some(az) = &cfg.azure {
             provider_config.base_url = provider_config

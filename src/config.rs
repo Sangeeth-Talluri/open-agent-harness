@@ -23,6 +23,10 @@ pub struct Config {
     pub token_budget: Option<u64>,
     pub cost_budget_usd: Option<f64>,
     pub context_cap_tokens: Option<u64>,
+    /// Prompt caching on providers whose API needs explicit cache
+    /// breakpoints (Anthropic). Default on; caching changes only
+    /// the price of a request, never its response.
+    pub prompt_cache: Option<bool>,
     pub subagent_context_cap_tokens: Option<u64>,
     pub require_spec: Option<bool>,
     pub spec_file: Option<String>,
