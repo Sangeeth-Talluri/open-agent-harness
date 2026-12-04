@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **Sessions browser.** `oah sessions` lists the chat
+  sessions in the sessions directory, newest first, numbered
+  from 1: last-modified time, message count (the count a
+  resume would replay, rewinds included), a one-line snippet
+  of the first user message, and the file name. A corrupt or
+  partial session file is listed with an unknown count
+  instead of being dropped or crashing the list; an empty
+  directory is a clear "no sessions yet". `oah sessions
+  resume <n>` continues a session in chat, and
+  `oah chat --resume <n>` accepts the same numbers — an
+  existing path always wins over a number, and an
+  out-of-range number fails with the valid range named.
+  Chat start now names the session's number
+  ("this is session #N — resume it later with:
+  oah sessions resume N", stderr) when the session lives in
+  the sessions directory.
+
 ## 0.4.0 — 2026-12-04
 
 - **Prompt caching (Anthropic).** Requests now carry

@@ -110,6 +110,10 @@ Trees draw with `├─ └─ │` (or `|- `- |` in ASCII).
   Swarm frontier waves print as grouped rows with per-worker
   glyphs and elapsed times.
 - `oah agents` — roster and task board as tables.
+- `oah sessions` — past chat sessions as a table: number,
+  last-modified time, message count (a corrupt file shows a
+  danger `?`, never a guessed number), first message, file
+  name. Piped, the same facts print as plain lines.
 - `oah map show` — the wayfinder tree (below).
 - `/grill` — rounds under a rule, questions numbered, the
   recommended answer chipped.

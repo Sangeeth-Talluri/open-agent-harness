@@ -224,6 +224,10 @@ oah loop --watch-pr
 # Interactive chat with a resumable JSONL session
 oah chat
 
+# Browse past sessions (newest first, numbered) and pick one up again
+oah sessions
+oah sessions resume 1         # or equivalently: oah chat --resume 1
+
 # Plan first (read-only — ends with a plan, changes nothing),
 # then rewind a session's file edits if a run went wrong
 oah run --plan "Add a --json flag to oah models"
@@ -521,7 +525,13 @@ each credential comes from (never the secret).
   session segment and trace under one loop id, and a summary
   prints per-cycle outcomes, spend, and the final state.
 - **Sessions** — JSONL session files (pi-style), resumable with
-  `--resume`.
+  `--resume <file>`. `oah sessions` lists them newest first,
+  numbered from 1 (date, message count, first message, file
+  name; a corrupt file is listed with an unknown count, never
+  dropped), and `oah sessions resume <n>` — or
+  `oah chat --resume <n>` — continues one by number. An
+  existing path always wins over a number, and chat names its
+  session's number at start so the two connect.
 - **Traces** — every run exports an
   [OpenAgentEval](https://github.com/Sangeeth-Talluri/open-agent-eval)
   canonical trace. Verified against the real thing:
