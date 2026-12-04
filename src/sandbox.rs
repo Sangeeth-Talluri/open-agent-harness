@@ -193,7 +193,18 @@ impl SandboxPolicy {
                 Ok((bwrap.to_string_lossy().to_string(), out))
             }
             Backend::Seatbelt(exec) => {
-                let profile = seatbelt_profile(&cwd_abs, &self.writable_roots, self.network);
+                // Seatbelt matches canonical paths: a root spelled
+                // through a symlink (/var -> /private/var, the
+                // macOS temp-dir case) would silently fail to match
+                // the real path and deny writes inside the
+                // workspace itself. Canonicalize every root.
+                let canonical = |p: &Path| {
+                    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+                };
+                let cwd_c = canonical(&cwd_abs);
+                let roots_c: Vec<PathBuf> =
+                    self.writable_roots.iter().map(|r| canonical(r)).collect();
+                let profile = seatbelt_profile(&cwd_c, &roots_c, self.network);
                 let mut out = vec![
                     "-p".to_string(),
                     profile,
