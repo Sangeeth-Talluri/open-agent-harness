@@ -46,6 +46,14 @@ impl ToolOutput {
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub bash_timeout_secs: u64,
+    /// File checkpoints (see `checkpoints.rs`): when set, the
+    /// registry snapshots a file's pre-edit bytes into the open
+    /// checkpoint before a `write`/`edit` runs, so the run's file
+    /// changes can be rewound. `None` = checkpoints off.
+    pub checkpoints: Option<Arc<std::sync::Mutex<crate::checkpoints::CheckpointStore>>>,
+    /// OS sandbox policy for the `bash` tool (see `sandbox.rs`).
+    /// Default: off — commands run with the user's permissions.
+    pub sandbox: crate::sandbox::SandboxPolicy,
 }
 
 impl Default for ToolContext {
@@ -53,6 +61,8 @@ impl Default for ToolContext {
         ToolContext {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             bash_timeout_secs: 120,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
         }
     }
 }
@@ -193,6 +203,26 @@ fn resolve(ctx: &ToolContext, path: &str) -> PathBuf {
     }
 }
 
+/// `abs` relative to `base`, both lexically normalized first (so
+/// `src/../secret` cannot pose as in-scope), as a forward-slash
+/// string. `None` when `abs` is not under `base`.
+fn relative_to(base: &Path, abs: &Path) -> Option<String> {
+    let base_abs = if base.is_absolute() {
+        base.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(base)
+    };
+    let abs_abs = if abs.is_absolute() {
+        abs.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(abs)
+    };
+    let base_n = crate::checkpoints::normalize_lexical(&base_abs);
+    let abs_n = crate::checkpoints::normalize_lexical(&abs_abs);
+    let rel = abs_n.strip_prefix(&base_n).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
 // ---------------- bash ----------------
 
 pub struct BashTool;
@@ -233,24 +263,32 @@ impl Tool for BashTool {
             .get("timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(ctx.bash_timeout_secs);
-        let mut cmd = if let Some(argv) = input.get("argv").and_then(|a| a.as_array()) {
-            let parts: Vec<String> = argv
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
-            if parts.is_empty() {
-                return ToolOutput::err("bash: argv must not be empty");
-            }
-            let mut c = tokio::process::Command::new(&parts[0]);
-            c.args(&parts[1..]);
-            c
-        } else if let Some(command) = get_str(input, "command") {
-            let mut c = tokio::process::Command::new("bash");
-            c.args(["-c", command]);
-            c
-        } else {
-            return ToolOutput::err("bash: provide either `command` or `argv`");
+        let (program, args): (String, Vec<String>) =
+            if let Some(argv) = input.get("argv").and_then(|a| a.as_array()) {
+                let parts: Vec<String> = argv
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+                if parts.is_empty() {
+                    return ToolOutput::err("bash: argv must not be empty");
+                }
+                (parts[0].clone(), parts[1..].to_vec())
+            } else if let Some(command) = get_str(input, "command") {
+                (
+                    "bash".to_string(),
+                    vec!["-c".to_string(), command.to_string()],
+                )
+            } else {
+                return ToolOutput::err("bash: provide either `command` or `argv`");
+            };
+        // OS sandbox: wrap the command when a policy is active.
+        // A wrap error is fail-closed — the command does not run.
+        let (program, args) = match ctx.sandbox.wrap(&ctx.cwd, &program, &args) {
+            Ok(wrapped) => wrapped,
+            Err(e) => return ToolOutput::err(format!("bash: {e}")),
         };
+        let mut cmd = tokio::process::Command::new(&program);
+        cmd.args(&args);
         cmd.current_dir(&ctx.cwd)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -694,10 +732,18 @@ pub fn cap_result(content: &str, max_chars: usize) -> String {
 }
 
 pub struct ToolRegistry {
-    tools: Vec<Box<dyn Tool>>,
+    tools: Vec<Arc<dyn Tool>>,
     pub human_only: Vec<String>,
     pub gate: Arc<dyn ApprovalGate>,
     pub result_max_chars: usize,
+    /// Declared file ownership (surgical scope): when set,
+    /// `write`/`edit` calls whose target — resolved against the
+    /// working directory and lexically normalized, so `..`
+    /// traversal cannot slip past — matches none of the patterns
+    /// are refused before they run. `None` = no scope declared,
+    /// writes bounded only by the gate. The post-hoc surgical
+    /// partition remains as the sensor over the same patterns.
+    pub write_scope: Option<Vec<String>>,
     /// Names of tools added via `register_external` (MCP tools and
     /// the `skill` tool, in registration order). Kept so surfaces
     /// that must describe the registry's composition (e.g. team
@@ -710,17 +756,18 @@ impl ToolRegistry {
     pub fn new(gate: Arc<dyn ApprovalGate>) -> Self {
         ToolRegistry {
             tools: vec![
-                Box::new(BashTool),
-                Box::new(ReadTool),
-                Box::new(WriteTool),
-                Box::new(EditTool),
-                Box::new(GrepTool),
-                Box::new(GlobTool),
-                Box::new(LsTool),
+                Arc::new(BashTool),
+                Arc::new(ReadTool),
+                Arc::new(WriteTool),
+                Arc::new(EditTool),
+                Arc::new(GrepTool),
+                Arc::new(GlobTool),
+                Arc::new(LsTool),
             ],
             human_only: default_human_only(),
             gate,
             result_max_chars: 12_000,
+            write_scope: None,
             external_names: Vec::new(),
         }
     }
@@ -742,7 +789,23 @@ impl ToolRegistry {
     /// can never override a local one.
     pub fn register_external(&mut self, tool: Box<dyn Tool>) {
         self.external_names.push(tool.def().name);
-        self.tools.push(tool);
+        self.tools.push(Arc::from(tool));
+    }
+
+    /// A copy of this registry — same tools (shared), same gate,
+    /// same budgets — with a declared write scope enforced (see
+    /// `write_scope`). Used where one phase of a larger flow runs
+    /// under declared ownership (orchestrate's build) while the
+    /// rest of the flow keeps the unscoped registry.
+    pub fn clone_with_scope(&self, scope: Vec<String>) -> ToolRegistry {
+        ToolRegistry {
+            tools: self.tools.clone(),
+            human_only: self.human_only.clone(),
+            gate: self.gate.clone(),
+            result_max_chars: self.result_max_chars,
+            write_scope: Some(scope),
+            external_names: self.external_names.clone(),
+        }
     }
 
     /// Names of the externally registered tools (MCP + `skill`),
@@ -777,6 +840,38 @@ impl ToolRegistry {
                     return ToolOutput::err(format!(
                         "human-only action blocked: '{subject}' matches human-only pattern '{pat}'. This action needs a human; it was not executed."
                     ));
+                }
+            }
+        }
+        // File-mutating built-ins: enforce the declared write
+        // scope, then snapshot the target into the open checkpoint
+        // — in that order, so a refused write leaves no snapshot
+        // noise and an allowed write is always rewound-able.
+        if name == "write" || name == "edit" {
+            if let Some(path_str) = get_str(input, "path") {
+                let abs = resolve(ctx, path_str);
+                if let Some(scope) = &self.write_scope {
+                    let rel = relative_to(&ctx.cwd, &abs);
+                    let in_scope = rel
+                        .as_deref()
+                        .is_some_and(|r| {
+                            scope.iter().any(|p| crate::surgical::owned_match(r, p))
+                        });
+                    if !in_scope {
+                        return ToolOutput::err(format!(
+                            "out-of-scope write blocked: '{}' is not in the declared ownership [{}]. The scope is enforced, not advisory — write inside it, or have the human widen it.",
+                            rel.as_deref().unwrap_or(path_str),
+                            scope.join(", ")
+                        ));
+                    }
+                }
+                if let Some(store) = &ctx.checkpoints {
+                    if let Ok(mut store) = store.lock() {
+                        // Best-effort: a snapshot failure must not
+                        // fail the edit (the manifest records what
+                        // it could not capture at restore time).
+                        let _ = store.snapshot(&abs);
+                    }
                 }
             }
         }
@@ -875,6 +970,8 @@ mod tests {
         let ctx = ToolContext {
             cwd: dir.clone(),
             bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
         };
         let reg = ToolRegistry::new(Arc::new(AllowGate));
         let w = reg
@@ -909,6 +1006,8 @@ mod tests {
         let ctx = ToolContext {
             cwd: std::env::temp_dir(),
             bash_timeout_secs: 5,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
         };
         let reg = ToolRegistry::new(Arc::new(AllowGate));
         let out = reg
@@ -923,5 +1022,178 @@ mod tests {
             )
             .await;
         assert!(slow.is_error && slow.content.contains("timed out"));
+    }
+
+    fn scoped_registry(scope: Vec<String>) -> ToolRegistry {
+        let mut reg = ToolRegistry::new(Arc::new(AllowGate));
+        reg.write_scope = Some(scope);
+        reg
+    }
+
+    #[tokio::test]
+    async fn write_scope_allows_in_scope_and_refuses_out_of_scope() {
+        let dir = std::env::temp_dir().join(format!("oah-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+        let reg = scoped_registry(vec!["src/**".to_string()]);
+        let ok = reg
+            .execute(&ctx, "write", &json!({"path": "src/lib.rs", "content": "x"}))
+            .await;
+        assert!(!ok.is_error, "{}", ok.content);
+        // Out of scope: refused, and the file must not exist.
+        let no = reg
+            .execute(&ctx, "write", &json!({"path": "docs/evil.md", "content": "x"}))
+            .await;
+        assert!(no.is_error && no.content.contains("out-of-scope"), "{}", no.content);
+        assert!(!dir.join("docs/evil.md").exists());
+        // Edit is enforced too.
+        let no_edit = reg
+            .execute(
+                &ctx,
+                "edit",
+                &json!({"path": "docs/evil.md", "old_text": "a", "new_text": "b"}),
+            )
+            .await;
+        assert!(no_edit.is_error && no_edit.content.contains("out-of-scope"));
+        // Reads are not scope-limited.
+        let read = reg.execute(&ctx, "read", &json!({"path": "src/lib.rs"})).await;
+        assert!(!read.is_error, "{}", read.content);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn write_scope_resists_dotdot_traversal() {
+        // Adversarial: `src/../../escape` normalizes outside the
+        // scope (and outside the workspace) — it must be refused,
+        // not pattern-matched against the raw string.
+        let dir = std::env::temp_dir().join(format!("oah-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+        let reg = scoped_registry(vec!["src/**".to_string()]);
+        let out = reg
+            .execute(
+                &ctx,
+                "write",
+                &json!({"path": "src/../../escape.txt", "content": "x"}),
+            )
+            .await;
+        assert!(out.is_error && out.content.contains("out-of-scope"), "{}", out.content);
+        // An absolute path outside the workspace is refused too.
+        let abs_target = std::env::temp_dir().join("oah-scope-absolute-escape.txt");
+        let out2 = reg
+            .execute(
+                &ctx,
+                "write",
+                &json!({"path": abs_target.to_string_lossy(), "content": "x"}),
+            )
+            .await;
+        assert!(out2.is_error && out2.content.contains("out-of-scope"), "{}", out2.content);
+        assert!(!abs_target.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn registry_snapshots_into_the_open_checkpoint() {
+        // End to end: the registry snapshots before a write, so a
+        // rewind restores the pre-run bytes.
+        let dir = std::env::temp_dir().join(format!("oah-cp-reg-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "original").unwrap();
+        let store = Arc::new(std::sync::Mutex::new(
+            crate::checkpoints::CheckpointStore::open_at(dir.join("store")).unwrap(),
+        ));
+        let id = {
+            let mut s = store.lock().unwrap();
+            s.begin("task", &root, 0).unwrap()
+        };
+        let ctx = ToolContext {
+            cwd: root.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: Some(store.clone()),
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+        let reg = ToolRegistry::new(Arc::new(AllowGate));
+        let w = reg
+            .execute(&ctx, "write", &json!({"path": "a.txt", "content": "changed"}))
+            .await;
+        assert!(!w.is_error, "{}", w.content);
+        let w2 = reg
+            .execute(&ctx, "write", &json!({"path": "b.txt", "content": "created"}))
+            .await;
+        assert!(!w2.is_error, "{}", w2.content);
+        let report = store.lock().unwrap().restore(&id).unwrap();
+        assert_eq!(report.restored.len(), 1);
+        assert_eq!(report.deleted.len(), 1);
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "original");
+        assert!(!root.join("b.txt").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn sandboxed_bash_cannot_write_outside_the_workspace() {
+        // Real-backend smoke test (bubblewrap on Linux): a write
+        // inside the workspace succeeds; a write to $HOME — outside
+        // the workspace and /tmp — must fail and leave nothing.
+        let policy = crate::sandbox::SandboxPolicy::workspace(false, Vec::new());
+        if policy.backend_name().is_none() {
+            return; // no backend on this machine: fail-closed is unit-tested
+        }
+        let dir = std::env::temp_dir().join(format!("oah-sbx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        let escape = home.join(format!("oah-sandbox-escape-{}", uuid::Uuid::new_v4()));
+        let mut ctx = ToolContext {
+            cwd: dir.clone(),
+            bash_timeout_secs: 30,
+            checkpoints: None,
+            sandbox: policy,
+        };
+        let reg = ToolRegistry::new(Arc::new(AllowGate));
+        let mut inside = reg
+            .execute(
+                &ctx,
+                "bash",
+                &json!({"argv": ["touch", "inside.txt"]}),
+            )
+            .await;
+        if inside.is_error && inside.content.contains("RTM_NEWADDR") {
+            // This environment (a restricted container) cannot
+            // create a network namespace at all — bwrap fails
+            // before the command runs, i.e. fail-closed, which is
+            // safe but untestable here. Retry with network allowed
+            // so the write-isolation assertions still run; the
+            // network-off argv is unit-tested in sandbox.rs.
+            ctx.sandbox = crate::sandbox::SandboxPolicy::workspace(true, Vec::new());
+            inside = reg
+                .execute(
+                    &ctx,
+                    "bash",
+                    &json!({"argv": ["touch", "inside.txt"]}),
+                )
+                .await;
+        }
+        assert!(!inside.is_error, "sandboxed in-workspace write failed: {}", inside.content);
+        assert!(dir.join("inside.txt").exists());
+        let outside = reg
+            .execute(
+                &ctx,
+                "bash",
+                &json!({"argv": ["touch", escape.to_string_lossy()] }),
+            )
+            .await;
+        assert!(outside.is_error, "sandboxed escape write unexpectedly succeeded");
+        assert!(!escape.exists(), "the sandbox let a write escape the workspace");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

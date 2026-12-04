@@ -43,6 +43,10 @@ pub struct Config {
     pub orchestrator: Option<OrchestratorSection>,
     pub verify: Option<VerifySection>,
     pub compaction: Option<CompactionSection>,
+    pub sandbox: Option<SandboxSection>,
+    /// Per-turn file checkpoints for run/chat (default on).
+    /// Set false to disable; see `oah rewind`.
+    pub checkpoints: Option<bool>,
     pub eval: Option<EvalSection>,
     pub skills: Option<SkillsSection>,
     pub models: Option<ModelsSection>,
@@ -173,6 +177,44 @@ impl VerifySection {
 /// asks the run's own model to summarize the dropped middle; the
 /// call is output-capped and ledgered, and any failure falls back
 /// to extractive for that compaction (recorded, never silent).
+/// OS sandbox for shell commands (`[sandbox]`). See `sandbox.rs`.
+/// ```toml
+/// [sandbox]
+/// mode = "workspace"   # 'off' (default) or 'workspace'
+/// network = false      # allow network inside the sandbox
+/// writable = []        # extra writable roots beyond cwd + /tmp
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SandboxSection {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub network: Option<bool>,
+    #[serde(default)]
+    pub writable: Vec<PathBuf>,
+}
+
+impl SandboxSection {
+    /// Resolve the configured policy. An unknown mode is a hard
+    /// error, never a silent 'off' — a user who asked for a
+    /// sandbox must learn that they mistyped it, not run bare.
+    pub fn policy(&self) -> Result<crate::sandbox::SandboxPolicy> {
+        let mode = match &self.mode {
+            None => return Ok(crate::sandbox::SandboxPolicy::off()),
+            Some(m) => crate::sandbox::SandboxMode::parse(m)?,
+        };
+        Ok(match mode {
+            crate::sandbox::SandboxMode::Off => crate::sandbox::SandboxPolicy::off(),
+            crate::sandbox::SandboxMode::Workspace => {
+                crate::sandbox::SandboxPolicy::workspace(
+                    self.network.unwrap_or(false),
+                    self.writable.clone(),
+                )
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactionSection {
     #[serde(default)]

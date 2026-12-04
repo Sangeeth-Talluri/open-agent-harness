@@ -7,7 +7,7 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use open_agent_harness::agent::{
@@ -140,6 +140,22 @@ enum Command {
     Artifacts {
         #[command(subcommand)]
         action: Option<ArtifactsAction>,
+    },
+    /// File checkpoints: list them, or rewind a session's files
+    /// (and, in chat, its conversation) to a checkpoint taken
+    /// before a run/turn's edits. Only changes made through the
+    /// write/edit tools are tracked — shell-command changes are
+    /// not (git remains the undo for those).
+    Rewind {
+        /// Session file whose checkpoints to use (default: the
+        /// most recently active checkpoint store).
+        #[arg(long)]
+        session: Option<PathBuf>,
+        /// List checkpoints instead of restoring.
+        #[arg(long)]
+        list: bool,
+        /// Checkpoint id to restore (default: the latest).
+        checkpoint: Option<String>,
     },
     /// Usage rollup over the outcomes ledger + traces: runs,
     /// per-model success rates, tokens, and cost (unknown cost
@@ -433,6 +449,24 @@ struct RunArgs {
     /// the run prints a visible warning.
     #[arg(long)]
     single_model: bool,
+    /// OS sandbox for shell commands: 'off' (default) or
+    /// 'workspace' (bubblewrap/Seatbelt, workspace writable, rest
+    /// read-only, network off unless [sandbox] network = true).
+    /// Overrides `[sandbox] mode` in oah.toml.
+    #[arg(long)]
+    sandbox: Option<String>,
+    /// Declared file ownership (repeatable glob or path, e.g.
+    /// --scope 'src/**'): write/edit outside it are refused.
+    #[arg(long = "scope")]
+    scope: Vec<String>,
+    /// Plan mode: explore read-only and produce a plan; no file
+    /// changes are possible. (run/chat)
+    #[arg(long)]
+    plan: bool,
+    /// Disable per-turn file checkpoints (checkpoints are on by
+    /// default for run/chat; see `oah rewind`).
+    #[arg(long)]
+    no_checkpoints: bool,
 }
 
 /// Arguments for `oah orchestrate`.
@@ -651,6 +685,12 @@ struct Setup {
     eval_config: open_agent_harness::eval::EvalConfig,
     /// Agent teams settings from `[team]`; `None` = teams off.
     team: Option<open_agent_harness::team::TeamSettings>,
+    /// Resolved OS sandbox policy for shell commands (`[sandbox]`
+    /// / `--sandbox`), applied to every agent's tool context.
+    sandbox: open_agent_harness::sandbox::SandboxPolicy,
+    /// Per-turn file checkpoints for run/chat: on unless
+    /// `checkpoints = false` in oah.toml or `--no-checkpoints`.
+    checkpoints_enabled: bool,
 }
 
 async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
@@ -763,6 +803,37 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     };
     let mut registry = ToolRegistry::new(gate);
     registry.human_only = cfg.human_only_list();
+    // Declared file ownership (--scope): write/edit outside it are
+    // refused in the tool layer (see tools.rs). Orchestrate adds
+    // the contract's ownership on its build registry separately.
+    if !args.scope.is_empty() {
+        registry.write_scope = Some(args.scope.clone());
+    }
+    // OS sandbox for shell commands: --sandbox wins over [sandbox].
+    let sandbox = match &args.sandbox {
+        Some(m) => {
+            let mode = open_agent_harness::sandbox::SandboxMode::parse(m)?;
+            match mode {
+                open_agent_harness::sandbox::SandboxMode::Off => {
+                    open_agent_harness::sandbox::SandboxPolicy::off()
+                }
+                open_agent_harness::sandbox::SandboxMode::Workspace => {
+                    let section = cfg.sandbox.clone().unwrap_or_default();
+                    open_agent_harness::sandbox::SandboxPolicy::workspace(
+                        section.network.unwrap_or(false),
+                        section.writable.clone(),
+                    )
+                }
+            }
+        }
+        None => match &cfg.sandbox {
+            Some(section) => section.policy()?,
+            None => open_agent_harness::sandbox::SandboxPolicy::off(),
+        },
+    };
+    if sandbox.is_active() {
+        eprintln!("[oah] {}", sandbox.describe());
+    }
 
     let project_root = args
         .cwd
@@ -1184,6 +1255,8 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
             })
             .unwrap_or_default(),
         team: team_settings,
+        sandbox,
+        checkpoints_enabled: cfg.checkpoints.unwrap_or(true) && !args.no_checkpoints,
     })
 }
 
@@ -1223,16 +1296,46 @@ fn make_agent(setup: &Setup, args: &RunArgs) -> Agent {
         setup.agent_config.clone(),
     );
     if let Some(cwd) = &args.cwd {
-        agent.tool_ctx = ToolContext {
-            cwd: cwd.clone(),
-            bash_timeout_secs: 120,
-        };
+        agent.tool_ctx.cwd = cwd.clone();
+    }
+    agent.tool_ctx.sandbox = setup.sandbox.clone();
+    if args.plan {
+        // Plan mode: the loop refuses non-read-only calls itself;
+        // the definition allowlist keeps mutating tools out of the
+        // prompt, and the plan registry is the third layer (the
+        // human-only list refuses them at the registry too).
+        agent.config.plan_mode = true;
+        agent.config.tool_allowlist = Some(
+            open_agent_harness::agent::PLAN_MODE_TOOLS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        agent.tools = plan_registry(setup);
     }
     agent.critic = setup.critic.clone();
     agent.fallback = setup.fallback.clone();
     agent.router = setup.router.clone();
     agent.hooks = setup.hooks.clone();
     agent
+}
+
+/// The plan-mode registry: like `phase_registry`, every tool
+/// outside the read-only set joins the human-only list, so a
+/// mutating call that somehow reaches the registry is refused
+/// there as well. (External tools are not carried over — plan
+/// mode is built-in read-only tools only.)
+fn plan_registry(setup: &Setup) -> Arc<ToolRegistry> {
+    let mut reg = ToolRegistry::new(setup.registry.gate.clone());
+    reg.human_only = setup.registry.human_only.clone();
+    reg.result_max_chars = setup.registry.result_max_chars;
+    reg.write_scope = setup.registry.write_scope.clone();
+    for name in ALL_TOOLS {
+        if !open_agent_harness::agent::PLAN_MODE_TOOLS.contains(name) {
+            reg.human_only.push(name.to_string());
+        }
+    }
+    Arc::new(reg)
 }
 
 fn trace_path(args: &RunArgs) -> Result<PathBuf> {
@@ -1848,6 +1951,19 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         None => None,
     };
     agent.team = team.clone();
+    // File checkpoints (on by default): one store per session,
+    // attached to the tool context so the registry snapshots
+    // pre-edit bytes before write/edit calls. A checkpoint is
+    // begun before the run (below) and before each chat turn.
+    let checkpoint_store = if setup.checkpoints_enabled {
+        let store = attach_checkpoint_store(&session_path);
+        if let Some(s) = &store {
+            agent.tool_ctx.checkpoints = Some(s.clone());
+        }
+        store
+    } else {
+        None
+    };
     let mut messages = Vec::new();
     if let Some(resume) = &args.resume {
         messages = session::load_messages(resume)?;
@@ -1874,6 +1990,12 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         // Router mode: a `/model` pin wins over the router until
         // changed; each pinned turn is recorded as a manual decision.
         let mut manual_pin: Option<(String, String)> = None;
+        // Plan mode (chat): toggled by /plan; starts from --plan.
+        let mut plan_on = args.plan;
+        if plan_on {
+            eprintln!("[oah] plan mode ON (--plan) — /plan off resumes normal work");
+        }
+        eprintln!("[oah] /plan toggles plan mode; /rewind lists this session's file checkpoints");
         // Agent teams: the chat focus. When set, plain lines go to
         // that agent as follow-ups instead of to the lead. Focus
         // is a chat-UI concept only — it changes no permissions.
@@ -1890,6 +2012,9 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         // at exit, so a chat session is gradable like a run.
         let mut last_trace: Option<Trace> = None;
         if let Some(first) = &args.task {
+            if let Some(store) = &checkpoint_store {
+                begin_checkpoint(store, first, &agent.tool_ctx.cwd.clone(), messages.len());
+            }
             messages.push(Message::user_text(first.clone()));
             prepare_chat_turn(
                 &mut agent,
@@ -2062,6 +2187,110 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                 }
                 continue;
             }
+            if line == "/plan" || line.starts_with("/plan ") {
+                let arg = line.strip_prefix("/plan").unwrap_or("").trim();
+                let target = match arg {
+                    "" => !plan_on,
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        eprintln!("[oah] usage: /plan [on|off]");
+                        continue;
+                    }
+                };
+                plan_on = target;
+                if plan_on {
+                    agent.config.plan_mode = true;
+                    agent.config.tool_allowlist = Some(
+                        open_agent_harness::agent::PLAN_MODE_TOOLS
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                    );
+                    agent.tools = plan_registry(&setup);
+                    eprintln!("[oah] plan mode ON — read-only exploration; turns end with a plan and change nothing. /plan off resumes normal work.");
+                } else {
+                    agent.config.plan_mode = false;
+                    agent.config.tool_allowlist = setup.agent_config.tool_allowlist.clone();
+                    agent.tools = setup.registry.clone();
+                    eprintln!("[oah] plan mode OFF");
+                }
+                continue;
+            }
+            if line == "/rewind" || line.starts_with("/rewind ") {
+                let Some(store) = &checkpoint_store else {
+                    eprintln!("[oah] rewind: checkpoints are disabled for this session");
+                    continue;
+                };
+                let arg = line.strip_prefix("/rewind").unwrap_or("").trim().to_string();
+                let Ok(mut guard) = store.lock() else {
+                    eprintln!("[oah] rewind: checkpoint store is busy");
+                    continue;
+                };
+                let metas = guard.list().unwrap_or_default();
+                if arg.is_empty() {
+                    if metas.is_empty() {
+                        eprintln!("[oah] rewind: no checkpoints yet — one is taken before each turn");
+                    } else {
+                        eprintln!("[oah] checkpoints (newest last):");
+                        for (i, m) in metas.iter().enumerate() {
+                            eprintln!(
+                                "  {}: {} — {} file(s) — {}",
+                                i + 1,
+                                m.id,
+                                m.files,
+                                ui::truncate(&m.label, 60)
+                            );
+                        }
+                        eprintln!("[oah] /rewind <n|id> restores files AND truncates the conversation to that turn");
+                    }
+                    continue;
+                }
+                let target = metas
+                    .iter()
+                    .find(|m| m.id == arg)
+                    .or_else(|| {
+                        let hits: Vec<_> = metas.iter().filter(|m| m.id.starts_with(&arg)).collect();
+                        if hits.len() == 1 {
+                            Some(hits[0])
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        arg.parse::<usize>()
+                            .ok()
+                            .and_then(|n| metas.get(n.wrapping_sub(1)))
+                    });
+                let Some(meta) = target else {
+                    eprintln!("[oah] rewind: no checkpoint matches '{arg}' (see /rewind)");
+                    continue;
+                };
+                let (id, keep) = (meta.id.clone(), meta.message_count);
+                match guard.restore(&id) {
+                    Ok(report) => {
+                        drop(guard);
+                        messages.truncate(keep);
+                        let _ = writer.write_event(
+                            &open_agent_harness::session::SessionEvent::Rewind {
+                                checkpoint_id: id.clone(),
+                                keep_messages: keep,
+                            },
+                        );
+                        eprintln!(
+                            "[oah] rewound to {id}: {} file(s) restored, {} created file(s) deleted, conversation truncated to {keep} message(s)",
+                            report.restored.len(),
+                            report.deleted.len()
+                        );
+                        for f in &report.unrestored {
+                            eprintln!("[oah] rewind: NOT restored: {f}");
+                        }
+                        eprintln!("[oah] note: shell-command changes are not tracked and were not rewound");
+                    }
+                    Err(e) => eprintln!("[oah] rewind: {e}"),
+                }
+                continue;
+            }
             if line == "/model" {
                 eprintln!("[oah] current model: {} / {}", agent.provider.id(), agent.model);
                 continue;
@@ -2090,6 +2319,9 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
                     }
                 }
                 continue;
+            }
+            if let Some(store) = &checkpoint_store {
+                begin_checkpoint(store, &line, &agent.tool_ctx.cwd.clone(), messages.len());
             }
             messages.push(Message::user_text(line.clone()));
             prepare_chat_turn(
@@ -2150,6 +2382,9 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
         .task
         .clone()
         .ok_or_else(|| anyhow!("`oah run` needs a task: oah run \"your task\""))?;
+    if let Some(store) = &checkpoint_store {
+        begin_checkpoint(store, &task, &agent.tool_ctx.cwd.clone(), messages.len());
+    }
     messages.push(Message::user_text(task.clone()));
     let mut events = PrintEvents::new();
     let run_started = std::time::Instant::now();
@@ -2354,6 +2589,8 @@ fn setup_with_budgets(
         hooks: setup.hooks.clone(),
         eval_config: setup.eval_config.clone(),
         team: setup.team.clone(),
+        sandbox: setup.sandbox.clone(),
+        checkpoints_enabled: setup.checkpoints_enabled,
     }
 }
 
@@ -2531,6 +2768,10 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         cwd: args.cwd.clone(),
         script: args.script.clone(),
         single_model: args.single_model,
+        sandbox: None,
+        scope: Vec::new(),
+        plan: false,
+        no_checkpoints: false,
     };
     let setup = setup(&run_args, false).await?;
     let mut budget = LoopBudget::new(
@@ -2773,6 +3014,10 @@ fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
         cwd: args.cwd.clone(),
         script: args.script.clone(),
         single_model: args.single_model,
+        sandbox: None,
+        scope: Vec::new(),
+        plan: false,
+        no_checkpoints: false,
     }
 }
 
@@ -2787,6 +3032,7 @@ fn phase_registry(setup: &Setup, phase: Phase) -> Arc<ToolRegistry> {
     let mut reg = ToolRegistry::new(setup.registry.gate.clone());
     reg.human_only = setup.registry.human_only.clone();
     reg.result_max_chars = setup.registry.result_max_chars;
+    reg.write_scope = setup.registry.write_scope.clone();
     for name in ALL_TOOLS {
         if !ToolPolicy::is_allowed(phase, name) {
             reg.human_only.push(name.to_string());
@@ -2825,11 +3071,9 @@ fn phase_agent(
     );
     let mut agent = Agent::new(provider, model, registry, cfg);
     if let Some(cwd) = &args.cwd {
-        agent.tool_ctx = ToolContext {
-            cwd: cwd.clone(),
-            bash_timeout_secs: 120,
-        };
+        agent.tool_ctx.cwd = cwd.clone();
     }
+    agent.tool_ctx.sandbox = setup.sandbox.clone();
     agent.hooks = setup.hooks.clone();
     agent
 }
@@ -2939,6 +3183,7 @@ async fn run_swarm_build(
     task: &str,
     single_model: bool,
     events: &mut PrintEvents,
+    build_registry: Arc<ToolRegistry>,
 ) -> Result<SwarmBuild> {
     let su = ui::out();
     if su.rich {
@@ -2964,7 +3209,7 @@ async fn run_swarm_build(
     let coordinator = Arc::new(phase_agent(
         setup,
         run_args,
-        setup.registry.clone(),
+        build_registry,
         Phase::Build,
         "You are the Executor. Carry out the build contract: implement the change, using write/edit/bash as needed. Own the files listed in the contract.".to_string(),
         single_model,
@@ -3712,6 +3957,25 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     // swarm tracks). Filled in by whichever build path runs.
     let mut scope_report: Option<open_agent_harness::surgical::ScopeReport> = None;
     let (build_text, build_stop_label, build_steps) = if let Some(plan) = &swarm_plan {
+        // Declared ownership is enforced on the build registry,
+        // not just partitioned afterwards: workers writing outside
+        // the contract + track ownership are refused in the tool
+        // layer. No declared ownership = no enforcement (the
+        // partition below then reports nothing either).
+        let mut build_owned: Vec<String> =
+            contract.ownership.iter().map(|(f, _)| f.clone()).collect();
+        for t in &plan.tracks {
+            build_owned.extend(t.owned_files.iter().cloned());
+        }
+        let build_registry = if build_owned.is_empty() {
+            setup.registry.clone()
+        } else {
+            eprintln!(
+                "[oah orchestrate] write scope enforced for the build: [{}]",
+                build_owned.join(", ")
+            );
+            Arc::new(setup.registry.clone_with_scope(build_owned))
+        };
         let mut swarm = run_swarm_build(
             &setup,
             &run_args,
@@ -3723,6 +3987,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
             &task,
             single_model,
             &mut events,
+            build_registry,
         )
         .await?;
         let build_cwd = run_args
@@ -3795,10 +4060,21 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
         swarm_build = Some(swarm);
         (text, "completed".to_string(), steps)
     } else {
+        let contract_owned: Vec<String> =
+            contract.ownership.iter().map(|(f, _)| f.clone()).collect();
+        let executor_registry = if contract_owned.is_empty() {
+            setup.registry.clone()
+        } else {
+            eprintln!(
+                "[oah orchestrate] write scope enforced for the build: [{}]",
+                contract_owned.join(", ")
+            );
+            Arc::new(setup.registry.clone_with_scope(contract_owned))
+        };
         let mut executor = phase_agent(
             &setup,
             &run_args,
-            setup.registry.clone(),
+            executor_registry,
             Phase::Build,
             "You are the Executor. Carry out the build contract: implement the change, using write/edit/bash as needed. Own the files listed in the contract.".to_string(),
             single_model,
@@ -6534,6 +6810,120 @@ fn cmd_ui_preview() -> Result<i32> {
 /// strong-success rates come from the outcomes ledger; tokens
 /// and cost from the trace files; unknown cost is a count of
 /// its own, never folded into the dollar sum (stats.rs).
+/// The checkpoint store key for a session file: its stem, so a
+/// session and its checkpoints share a name.
+fn checkpoint_key(session_path: &Path) -> String {
+    session_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "session".to_string())
+}
+
+/// Attach a fresh checkpoint store to an agent, keyed by its
+/// session file. Returns the shared store (chat keeps it across
+/// turns). Best-effort: a store that cannot be opened disables
+/// checkpoints for the run with a warning, never fails it.
+fn attach_checkpoint_store(
+    session_path: &Path,
+) -> Option<Arc<std::sync::Mutex<open_agent_harness::checkpoints::CheckpointStore>>> {
+    match open_agent_harness::checkpoints::CheckpointStore::open(&checkpoint_key(session_path)) {
+        Ok(store) => Some(Arc::new(std::sync::Mutex::new(store))),
+        Err(e) => {
+            eprintln!("[oah] warning: checkpoints unavailable: {e}");
+            None
+        }
+    }
+}
+
+/// Begin a checkpoint on the store for the turn/run about to
+/// start. Best-effort like the other captures.
+fn begin_checkpoint(
+    store: &Arc<std::sync::Mutex<open_agent_harness::checkpoints::CheckpointStore>>,
+    label: &str,
+    cwd: &Path,
+    message_count: usize,
+) {
+    if let Ok(mut store) = store.lock() {
+        if let Err(e) = store.begin(label, cwd, message_count) {
+            eprintln!("[oah] warning: could not open a checkpoint: {e}");
+        }
+    }
+}
+
+/// `oah rewind`: list checkpoints or restore one. Restoring is
+/// files-only here — conversation rewind lives in chat's
+/// `/rewind`, where the live message list exists.
+fn cmd_rewind(session: Option<PathBuf>, list: bool, checkpoint: Option<String>) -> Result<i32> {
+    use open_agent_harness::checkpoints::CheckpointStore;
+    let store = match &session {
+        Some(path) => CheckpointStore::open(&checkpoint_key(path))?,
+        None => {
+            // The most recently modified store directory.
+            let root = CheckpointStore::stores_root()?;
+            let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+            if let Ok(rd) = std::fs::read_dir(&root) {
+                for e in rd.flatten() {
+                    if e.path().is_dir() {
+                        if let Ok(m) = e.metadata() {
+                            let modified = m.modified().unwrap_or(std::time::UNIX_EPOCH);
+                            if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+                                newest = Some((modified, e.path()));
+                            }
+                        }
+                    }
+                }
+            }
+            match newest {
+                Some((_, dir)) => CheckpointStore::open_at(dir)?,
+                None => {
+                    println!("no checkpoints recorded yet — checkpoints are taken automatically before run/chat turns that edit files");
+                    return Ok(0);
+                }
+            }
+        }
+    };
+    let metas = store.list()?;
+    if metas.is_empty() {
+        println!("no checkpoints in this store yet");
+        return Ok(0);
+    }
+    if list {
+        for m in &metas {
+            println!(
+                "{}  {} file(s)  {}",
+                m.id,
+                m.files,
+                ui::truncate(&m.label, 60)
+            );
+        }
+        return Ok(0);
+    }
+    let id = match checkpoint {
+        Some(id) => id,
+        None => metas.last().unwrap().id.clone(),
+    };
+    let report = store.restore(&id)?;
+    println!(
+        "rewound to {id}: {} file(s) restored, {} created file(s) deleted",
+        report.restored.len(),
+        report.deleted.len()
+    );
+    for f in &report.restored {
+        println!("  restored: {f}");
+    }
+    for f in &report.deleted {
+        println!("  deleted:  {f}");
+    }
+    for f in &report.unrestored {
+        println!("  NOT restored: {f}");
+    }
+    if !report.unrestored.is_empty() {
+        println!("note: files listed as NOT restored were recorded but not snapshotted (see the reason); git is the undo for those");
+    }
+    println!("note: only changes made through the write/edit tools are tracked; shell-command changes are not rewound");
+    Ok(0)
+}
+
 fn cmd_stats(days: u32) -> Result<i32> {
     use open_agent_harness::stats as st;
     let outcomes_path = open_agent_harness::outcomes::default_outcomes_path()?;
@@ -7199,6 +7589,10 @@ async fn cmd_diagnose(
         cwd: Some(cwd.clone()),
         script: None,
         single_model: false,
+        sandbox: None,
+        scope: Vec::new(),
+        plan: false,
+        no_checkpoints: false,
     };
     let setup = setup(&run_args, false).await?;
     let mut agent = make_agent(&setup, &run_args);
@@ -7602,6 +7996,10 @@ async fn cmd_verify(
             cwd: Some(cwd.clone()),
             script: None,
             single_model: false,
+            sandbox: None,
+            scope: Vec::new(),
+            plan: false,
+            no_checkpoints: false,
         };
         let setup = setup(&run_args, false).await?;
         let report = run_two_axis_review(
@@ -7688,6 +8086,11 @@ async fn main() {
         Command::Memory { action } => cmd_memory(action),
         Command::Graph { action } => cmd_graph(action),
         Command::Artifacts { action } => cmd_artifacts(action),
+        Command::Rewind {
+            session,
+            list,
+            checkpoint,
+        } => cmd_rewind(session, list, checkpoint),
         Command::Stats { days } => cmd_stats(days),
         Command::Models { provider } => cmd_models(provider).map(|_| 0),
         Command::Orchestrate(args) => cmd_orchestrate(args).await,

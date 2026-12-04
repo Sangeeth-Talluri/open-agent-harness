@@ -41,6 +41,8 @@ fn ctx() -> ToolContext {
     ToolContext {
         cwd: std::env::temp_dir(),
         bash_timeout_secs: 5,
+        checkpoints: None,
+        sandbox: open_agent_harness::sandbox::SandboxPolicy::off(),
     }
 }
 

@@ -166,12 +166,91 @@ Still open (documented in `docs/ORCHESTRATOR.md`): swarm fan-out,
 per-role models in config, keep-warm enforcement, and live-model
 verification — no real model calls were made while building this.
 
+## 12. Prompt caching parsed but never requested
+
+**Gap.** The harness read cache-token usage and priced cache reads,
+but never set a cache breakpoint — so on the explicit-breakpoint
+API every turn of every run paid full input price for the entire
+resent prefix. The caching literature puts deliberate placement at
+roughly 40–80% of agent API cost.
+
+**Closed by** the Anthropic adapter (`src/providers/anthropic.rs`):
+breakpoints on the last system block, the last tool definition,
+and the last block of the last message (the rolling conversation
+breakpoint). `prompt_cache = false` restores the previous wire
+shape exactly. Automatic-caching providers (OpenAI, Gemini) needed
+no change; their cache usage was already parsed and priced.
+
+## 13. No file checkpoint / rewind
+
+**Gap.** Sessions could resume, but a user could not undo a run's
+file edits without git. The leading interactive harnesses snapshot
+files per turn and offer rewind as a headline feature.
+
+**Closed by** `src/checkpoints.rs`: a checkpoint opens before each
+run / chat turn; the tool layer snapshots a file's pre-edit bytes
+on first touch (bounded: 5 MB per file, 200 files, 20 checkpoints
+kept). `oah rewind` and chat `/rewind` restore files and, in chat,
+truncate the conversation (recorded as a session event, so resume
+replays the truncated history). A restore refuses the whole
+checkpoint if any recorded path escapes its root — a tampered
+manifest is not a write-anywhere primitive. Shell-command changes
+are not tracked; that limit is printed by every rewind.
+
+## 14. No OS sandbox for shell commands
+
+**Gap.** The gate decided *whether* a command runs; nothing
+bounded *what it could touch* if it did. Production write-ups put
+sandboxed per-task environments in the build-first tier, with the
+sandbox and the approval policy as orthogonal axes.
+
+**Closed by** `src/sandbox.rs`: `[sandbox] mode = "workspace"`
+(or `--sandbox workspace`) wraps `bash` commands in bubblewrap
+(Linux: filesystem read-only except the workspace, `/tmp`, and
+configured extra roots; network namespace unshared unless
+enabled) or a generated Seatbelt profile via a hardcoded
+`/usr/bin/sandbox-exec` (macOS). Fail-closed: a requested sandbox
+with no available backend refuses the command rather than running
+it bare. An unknown mode in config is a startup error, never a
+silent "off".
+
+## 15. Declared scope reported, not enforced
+
+**Gap.** The surgical partition reported *after* a build that the
+agent had written outside its declared ownership. A sensor without
+a control repeats the mistake on the next run.
+
+**Closed by** tool-layer enforcement (`src/tools.rs`): when
+ownership is declared — `oah run --scope <glob>` (repeatable) or
+an orchestrate build contract (contract ownership ∪ swarm track
+files, applied to the build registry only) — `write`/`edit`
+outside it are refused before they run, with the target resolved
+and lexically normalized so `..` traversal cannot slip past. The
+post-hoc partition remains as the sensor over the same patterns.
+
+## 16. No plan mode outside orchestrate
+
+**Gap.** Orchestrate had a read-only plan *phase*, but a plain run
+or chat turn could not be made plan-first; the leading tools all
+ship plan mode as a standard permission mode.
+
+**Closed by** `oah run --plan` and chat `/plan`
+(`AgentConfig::plan_mode`): the read-only tools are the only ones
+offered (definition allowlist), the plan registry adds every other
+tool to the human-only list (registry layer), and the loop itself
+refuses any non-read-only call (loop layer — the layer that also
+covers interactive sessions, where the registry would only ask).
+The system prompt asks for a plan; the run changes nothing.
+
 ## What is deliberately not claimed
 
-- **Sandboxing.** Like pi, `oah` runs tools with the user's permissions;
-  the human-only gate is a policy boundary, not an OS sandbox. Running
-  untrusted tasks belongs in a container or VM. This is stated in the
-  README rather than papered over.
+- **Full sandboxing.** The sandbox covers the `bash` tool only,
+  and only when opted in. The harness's own file tools run
+  in-process (bounded by the gate, write-scope enforcement, and
+  checkpoints), MCP servers and user hooks are separate processes
+  outside it, and there is no Windows backend yet — workspace mode
+  fails closed there. For genuinely untrusted tasks, a container
+  or VM is still the right boundary.
 - **Model-based compaction summaries as the default.** Compaction
   defaults to deterministic and extractive (tools used, files touched,
   commands run) — it cannot hallucinate, but it is less rich. A

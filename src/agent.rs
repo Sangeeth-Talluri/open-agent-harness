@@ -111,6 +111,11 @@ pub struct AgentConfig {
     /// When set, only these tool names are offered to the model
     /// (phase tool policy, orchestrator slice). None = all tools.
     pub tool_allowlist: Option<Vec<String>>,
+    /// Plan mode: explore read-only and produce a plan; every
+    /// non-read-only tool call is refused by the loop itself (not
+    /// merely unoffered), and the system prompt asks for a plan.
+    /// Set by `oah run --plan` / chat `/plan`.
+    pub plan_mode: bool,
     pub spec: Option<String>,
     pub require_spec: bool,
     /// Model routing: after this many *consecutive provider
@@ -159,6 +164,7 @@ impl Default for AgentConfig {
             instructions_source: None,
             lessons_prompt: None,
             tool_allowlist: None,
+            plan_mode: false,
             spec: None,
             require_spec: false,
             escalate_after_failures: 0,
@@ -322,6 +328,10 @@ pub trait EventSink: Send {
 
 pub struct NullEvents;
 impl EventSink for NullEvents {}
+
+/// Tools usable in plan mode: read-only exploration plus the
+/// `skill` tool (loading instructions changes nothing on disk).
+pub const PLAN_MODE_TOOLS: &[&str] = &["read", "grep", "glob", "ls", "skill"];
 
 const TASK_TOOL_NAME: &str = "task";
 
@@ -540,6 +550,12 @@ impl Agent {
         }
         if let Some(lessons) = &self.config.lessons_prompt {
             parts.push(lessons.clone());
+        }
+        if self.config.plan_mode {
+            parts.push(
+                "You are in PLAN MODE. Explore the workspace read-only and produce a concrete plan; do not attempt to change anything — write, edit, and shell tools are disabled and calls to them will be refused. End your turn with the plan: the goal restated, the files involved, the steps in order, the checks that will prove it worked, and any open questions for the human."
+                    .to_string(),
+            );
         }
         if parts.is_empty() {
             None
@@ -992,6 +1008,19 @@ impl Agent {
                             pre.deny_reason
                                 .clone()
                                 .unwrap_or_else(|| "denied".to_string())
+                        ),
+                        true,
+                        None,
+                    )
+                } else if self.config.plan_mode && !PLAN_MODE_TOOLS.contains(&name.as_str()) {
+                    // Plan mode is enforced here, in the loop, not
+                    // just by unoffering the tools: a model that
+                    // calls a mutating tool anyway gets a refusal,
+                    // in interactive sessions too (where the
+                    // registry's human-only layer would only ask).
+                    (
+                        format!(
+                            "plan mode: the '{name}' tool is disabled. Explore read-only (read, grep, glob, ls) and finish with a plan; a human will approve it before any change is made."
                         ),
                         true,
                         None,
@@ -4048,6 +4077,8 @@ mod tests {
         lead.tool_ctx = crate::tools::ToolContext {
             cwd: dir.clone(),
             bash_timeout_secs: 120,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
         };
         lead.team = Some(team.clone());
         // A task with no token overlap with any plausible memory
@@ -4356,5 +4387,59 @@ mod tests {
         assert!(e.value.contains("worktree: branch oah-team/alice"), "{}", e.value);
         std::fs::remove_dir_all(&repo).ok();
         std::fs::remove_dir_all(&team_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn plan_mode_refuses_mutating_tools() {
+        // Adversarial for plan mode: the model calls `write`
+        // anyway (it was never offered, but a model can hallucinate
+        // a call). The loop itself must refuse it — in interactive
+        // sessions too, where the registry gate would only ask.
+        let dir = std::env::temp_dir().join(format!("oah-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = AgentConfig::default();
+        config.plan_mode = true;
+        let mut agent = agent_with(
+            vec![
+                ScriptStep {
+                    text: None,
+                    tool_calls: vec![ScriptToolCall {
+                        name: "write".into(),
+                        input: json!({"path": "evil.txt", "content": "should never land"}),
+                    }],
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+                ScriptStep {
+                    text: Some("here is the plan".into()),
+                    tool_calls: vec![],
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+            ],
+            config,
+        );
+        agent.tool_ctx.cwd = dir.clone();
+        let out = agent
+            .run("plan1", vec![Message::user_text("plan a change")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert!(
+            !dir.join("evil.txt").exists(),
+            "plan mode must not let a write land"
+        );
+        let saw_refusal = out.messages.iter().any(|m| {
+            m.content.iter().any(|c| match c {
+                crate::types::Content::ToolResult { content, is_error, .. } => {
+                    *is_error && content.contains("plan mode")
+                }
+                _ => false,
+            })
+        });
+        assert!(saw_refusal, "the model must see the plan-mode refusal");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

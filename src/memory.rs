@@ -636,6 +636,8 @@ mod tests {
         let ctx = crate::tools::ToolContext {
             cwd: dir.clone(),
             bash_timeout_secs: 5,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
         };
         let out = <RememberTool as crate::tools::Tool>::run(
             &tool,
@@ -680,6 +682,8 @@ mod tests {
         let ctx = crate::tools::ToolContext {
             cwd: dir.clone(),
             bash_timeout_secs: 5,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
         };
         // Even a fact ABOUT a gated action must not trip the gate:
         // the subject is the tool name, never the fact text.

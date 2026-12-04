@@ -107,6 +107,8 @@ async fn imported_server_works_through_the_normal_mcp_path() {
     let ctx = ToolContext {
         cwd: project.clone(),
         bash_timeout_secs: 5,
+        checkpoints: None,
+        sandbox: open_agent_harness::sandbox::SandboxPolicy::off(),
     };
     let out = echo.run(&ctx, &json!({"text": "imported and working"})).await;
     assert!(!out.is_error, "{}", out.content);

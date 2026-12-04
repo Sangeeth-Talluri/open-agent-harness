@@ -1,5 +1,60 @@
 # Changelog
 
+## Unreleased
+
+- **Prompt caching (Anthropic).** Requests now carry
+  `cache_control` breakpoints — the last system block, the
+  last tool definition, and a rolling breakpoint on the last
+  message — so the resent conversation prefix is billed at
+  the cache-read rate instead of full input price. Usage
+  parsing and cache-aware pricing already existed; the
+  breakpoints were never requested. `prompt_cache = false`
+  in `oah.toml` restores the previous wire shape exactly.
+  One existing integration test's system-shape assertion was
+  updated to the new deliberate shape (array form carrying
+  the breakpoint; the OAuth identity contract is unchanged).
+- **Checkpoints & rewind.** A checkpoint opens before every
+  run / chat turn; the tool layer snapshots a file's pre-edit
+  bytes on first `write`/`edit` touch (5 MB/file, 200
+  files/checkpoint, 20 checkpoints kept per session store).
+  `oah rewind [--list] [<id>] [--session <file>]` restores
+  files; chat `/rewind` also truncates the conversation,
+  recorded as a session event so resume replays the
+  truncated history. Restores refuse a checkpoint whose
+  recorded paths escape its root. Shell-command changes are
+  not tracked — stated by every rewind, same as the field's
+  reference behaviour. Disable with `checkpoints = false`
+  or `--no-checkpoints`.
+- **OS sandbox for shell commands.** `[sandbox] mode =
+  "workspace"` (or `--sandbox workspace`): `bash` runs under
+  bubblewrap (Linux) or a generated Seatbelt profile via
+  `/usr/bin/sandbox-exec` (macOS) — workspace + `/tmp` +
+  configured `writable` roots writable, everything else
+  read-only, network off unless `network = true`. Composes
+  with the human-only gate (gate first). Fail-closed: no
+  backend → the command is refused, never run bare; an
+  unknown mode is a startup error. Covers the `bash` tool
+  only; no Windows backend yet.
+- **Write-scope enforcement.** Declared ownership is now
+  enforced in the tool layer, not only partitioned after the
+  fact: `oah run --scope <glob>` (repeatable) and orchestrate
+  build contracts (contract ownership ∪ swarm track files,
+  build registry only) refuse `write`/`edit` outside the
+  scope, with lexical path normalization against `..`
+  traversal. The surgical partition remains as the sensor.
+- **Plan mode.** `oah run --plan` and chat `/plan [on|off]`:
+  read-only tools (read, grep, glob, ls, skill) enforced at
+  three layers — definition allowlist, a plan registry that
+  human-only-blocks the rest, and the agent loop itself
+  (which covers interactive sessions). The system prompt
+  asks for a plan; nothing on disk changes.
+- Research: `docs/research/landscape-and-gaps-2026-12-04.md`
+  records the December 2026 landscape refresh, the gap
+  analysis behind the five features above, and what was
+  deliberately skipped (session fork, MCP OAuth, daemon
+  mode, cache keepalive pings, editor integration) and why.
+  `docs/GAPS.md` gains entries 12–16.
+
 ## 0.3.3 — 2026-12-03
 
 - **Fix (macOS): data-dir resolution.** Every oah store

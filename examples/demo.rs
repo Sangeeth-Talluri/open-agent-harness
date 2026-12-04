@@ -54,6 +54,8 @@ async fn main() -> anyhow::Result<()> {
     agent.tool_ctx = ToolContext {
         cwd: dir.clone(),
         bash_timeout_secs: 10,
+        checkpoints: None,
+        sandbox: open_agent_harness::sandbox::SandboxPolicy::off(),
     };
 
     let outcome = agent

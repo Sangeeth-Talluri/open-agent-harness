@@ -224,6 +224,11 @@ oah loop --watch-pr
 # Interactive chat with a resumable JSONL session
 oah chat
 
+# Plan first (read-only — ends with a plan, changes nothing),
+# then rewind a session's file edits if a run went wrong
+oah run --plan "Add a --json flag to oah models"
+oah rewind --list
+
 # Verify a change — honest checks, then the revert test
 oah verify
 oah verify --revert-test
@@ -418,6 +423,44 @@ each credential comes from (never the secret).
   re-issued as data through a wrapper tool is still caught — a fix
   made after live testing proved the wrapped form could evade the
   original matcher.
+- **Prompt caching** — on the Anthropic API the harness now
+  *requests* the caching it already measured: `cache_control`
+  breakpoints on the system prompt, the tool schemas, and a
+  rolling breakpoint on the conversation, so the resent prefix is
+  billed at the cache-read rate (cache usage was already parsed
+  and priced; automatic-caching providers needed no change).
+  `prompt_cache = false` in `oah.toml` restores the old wire
+  shape exactly.
+- **Checkpoints & rewind** — before each run / chat turn a
+  checkpoint opens; the tool layer snapshots a file's pre-edit
+  bytes the first time `write`/`edit` touches it (bounded per
+  file, per checkpoint, and per store). `oah rewind` restores a
+  session's files; chat `/rewind` restores files *and* truncates
+  the conversation, recorded in the session so a resume replays
+  the truncated history. A restore refuses any checkpoint whose
+  recorded paths escape its root. Shell-command changes are not
+  tracked — git remains the undo for those, and every rewind
+  says so.
+- **OS sandbox for shell commands** — `[sandbox] mode =
+  "workspace"` (or `--sandbox workspace`) wraps `bash` in
+  bubblewrap (Linux) or a Seatbelt profile (macOS): the
+  filesystem is read-only except the workspace, `/tmp`, and
+  configured extra roots, and the network is off unless enabled.
+  It composes with the gate rather than replacing it — gated
+  commands are still gated first — and it fails closed: a
+  requested sandbox with no backend refuses the command instead
+  of running it bare.
+- **Write-scope enforcement** — declared ownership is now a
+  control, not just a report: `oah run --scope 'src/**'`
+  (repeatable) or an orchestrate contract's ownership makes the
+  tool layer refuse `write`/`edit` outside it, with paths
+  lexically normalized so `..` traversal cannot slip past. The
+  surgical partition still reports over the same patterns.
+- **Plan mode** — `oah run --plan` and chat `/plan`: read-only
+  tools only, enforced at three layers (definition allowlist,
+  plan registry, and the loop itself, which also covers
+  interactive sessions). The turn ends with a plan and changes
+  nothing.
 - **Spec gate** — with `require_spec`, a run refuses to start without a
   spec; a provided spec governs the run via the system prompt.
 - **Cross-family critic** — an optional second-model review (advisory or
@@ -524,6 +567,11 @@ escalate_after_failures = 2     # switch after 2 provider errors in a row
 # candidates = ["anthropic:claude-sonnet-4-5", "anthropic:claude-haiku-4-5", "openai:gpt-5-mini"]
 # router_budget_per_task = 0.05
 
+[sandbox]
+mode = "workspace"   # shell commands: workspace writable, rest read-only
+network = false      # no network inside the sandbox unless enabled
+# writable = ["/extra/root"]
+
 [[hooks]]
 event = "pre_tool"
 command = "./scripts/guard.sh"  # exit 2 denies the tool call
@@ -554,11 +602,16 @@ min_checked = 1
   remain mock-only — notably the Bedrock and Azure wire formats and
   chat over an OAuth subscription on a corporate SSO machine — and
   the docs say so where it applies.
-- **Not a sandbox.** Tools run with your permissions. The human-only
-  gate is a policy boundary, not OS isolation — run untrusted tasks in
-  a container or VM. Hooks are your own shell commands and run with
-  your permissions too; the harness only bounds them (timeout, output
-  cap, `pre_tool` deny).
+- **The sandbox is opt-in and covers shell commands only.**
+  With `[sandbox] mode = "workspace"`, `bash` commands run under
+  bubblewrap/Seatbelt (workspace writable, the rest read-only,
+  network off by default). The harness's own file tools, MCP
+  servers, and hooks run outside it — hooks are your own shell
+  commands and run with your permissions; the harness only bounds
+  them (timeout, output cap, `pre_tool` deny). There is no
+  Windows sandbox backend yet (workspace mode fails closed
+  there). For genuinely untrusted tasks, a container or VM is
+  still the right boundary.
 - **Model switching is failure-triggered only.** It switches on
   provider errors or a critic rejection — it does not move a run
   mid-flight by cost, and subagents do not inherit a mid-run
@@ -577,14 +630,14 @@ min_checked = 1
 - **Azure streaming** is not implemented; Azure uses the documented
   single-response path. (Bedrock ConverseStream and Responses-API
   streaming are implemented and mock-tested.)
-- **CI is a release workflow, not a test gate**: version tags build
-  the four platform binaries and publish the release; there is no
-  per-push CI. `cargo test` is the gate — 378 tests pass.
+- **CI runs per push** (Ubuntu + macOS: build, test, clippy) and
+  the release workflow builds the four platform binaries on
+  version tags. `cargo test` is the gate — 419 tests pass.
 
 ## Development
 
 ```bash
-cargo test            # 378 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI
+cargo test            # 419 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
 cargo run --example demo
 ```
 

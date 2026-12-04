@@ -297,8 +297,10 @@ async fn anthropic_oauth_request_without_system_sends_identity_only() {
 }
 
 /// The API-key path must NOT pick up any of the OAuth shaping:
-/// x-api-key auth, no beta flags, no claude-cli identity, and the
-/// system prompt stays a plain string.
+/// x-api-key auth, no beta flags, no claude-cli identity. The
+/// system prompt is an array of one text block — the array form
+/// is what prompt caching requires (the block carries the cache
+/// breakpoint); it is not the OAuth identity shaping.
 #[tokio::test]
 async fn anthropic_api_key_request_shape_unchanged() {
     let server = mock_server(ok_message_handler()).await;
@@ -325,7 +327,12 @@ async fn anthropic_api_key_request_shape_unchanged() {
     let (_, path, body) = &requests[0];
     assert_eq!(path, "/v1/messages");
     let v: Value = serde_json::from_str(body).unwrap();
-    assert_eq!(v["system"], "You are oah, a coding harness.");
+    let system = v["system"]
+        .as_array()
+        .expect("system is an array (prompt-caching form)");
+    assert_eq!(system.len(), 1);
+    assert_eq!(system[0]["text"], "You are oah, a coding harness.");
+    assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
 }
 
 /// A rejected Messages call must surface the status and the API's own
