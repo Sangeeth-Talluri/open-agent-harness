@@ -1,0 +1,50 @@
+name: CI
+
+# Per-push checks. The Release workflow (release.yml) builds
+# the four platform binaries on tags; this workflow keeps main
+# green between releases. Clippy runs with warnings as
+# warnings (no -D) to match the tree's current state, and
+# `cargo fmt --check` is deliberately absent: the tree is not
+# fmt-clean today, so a fmt gate would fail every push for
+# pre-existing formatting. Add it once the tree is formatted.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: build + test + clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux + macOS: both are first-class release targets
+        # and the codebase has no platform-specific test risk
+        # there. Windows is covered by the Release workflow's
+        # build; its path/gate semantics differ enough that CI
+        # test coverage stays a deliberate follow-up.
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --all-targets --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Clippy (warnings stay warnings)
+        run: cargo clippy --all-targets --locked
