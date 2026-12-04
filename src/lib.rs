@@ -64,6 +64,7 @@
 
 pub mod agent;
 pub mod artifacts;
+pub mod checkpoints;
 pub mod auth;
 pub mod cloud;
 pub mod config;
@@ -83,6 +84,7 @@ pub mod pricing;
 pub mod provider;
 pub mod providers;
 pub mod router;
+pub mod sandbox;
 pub mod session;
 pub mod diagnose;
 pub mod diagrams;

@@ -51,6 +51,14 @@ pub enum SessionEvent {
     Stop {
         reason: String,
     },
+    /// A rewind happened: the conversation was truncated back to
+    /// `keep_messages` messages and the checkpoint's files were
+    /// restored. Recorded so a later resume replays the same
+    /// truncated history instead of resurrecting rewound turns.
+    Rewind {
+        checkpoint_id: String,
+        keep_messages: usize,
+    },
 }
 
 pub struct SessionWriter {
@@ -109,10 +117,12 @@ pub fn load_messages(path: &Path) -> Result<Vec<Message>> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Ok(SessionEvent::Message { message }) =
-            serde_json::from_str::<SessionEvent>(line)
-        {
-            messages.push(message);
+        match serde_json::from_str::<SessionEvent>(line) {
+            Ok(SessionEvent::Message { message }) => messages.push(message),
+            Ok(SessionEvent::Rewind { keep_messages, .. }) => {
+                messages.truncate(keep_messages);
+            }
+            _ => {}
         }
     }
     Ok(messages)
@@ -149,6 +159,44 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, Role::User);
         assert_eq!(msgs[1].text(), "hi");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rewind_event_truncates_on_replay() {
+        // A recorded rewind must survive resume: replaying the
+        // session yields the truncated history, not the rewound
+        // turns resurrected.
+        let dir = std::env::temp_dir().join(format!("oah-sess-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let mut w = SessionWriter::create(&path).unwrap();
+        w.write_event(&SessionEvent::Message {
+            message: Message::user_text("one"),
+        })
+        .unwrap();
+        w.write_event(&SessionEvent::Message {
+            message: Message::assistant_text("two"),
+        })
+        .unwrap();
+        w.write_event(&SessionEvent::Message {
+            message: Message::user_text("three"),
+        })
+        .unwrap();
+        w.write_event(&SessionEvent::Rewind {
+            checkpoint_id: "cp-1".into(),
+            keep_messages: 1,
+        })
+        .unwrap();
+        w.write_event(&SessionEvent::Message {
+            message: Message::user_text("four"),
+        })
+        .unwrap();
+        drop(w);
+        let msgs = load_messages(&path).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text(), "one");
+        assert_eq!(msgs[1].text(), "four");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
