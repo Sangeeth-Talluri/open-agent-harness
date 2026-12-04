@@ -2384,8 +2384,28 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
                 "[oah] teams on — /agents lists the team, /focus <name> talks to an agent, /ask <name> <q> asks one, /board shows the task board, /teamstop <name> stops one"
             );
         }
+        // Read the REPL's input one line at a time, taking the
+        // stdin lock per line and releasing it before the line
+        // is processed: a turn may need stdin itself mid-turn
+        // (the human-wait panel reads the human's answer), and a
+        // lock held across the turn deadlocks that read. The
+        // std stdin buffer is global, so type-ahead survives
+        // the unlock between lines.
         let stdin = std::io::stdin();
-        let mut lines = stdin.lock().lines();
+        let mut next_line = move || -> Option<String> {
+            use std::io::BufRead as _;
+            let mut lock = stdin.lock();
+            let mut buf = String::new();
+            match lock.read_line(&mut buf) {
+                Ok(0) | Err(_) => None,
+                Ok(_) => {
+                    while buf.ends_with('\n') || buf.ends_with('\r') {
+                        buf.pop();
+                    }
+                    Some(buf)
+                }
+            }
+        };
         // The chat path keeps only the last turn's trace (each turn
         // is a full run over the accumulated messages) and writes it
         // at exit, so a chat session is gradable like a run.
@@ -2432,9 +2452,9 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
                 }
             }
             let _ = std::io::stderr().flush();
-            let line = match lines.next() {
-                Some(Ok(l)) => l,
-                _ => break,
+            let line = match next_line() {
+                Some(l) => l,
+                None => break,
             };
             let line = line.trim().to_string();
             if line.is_empty() {
@@ -2451,7 +2471,7 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
                     eprintln!("[oah] usage: /grill <topic>");
                     continue;
                 }
-                if let Err(e) = run_grill(&mut agent, &mut writer, &mut lines, topic).await {
+                if let Err(e) = run_grill(&mut agent, &mut writer, &mut next_line, topic).await {
                     eprintln!("[oah] grill: {e}");
                 }
                 continue;
@@ -6825,10 +6845,10 @@ fn cmd_map(action: MapAction) -> Result<i32> {
 /// with the recommended answer attached (empty reply accepts
 /// it). Ends by writing the settled tree as a BuildContract
 /// file in the current directory.
-async fn run_grill<'a>(
+async fn run_grill(
     agent: &mut Agent,
     writer: &mut SessionWriter,
-    lines: &mut std::io::Lines<std::io::StdinLock<'a>>,
+    next_line: &mut dyn FnMut() -> Option<String>,
     topic: &str,
 ) -> Result<()> {
     use open_agent_harness::grill::{grill_prompt, parse_tree, slugify};
@@ -6947,9 +6967,9 @@ async fn run_grill<'a>(
                 eprint!("[grill:{id}]> ");
             }
             let _ = std::io::Write::flush(&mut std::io::stderr());
-            let answer = match lines.next() {
-                Some(Ok(l)) => l.trim().to_string(),
-                _ => {
+            let answer = match next_line() {
+                Some(l) => l.trim().to_string(),
+                None => {
                     eprintln!("[oah] grill: input ended — writing the tree as it stands");
                     let path = format!("./grill-{}-contract.md", slugify(topic));
                     std::fs::write(&path, tree.render_contract())?;
