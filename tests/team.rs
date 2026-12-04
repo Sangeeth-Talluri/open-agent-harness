@@ -381,9 +381,14 @@ fn provisioning_recorded_at_spawn_and_shown_by_agents_cli() {
         &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "base"],
     );
     std::fs::write(dir.join("oah.toml"), TEAM_TOML).unwrap();
-    // Seed the memory store under the child's HOME: one record
-    // whose summary shares tokens with alice's task only.
-    let mem_dir = dir.join(".local").join("share").join("oah");
+    // Seed the memory store under the child's data dir: one
+    // record whose summary shares tokens with alice's task
+    // only. The data dir is pinned via XDG_DATA_HOME below
+    // (honored on every platform, src/paths.rs) — the platform
+    // defaults differ per OS, so seeding at a Linux-spelled
+    // path under HOME would be invisible to the child on
+    // macOS.
+    let mem_dir = dir.join("xdg-data").join("oah");
     std::fs::create_dir_all(&mem_dir).unwrap();
     std::fs::write(
         mem_dir.join("memory.jsonl"),
@@ -409,6 +414,7 @@ fn provisioning_recorded_at_spawn_and_shown_by_agents_cli() {
     let session = dir.join("sess.jsonl");
     let mut cmd = Command::new(oah_bin());
     clean_env(&mut cmd, &dir);
+    cmd.env("XDG_DATA_HOME", dir.join("xdg-data"));
     let out = cmd
         .current_dir(&dir)
         .arg("run")
