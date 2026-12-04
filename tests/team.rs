@@ -396,15 +396,25 @@ fn provisioning_recorded_at_spawn_and_shown_by_agents_cli() {
     )
     .unwrap();
     // Lead spawns alice (task overlaps the seeded memory) and bob
-    // (task shares no tokens with it). The three text steps are
-    // consumed by alice, bob, and the lead in some order — all
-    // plain text, so the outcome is deterministic.
+    // (task shares no tokens with it). BOTH spawns ride in the
+    // lead's first response, and that is load-bearing: the
+    // scripted provider serves steps from one shared queue to
+    // whichever agent asks next, a spawned member starts asking
+    // immediately, and a spawn step consumed by a member is
+    // refused (only the lead can spawn) — so as two separate
+    // steps, the second spawn raced the first member's first
+    // request, and when the member won, bob was never spawned
+    // and this test flaked on "bob in roster". In one response
+    // no member exists yet when the spawn calls are served, and
+    // both registrations complete inside the lead's first turn.
+    // The three text steps are then consumed by alice, bob, and
+    // the lead in some order — all plain text, so the outcome is
+    // deterministic.
     let script = dir.join("script.json");
     std::fs::write(
         &script,
         r#"[
-          {"tool_calls": [{"name": "team", "input": {"verb": "spawn", "name": "alice", "task": "teach quixotic zebra juggling"}}], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
-          {"tool_calls": [{"name": "team", "input": {"verb": "spawn", "name": "bob", "task": "write parser documentation"}}], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
+          {"tool_calls": [{"name": "team", "input": {"verb": "spawn", "name": "alice", "task": "teach quixotic zebra juggling"}}, {"name": "team", "input": {"verb": "spawn", "name": "bob", "task": "write parser documentation"}}], "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
           {"text": "member done", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
           {"text": "member done", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001},
           {"text": "lead done", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.001}
