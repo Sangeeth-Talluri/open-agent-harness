@@ -32,6 +32,11 @@
 //!   the cheap system-prompt listing, the on-demand `skill` tool.
 //! - [`hooks`] — lifecycle events + user shell hooks: every event
 //!   lands in the trace; `pre_tool` exit 2 denies a tool call.
+//! - [`humanwait`] — waiting for a human: classification of
+//!   bash failures that are really an out-of-band human action
+//!   (an interactive sign-in), the chat pause panel contract,
+//!   and the `waiting_human` run status. See
+//!   docs/HUMAN-WAITS.md.
 //! - [`looping`] — `oah loop`: run-check-act cycles (one agent
 //!   run per cycle, a shell check after each, the failing output
 //!   fed into the next cycle), with one budget across cycles and
@@ -81,6 +86,7 @@ pub mod eval;
 pub mod graph;
 pub mod hooks;
 pub mod http;
+pub mod humanwait;
 pub mod lessons;
 pub mod looping;
 pub mod memory;
