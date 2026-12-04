@@ -23,6 +23,9 @@
 //! - [`graph`] — JSONL knowledge graph (Agent Graph paper schema).
 //! - [`eval`] — auto-evals: grade a trace with `oae replay`.
 //! - [`session`] — JSONL session persistence.
+//! - [`paths`] — base-directory resolution shared by every
+//!   store: absolute XDG variables honored on all platforms,
+//!   `dirs` platform defaults otherwise.
 //! - [`trace`] — OpenAgentEval-compatible trace export.
 //! - [`verify`] — honest checks, canary self-test, revert test.
 //! - [`skills`] — the general skills system: `SKILL.md` discovery,
@@ -75,6 +78,7 @@ pub mod looping;
 pub mod memory;
 pub mod orchestrator;
 pub mod outcomes;
+pub mod paths;
 pub mod pricing;
 pub mod provider;
 pub mod providers;

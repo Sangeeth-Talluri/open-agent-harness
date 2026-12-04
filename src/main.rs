@@ -1242,7 +1242,7 @@ fn trace_path(args: &RunArgs) -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let dir = dirs::data_dir()
+    let dir = open_agent_harness::paths::data_dir()
         .ok_or_else(|| anyhow!("no data directory"))?
         .join("oah")
         .join("traces");
@@ -2370,7 +2370,7 @@ fn loop_trace_path(args: &LoopArgs, loop_id: &str, cycle: usize) -> Result<PathB
             .unwrap_or_else(|| PathBuf::from("."));
         return Ok(parent.join(format!("{stem}-cycle-{cycle}.json")));
     }
-    let dir = dirs::data_dir()
+    let dir = open_agent_harness::paths::data_dir()
         .ok_or_else(|| anyhow!("no data directory"))?
         .join("oah")
         .join("traces");

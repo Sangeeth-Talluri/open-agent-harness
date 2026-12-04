@@ -210,7 +210,7 @@ pub struct Graph {
 
 /// The default graph dir (`<data dir>/oah/graph`).
 pub fn default_dir() -> Result<PathBuf> {
-    Ok(dirs::data_dir()
+    Ok(crate::paths::data_dir()
         .ok_or_else(|| anyhow::anyhow!("no data directory"))?
         .join("oah")
         .join("graph"))

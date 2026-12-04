@@ -186,7 +186,7 @@ pub struct LessonStore {
 /// The default lessons directory: the oah data dir, next to the
 /// sessions dir and the memory store.
 pub fn default_lessons_dir() -> Result<PathBuf> {
-    let dir = dirs::data_dir()
+    let dir = crate::paths::data_dir()
         .ok_or_else(|| anyhow::anyhow!("no data directory"))?
         .join("oah");
     Ok(dir)

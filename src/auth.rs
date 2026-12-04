@@ -104,7 +104,7 @@ pub struct CredentialStore {
 }
 
 pub fn config_dir() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
+    let dir = crate::paths::config_dir()
         .ok_or_else(|| anyhow!("no config directory for this platform"))?
         .join("oah");
     Ok(dir)

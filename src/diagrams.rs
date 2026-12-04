@@ -436,7 +436,7 @@ pub fn slugify_title(title: &str) -> String {
 /// The default directory agent diagrams are saved to: the oah
 /// data dir, next to the traces.
 pub fn default_diagrams_dir() -> Result<PathBuf> {
-    let dir = dirs::data_dir()
+    let dir = crate::paths::data_dir()
         .ok_or_else(|| anyhow::anyhow!("no data directory"))?
         .join("oah")
         .join("diagrams");

@@ -621,7 +621,7 @@ pub struct BundleMeta {
 
 /// The artifacts root: `<data dir>/oah/artifacts`.
 pub fn artifacts_root() -> Result<PathBuf> {
-    let dir = dirs::data_dir()
+    let dir = crate::paths::data_dir()
         .ok_or_else(|| anyhow::anyhow!("no data directory"))?
         .join("oah")
         .join("artifacts");

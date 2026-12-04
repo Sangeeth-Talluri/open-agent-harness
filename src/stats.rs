@@ -107,7 +107,7 @@ pub fn load_trace_facts(dir: &Path) -> Vec<TraceFact> {
 
 /// The default traces dir: `<data dir>/oah/traces`.
 pub fn default_traces_dir() -> anyhow::Result<PathBuf> {
-    let dir = dirs::data_dir()
+    let dir = crate::paths::data_dir()
         .ok_or_else(|| anyhow::anyhow!("no data directory"))?
         .join("oah")
         .join("traces");

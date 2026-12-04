@@ -144,7 +144,7 @@ fn now_secs() -> f64 {
 /// Default memory file: `<data dir>/oah/memory.jsonl`, mirroring
 /// `session::sessions_dir()` (`<data dir>/oah/sessions`).
 pub fn default_memory_path() -> Result<PathBuf> {
-    let dir = dirs::data_dir()
+    let dir = crate::paths::data_dir()
         .ok_or_else(|| anyhow::anyhow!("no data directory"))?
         .join("oah");
     Ok(dir.join("memory.jsonl"))

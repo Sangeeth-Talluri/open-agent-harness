@@ -85,7 +85,7 @@ impl SessionWriter {
 /// Default session directory: ~/.local/share/oah/sessions (or the
 /// platform data dir).
 pub fn sessions_dir() -> Result<PathBuf> {
-    let dir = dirs::data_dir()
+    let dir = crate::paths::data_dir()
         .ok_or_else(|| anyhow::anyhow!("no data directory"))?
         .join("oah")
         .join("sessions");

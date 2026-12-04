@@ -565,7 +565,7 @@ pub struct DelegationEntry {
 /// delegated spend must be attributable per task, not lost inside
 /// the parent's totals).
 ///
-/// Stored under the data dir (`dirs::data_dir()/oah/…`, the same
+/// Stored under the data dir (`crate::paths::data_dir()/oah/…`, the same
 /// layout `session.rs` uses), one entry per line.
 pub struct DelegationLog {
     path: PathBuf,
@@ -583,7 +583,7 @@ impl DelegationLog {
 
     /// Default location: `<data dir>/oah/delegations.jsonl`.
     pub fn default_path() -> Result<PathBuf> {
-        let dir = dirs::data_dir()
+        let dir = crate::paths::data_dir()
             .ok_or_else(|| anyhow!("no data directory"))?
             .join("oah");
         Ok(dir.join("delegations.jsonl"))
