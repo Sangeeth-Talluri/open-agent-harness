@@ -108,6 +108,192 @@ pub fn default_session_path() -> Result<PathBuf> {
     Ok(sessions_dir()?.join(format!("session-{ts}.jsonl")))
 }
 
+/// One session file in the sessions list (`oah sessions`).
+/// Entries are numbered from 1 in list order (newest first);
+/// the number is how `oah sessions resume <n>` and
+/// `oah chat --resume <n>` refer to the session.
+#[derive(Debug, Clone)]
+pub struct SessionEntry {
+    pub path: PathBuf,
+    /// Last-modified time of the session file.
+    pub modified: std::time::SystemTime,
+    /// Message count after replaying rewinds, exactly as a
+    /// resume would see it. `None` when the file could not be
+    /// read or holds a line that is not a session event — the
+    /// list shows such a file with an honest "unknown" marker
+    /// instead of dropping it (or crashing on it).
+    pub message_count: Option<usize>,
+    /// One-line snippet of the first user message, if the file
+    /// has one in its readable prefix.
+    pub first_user_snippet: Option<String>,
+}
+
+/// Scan one session file for the list: the message count a
+/// resume would replay (message events, with rewind events
+/// truncating), and the first user message's text. Any
+/// unreadable or unparseable non-empty line marks the file
+/// corrupt: the count becomes unknown, but a snippet found
+/// before the damage is kept.
+fn scan_session(path: &Path) -> (Option<usize>, Option<String>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut count = 0usize;
+    let mut snippet: Option<String> = None;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<SessionEvent>(line) {
+            Ok(SessionEvent::Message { message }) => {
+                count += 1;
+                if snippet.is_none() && message.role == crate::types::Role::User {
+                    let text = message.text();
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        snippet = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
+                    }
+                }
+            }
+            Ok(SessionEvent::Rewind { keep_messages, .. }) => {
+                count = count.min(keep_messages);
+            }
+            Ok(_) => {}
+            Err(_) => return (None, snippet),
+        }
+    }
+    (Some(count), snippet)
+}
+
+/// List the sessions in `dir`, newest first (ties broken by
+/// file name, so the order — and therefore the numbering — is
+/// deterministic). A missing directory is an empty list, not
+/// an error. Only `*.jsonl` files count as sessions.
+pub fn list_sessions_in(dir: &Path) -> Vec<SessionEntry> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<SessionEntry> = read
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file() && p.extension().map(|e| e == "jsonl").unwrap_or(false)
+        })
+        .map(|path| {
+            let modified = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let (message_count, first_user_snippet) = scan_session(&path);
+            SessionEntry {
+                path,
+                modified,
+                message_count,
+                first_user_snippet,
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    entries
+}
+
+/// List the sessions in the default sessions directory.
+pub fn list_sessions() -> Result<Vec<SessionEntry>> {
+    Ok(list_sessions_in(&sessions_dir()?))
+}
+
+/// Resolve a 1-based session number (as printed by
+/// `oah sessions`) to its file. Out-of-range numbers are a
+/// clear error naming the valid range — never a panic.
+pub fn resolve_session_number_in(dir: &Path, number: usize) -> Result<PathBuf> {
+    let entries = list_sessions_in(dir);
+    if entries.is_empty() {
+        return Err(anyhow::anyhow!(
+            "no sessions yet in {} — start one with: oah chat",
+            dir.display()
+        ));
+    }
+    if number == 0 || number > entries.len() {
+        return Err(anyhow::anyhow!(
+            "session #{number} does not exist — there are {} session{} (numbers 1..={}); see: oah sessions",
+            entries.len(),
+            if entries.len() == 1 { "" } else { "s" },
+            entries.len()
+        ));
+    }
+    Ok(entries[number - 1].path.clone())
+}
+
+/// Resolve a 1-based session number in the default sessions
+/// directory.
+pub fn resolve_session_number(number: usize) -> Result<PathBuf> {
+    resolve_session_number_in(&sessions_dir()?, number)
+}
+
+/// Resolve a `--resume` value: an existing path always wins;
+/// otherwise a bare number (`--resume 3`) resolves through
+/// the sessions list in `dir`; anything else is returned
+/// unchanged, so the caller's read produces its usual error
+/// for a missing file.
+pub fn resolve_resume_arg_in(dir: &Path, value: &Path) -> Result<PathBuf> {
+    if value.exists() {
+        return Ok(value.to_path_buf());
+    }
+    let bare = value.components().count() == 1;
+    if bare {
+        if let Some(name) = value.file_name().and_then(|n| n.to_str()) {
+            if let Ok(number) = name.parse::<usize>() {
+                return resolve_session_number_in(dir, number);
+            }
+        }
+    }
+    Ok(value.to_path_buf())
+}
+
+/// Resolve a `--resume` value against the default sessions
+/// directory (see `resolve_resume_arg_in`). Values that are
+/// neither an existing path nor a bare number pass through
+/// untouched, without needing the sessions directory at all.
+pub fn resolve_resume_arg(value: &Path) -> Result<PathBuf> {
+    if value.exists() {
+        return Ok(value.to_path_buf());
+    }
+    let bare_number = value.components().count() == 1
+        && value
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.parse::<usize>().is_ok())
+            .unwrap_or(false);
+    if !bare_number {
+        return Ok(value.to_path_buf());
+    }
+    resolve_resume_arg_in(&sessions_dir()?, value)
+}
+
+/// The 1-based list number of a session file, when the file
+/// lives in the default sessions directory (the number a
+/// later `oah sessions` will show for it — until a newer
+/// session takes the top spot). `None` for session files
+/// outside that directory, which have no number.
+pub fn session_number(path: &Path) -> Option<usize> {
+    let dir = sessions_dir().ok()?;
+    let parent = path.parent()?;
+    let in_dir = parent == dir.as_path()
+        || std::fs::canonicalize(parent).ok().as_deref()
+            == std::fs::canonicalize(&dir).ok().as_deref();
+    if !in_dir {
+        return None;
+    }
+    let name = path.file_name()?;
+    list_sessions_in(&dir)
+        .iter()
+        .position(|e| e.path.file_name() == Some(name))
+        .map(|i| i + 1)
+}
+
 /// Load all messages from a session file (for resume).
 pub fn load_messages(path: &Path) -> Result<Vec<Message>> {
     let text = std::fs::read_to_string(path)
@@ -132,6 +318,194 @@ pub fn load_messages(path: &Path) -> Result<Vec<Message>> {
 mod tests {
     use super::*;
     use crate::types::Role;
+
+    fn fixture_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oah-sess-list-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Write a session file with the given events and a pinned
+    /// mtime (seconds after the epoch), so list ordering is
+    /// deterministic without sleeps.
+    fn write_fixture(
+        dir: &Path,
+        name: &str,
+        events: &[SessionEvent],
+        mtime_secs: u64,
+    ) -> PathBuf {
+        let path = dir.join(name);
+        let mut w = SessionWriter::create(&path).unwrap();
+        for e in events {
+            w.write_event(e).unwrap();
+        }
+        drop(w);
+        let f = std::fs::File::open(&path).unwrap();
+        f.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs),
+        )
+        .unwrap();
+        path
+    }
+
+    fn msg(message: Message) -> SessionEvent {
+        SessionEvent::Message { message }
+    }
+
+    #[test]
+    fn list_sessions_orders_newest_first_with_counts_and_snippets() {
+        let dir = fixture_dir("order");
+        let older = write_fixture(
+            &dir,
+            "older.jsonl",
+            &[
+                msg(Message::user_text("fix the flaky test\nplease")),
+                msg(Message::assistant_text("on it")),
+            ],
+            1_000,
+        );
+        // A rewind mid-file: the count is what a resume replays
+        // (3 messages, truncate to 1, then 1 more = 2).
+        let middle = write_fixture(
+            &dir,
+            "middle.jsonl",
+            &[
+                msg(Message::user_text("one")),
+                msg(Message::assistant_text("two")),
+                msg(Message::user_text("three")),
+                SessionEvent::Rewind {
+                    checkpoint_id: "cp-1".into(),
+                    keep_messages: 1,
+                },
+                msg(Message::user_text("four")),
+            ],
+            2_000,
+        );
+        let newest = write_fixture(
+            &dir,
+            "newest.jsonl",
+            &[msg(Message::user_text("newest task"))],
+            3_000,
+        );
+        // Non-session files in the dir are ignored.
+        std::fs::write(dir.join("notes.txt"), "not a session").unwrap();
+
+        let entries = list_sessions_in(&dir);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, newest);
+        assert_eq!(entries[1].path, middle);
+        assert_eq!(entries[2].path, older);
+        assert_eq!(entries[0].message_count, Some(1));
+        assert_eq!(entries[1].message_count, Some(2));
+        assert_eq!(entries[2].message_count, Some(2));
+        assert_eq!(
+            entries[2].first_user_snippet.as_deref(),
+            Some("fix the flaky test please"),
+            "snippet is the first user message, collapsed to one line"
+        );
+        assert_eq!(entries[1].first_user_snippet.as_deref(), Some("one"));
+        // Numbers resolve through the same list, 1-based.
+        assert_eq!(resolve_session_number_in(&dir, 1).unwrap(), newest);
+        assert_eq!(resolve_session_number_in(&dir, 3).unwrap(), older);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_sessions_missing_dir_is_empty_not_an_error() {
+        let dir = fixture_dir("missing").join("does-not-exist");
+        assert!(list_sessions_in(&dir).is_empty());
+        let err = resolve_session_number_in(&dir, 1).unwrap_err();
+        assert!(err.to_string().contains("no sessions yet"), "err: {err}");
+    }
+
+    #[test]
+    fn list_sessions_marks_corrupt_files_with_unknown_count() {
+        let dir = fixture_dir("corrupt");
+        // Damage after a valid first message: the file is
+        // listed, the count is unknown, the snippet survives.
+        let broken = dir.join("broken.jsonl");
+        std::fs::write(
+            &broken,
+            format!(
+                "{}\nthis is not json\n{}\n",
+                serde_json::to_string(&msg(Message::user_text("before the damage"))).unwrap(),
+                serde_json::to_string(&msg(Message::user_text("after"))).unwrap(),
+            ),
+        )
+        .unwrap();
+        // Pure garbage: no count, no snippet — still listed.
+        std::fs::write(dir.join("garbage.jsonl"), "nonsense\n").unwrap();
+
+        let entries = list_sessions_in(&dir);
+        assert_eq!(entries.len(), 2, "corrupt files are listed, not dropped");
+        let broken_entry = entries
+            .iter()
+            .find(|e| e.path == broken)
+            .expect("broken session listed");
+        assert_eq!(broken_entry.message_count, None);
+        assert_eq!(
+            broken_entry.first_user_snippet.as_deref(),
+            Some("before the damage")
+        );
+        let garbage_entry = entries
+            .iter()
+            .find(|e| e.path.ends_with("garbage.jsonl"))
+            .expect("garbage session listed");
+        assert_eq!(garbage_entry.message_count, None);
+        assert_eq!(garbage_entry.first_user_snippet, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolve_session_number_names_the_valid_range() {
+        let dir = fixture_dir("range");
+        write_fixture(&dir, "a.jsonl", &[msg(Message::user_text("a"))], 1_000);
+        write_fixture(&dir, "b.jsonl", &[msg(Message::user_text("b"))], 2_000);
+        for bad in [0usize, 3] {
+            let err = resolve_session_number_in(&dir, bad).unwrap_err();
+            assert!(
+                err.to_string().contains("numbers 1..=2"),
+                "err for {bad}: {err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolve_resume_arg_number_and_passthrough() {
+        let dir = fixture_dir("resume-arg");
+        let first = write_fixture(&dir, "a.jsonl", &[msg(Message::user_text("a"))], 1_000);
+        write_fixture(&dir, "b.jsonl", &[msg(Message::user_text("b"))], 2_000);
+        // A bare number resolves through the list (1 = newest).
+        assert_eq!(
+            resolve_resume_arg_in(&dir, Path::new("2")).unwrap(),
+            first,
+            "session #2 is the older file"
+        );
+        // An out-of-range number is a clear error, not a panic.
+        let err = resolve_resume_arg_in(&dir, Path::new("9")).unwrap_err();
+        assert!(err.to_string().contains("numbers 1..=2"), "err: {err}");
+        // Non-numbers and paths pass through unchanged.
+        assert_eq!(
+            resolve_resume_arg_in(&dir, Path::new("hello")).unwrap(),
+            PathBuf::from("hello")
+        );
+        assert_eq!(
+            resolve_resume_arg_in(&dir, Path::new("no/such/file.jsonl")).unwrap(),
+            PathBuf::from("no/such/file.jsonl")
+        );
+        // An existing file wins over number resolution: a real
+        // file named "2" is returned as itself.
+        let scratch = fixture_dir("resume-arg-scratch");
+        let two = scratch.join("2");
+        std::fs::write(&two, "not even jsonl").unwrap();
+        assert_eq!(resolve_resume_arg_in(&dir, &two).unwrap(), two);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&scratch).ok();
+    }
 
     #[test]
     fn session_roundtrip() {

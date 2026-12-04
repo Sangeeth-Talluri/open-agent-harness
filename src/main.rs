@@ -141,6 +141,15 @@ enum Command {
         #[command(subcommand)]
         action: Option<ArtifactsAction>,
     },
+    /// Browse past chat sessions: `oah sessions` lists them
+    /// newest first, numbered from 1; `oah sessions resume <n>`
+    /// continues one in chat. (`oah chat --resume <n>` accepts
+    /// the same numbers; an existing session path always wins
+    /// over a number.)
+    Sessions {
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
+    },
     /// File checkpoints: list them, or rewind a session's files
     /// (and, in chat, its conversation) to a checkpoint taken
     /// before a run/turn's edits. Only changes made through the
@@ -264,6 +273,18 @@ enum ArtifactsAction {
     Show {
         /// Bundle id (a run's trace id), or a unique prefix of one.
         id: String,
+    },
+}
+
+/// Subcommands for `oah sessions`.
+#[derive(Subcommand)]
+enum SessionsAction {
+    /// List sessions, newest first (the default with no subcommand).
+    List,
+    /// Resume a session in chat by its number from `oah sessions`.
+    Resume {
+        /// Session number (1 = most recent).
+        number: usize,
     },
 }
 
@@ -419,7 +440,9 @@ struct RunArgs {
     /// Session file (default: a new file in the sessions directory).
     #[arg(long)]
     session: Option<PathBuf>,
-    /// Resume an existing session file (loads its messages).
+    /// Resume an existing session file (loads its messages),
+    /// or a session number from `oah sessions` (an existing
+    /// path always wins over a number).
     #[arg(long)]
     resume: Option<PathBuf>,
     /// Where to write the OpenAgentEval-format trace (default: traces dir).
@@ -1917,7 +1940,13 @@ fn cmd_route(task: &str) -> Result<i32> {
     Ok(0)
 }
 
-async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
+async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
+    // `--resume <n>`: a bare number names a session from the
+    // `oah sessions` list; an existing path always wins, and
+    // anything else passes through to the usual read error.
+    if let Some(resume) = &args.resume {
+        args.resume = Some(session::resolve_resume_arg(resume)?);
+    }
     let setup = setup(&args, interactive).await?;
     let mut agent = make_agent(&setup, &args);
     let session_path = match args.session.clone().or_else(|| args.resume.clone()) {
@@ -1996,6 +2025,11 @@ async fn cmd_run(args: RunArgs, interactive: bool) -> Result<i32> {
             eprintln!("[oah] plan mode ON (--plan) — /plan off resumes normal work");
         }
         eprintln!("[oah] /plan toggles plan mode; /rewind lists this session's file checkpoints");
+        if let Some(n) = session::session_number(&session_path) {
+            eprintln!(
+                "[oah] this is session #{n} — resume it later with: oah sessions resume {n}"
+            );
+        }
         // Agent teams: the chat focus. When set, plain lines go to
         // that agent as follow-ups instead of to the lead. Focus
         // is a chat-UI concept only — it changes no permissions.
@@ -7138,6 +7172,132 @@ fn cmd_artifacts(action: Option<ArtifactsAction>) -> Result<i32> {
     }
 }
 
+/// `oah sessions [list|resume <n>]`: browse the chat sessions
+/// in the sessions directory. The list is newest first,
+/// numbered from 1; the number is the handle `resume` (and
+/// `oah chat --resume <n>`) takes. Corrupt session files are
+/// listed with an unknown message count rather than dropped.
+fn cmd_sessions_list() -> Result<i32> {
+    let entries = session::list_sessions()?;
+    if entries.is_empty() {
+        println!("no sessions yet — start one with: oah chat");
+        return Ok(0);
+    }
+    let when = |e: &session::SessionEntry| {
+        let secs = e
+            .modified
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        open_agent_harness::artifacts::fmt_ts(secs)
+    };
+    let file_name = |e: &session::SessionEntry| {
+        e.path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
+    let u = ui::out();
+    if u.rich {
+        let rows: Vec<Vec<String>> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let count = match e.message_count {
+                    Some(n) => n.to_string(),
+                    None => u.paint(ui::Role::Danger, "?"),
+                };
+                let snippet = e
+                    .first_user_snippet
+                    .clone()
+                    .unwrap_or_else(|| {
+                        if e.message_count.is_none() {
+                            "(unreadable session file)".to_string()
+                        } else {
+                            "(no user message)".to_string()
+                        }
+                    });
+                vec![
+                    format!("#{}", i + 1),
+                    when(e),
+                    count,
+                    ui::truncate(&snippet, 44),
+                    file_name(e),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            u.table(&["#", "when", "messages", "first message", "file"], &rows)
+        );
+        println!("resume one with: oah sessions resume <n>  (or: oah chat --resume <n>)");
+    } else {
+        for (i, e) in entries.iter().enumerate() {
+            let count = match e.message_count {
+                Some(n) => n.to_string(),
+                None => "?".to_string(),
+            };
+            let snippet = e
+                .first_user_snippet
+                .clone()
+                .unwrap_or_else(|| {
+                    if e.message_count.is_none() {
+                        "(unreadable session file)".to_string()
+                    } else {
+                        "(no user message)".to_string()
+                    }
+                });
+            println!(
+                "{}  {}  {} msgs  {}  {}",
+                i + 1,
+                when(e),
+                count,
+                ui::truncate(&snippet, 60),
+                file_name(e)
+            );
+        }
+    }
+    Ok(0)
+}
+
+async fn cmd_sessions(action: Option<SessionsAction>) -> Result<i32> {
+    match action.unwrap_or(SessionsAction::List) {
+        SessionsAction::List => cmd_sessions_list(),
+        SessionsAction::Resume { number } => {
+            let path = session::resolve_session_number(number)?;
+            // A plain chat over the resolved file — the same
+            // resume path `oah chat --resume <file>` takes,
+            // resumed-count line included.
+            let args = RunArgs {
+                task: None,
+                provider: None,
+                model: None,
+                base_url: None,
+                spec: None,
+                require_spec: false,
+                max_steps: None,
+                budget_tokens: None,
+                budget_cost: None,
+                session: None,
+                resume: Some(path),
+                trace_out: None,
+                eval: false,
+                stream: false,
+                approve_all: false,
+                ask: false,
+                cwd: None,
+                script: None,
+                single_model: false,
+                sandbox: None,
+                scope: Vec::new(),
+                plan: false,
+                no_checkpoints: false,
+            };
+            cmd_run(args, true).await
+        }
+    }
+}
+
 fn cmd_graph(action: GraphAction) -> Result<i32> {
     let graph = Graph::open()?;
     match action {
@@ -8086,6 +8246,7 @@ async fn main() {
         Command::Memory { action } => cmd_memory(action),
         Command::Graph { action } => cmd_graph(action),
         Command::Artifacts { action } => cmd_artifacts(action),
+        Command::Sessions { action } => cmd_sessions(action).await,
         Command::Rewind {
             session,
             list,
