@@ -88,6 +88,7 @@ pub mod review;
 pub mod wizard;
 pub mod skills;
 pub mod spec;
+pub mod stats;
 pub mod surgical;
 pub mod team;
 pub mod tools;

@@ -141,6 +141,14 @@ enum Command {
         #[command(subcommand)]
         action: Option<ArtifactsAction>,
     },
+    /// Usage rollup over the outcomes ledger + traces: runs,
+    /// per-model success rates, tokens, and cost (unknown cost
+    /// counted apart, never as $0). See docs/ARTIFACTS.md.
+    Stats {
+        /// Window in days (default 30).
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+    },
     /// List providers, models, families, and auth status.
     Models {
         #[arg(long)]
@@ -6521,6 +6529,138 @@ fn cmd_ui_preview() -> Result<i32> {
     Ok(0)
 }
 
+/// `oah stats [--days N]`: the usage rollup. Run counts and
+/// strong-success rates come from the outcomes ledger; tokens
+/// and cost from the trace files; unknown cost is a count of
+/// its own, never folded into the dollar sum (stats.rs).
+fn cmd_stats(days: u32) -> Result<i32> {
+    use open_agent_harness::stats as st;
+    let outcomes_path = open_agent_harness::outcomes::default_outcomes_path()?;
+    let records = open_agent_harness::outcomes::load_records_at(&outcomes_path);
+    let traces_dir = st::default_traces_dir()?;
+    let facts = st::load_trace_facts(&traces_dir);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let report = st::aggregate(&records, &facts, days, now);
+    if report.is_empty() {
+        println!(
+            "no runs recorded yet in the last {days} days — stats read the outcomes ledger and trace files (try: oah run \"say hi\")"
+        );
+        return Ok(0);
+    }
+    let rate = |r: Option<f64>| {
+        r.map(|x| format!("{:.0}%", x * 100.0))
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let cost_note = |known: f64, unknown_runs: u32| {
+        if unknown_runs > 0 {
+            format!(
+                "{} (+ {} run{} with unknown cost)",
+                ui::human_cost(Some(known)),
+                unknown_runs,
+                if unknown_runs == 1 { "" } else { "s" }
+            )
+        } else {
+            ui::human_cost(Some(known))
+        }
+    };
+    let u = ui::out();
+    if u.rich {
+        let lines = u.kv(&[
+            ("runs".to_string(), report.total_runs.to_string()),
+            (
+                "tokens".to_string(),
+                format!(
+                    "{} in / {} out",
+                    ui::human_tokens(report.total_tokens_in),
+                    ui::human_tokens(report.total_tokens_out)
+                ),
+            ),
+            (
+                "cost".to_string(),
+                cost_note(report.total_known_cost, report.total_unknown_cost_runs),
+            ),
+        ]);
+        println!(
+            "{}",
+            u.panel(&format!("stats — last {} days", report.days), &lines, ui::Role::Accent)
+        );
+        let rows: Vec<Vec<String>> = report
+            .models
+            .iter()
+            .map(|m| {
+                vec![
+                    format!("{}/{}", m.provider, m.model),
+                    m.runs.to_string(),
+                    rate(m.success_rate()),
+                    format!(
+                        "{} / {}",
+                        ui::human_tokens(m.tokens_in),
+                        ui::human_tokens(m.tokens_out)
+                    ),
+                    cost_note(m.known_cost, m.unknown_cost_runs),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            u.table(&["model", "runs", "strong success", "tokens in/out", "cost"], &rows)
+        );
+        if !report.classes.is_empty() {
+            let rows: Vec<Vec<String>> = report
+                .classes
+                .iter()
+                .map(|c| {
+                    vec![
+                        c.class.clone(),
+                        c.runs.to_string(),
+                        rate(c.success_rate()),
+                    ]
+                })
+                .collect();
+            println!("{}", u.table(&["task class", "runs", "strong success"], &rows));
+        }
+    } else {
+        println!("stats — last {} days", report.days);
+        println!("runs: {}", report.total_runs);
+        println!(
+            "tokens: {} in / {} out",
+            report.total_tokens_in, report.total_tokens_out
+        );
+        println!(
+            "cost: {}",
+            cost_note(report.total_known_cost, report.total_unknown_cost_runs)
+        );
+        println!("\nby model:");
+        for m in &report.models {
+            println!(
+                "  {}/{} — {} runs, strong success {}, tokens {} in / {} out, cost {}",
+                m.provider,
+                m.model,
+                m.runs,
+                rate(m.success_rate()),
+                m.tokens_in,
+                m.tokens_out,
+                cost_note(m.known_cost, m.unknown_cost_runs)
+            );
+        }
+        if !report.classes.is_empty() {
+            println!("\nby task class:");
+            for c in &report.classes {
+                println!(
+                    "  {} — {} runs, strong success {}",
+                    c.class,
+                    c.runs,
+                    rate(c.success_rate())
+                );
+            }
+        }
+    }
+    Ok(0)
+}
+
 /// `oah artifacts [list|show <id>]`: the run artifact bundles.
 /// Listing reads each bundle's meta.json (never the reports);
 /// `show` prints the bundle's paths and — when piped — the
@@ -7547,6 +7687,7 @@ async fn main() {
         Command::Memory { action } => cmd_memory(action),
         Command::Graph { action } => cmd_graph(action),
         Command::Artifacts { action } => cmd_artifacts(action),
+        Command::Stats { days } => cmd_stats(days),
         Command::Models { provider } => cmd_models(provider).map(|_| 0),
         Command::Orchestrate(args) => cmd_orchestrate(args).await,
         Command::Init => cmd_init().map(|_| 0),
