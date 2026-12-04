@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+- **Artifacts, diagrams, stats** (see `docs/ARTIFACTS.md`):
+  every completed run now leaves an artifact bundle in the
+  data dir (`artifacts/<run-id>/`) — a self-contained
+  `report.html` (inline CSS, all run content HTML-escaped;
+  run content is untrusted) and `report.md` with the task,
+  model decisions with reasons, the step timeline, files
+  written, checks, critic/two-axis verdicts, the surgical
+  scope partition, tokens/cost (unknown stays "unknown"),
+  and the lessons the run produced. `oah artifacts` lists
+  bundles; `oah artifacts show <id>` prints one. Generation
+  is best-effort — a warning, never a run failure. Diagrams:
+  `oah graph export [--session <id>] --format mermaid|dot`
+  renders the Agent Graph with sanitized, capped labels;
+  `oah map show --mermaid` appends the plan map as Mermaid;
+  a new `diagram` agent tool sanity-checks and saves Mermaid
+  sources into the run's bundle. Stats: `oah stats
+  [--days N]` rolls up the outcomes ledger (runs, strong
+  success rates) and traces (tokens, cost — unknown-cost
+  runs counted apart, never as $0).
+- **CI + packaging**: a per-push CI workflow (build, test,
+  clippy with warnings as warnings; no fmt gate — the tree
+  is not fmt-clean yet), a multi-stage `Dockerfile`, and
+  `packaging/` drafts for Homebrew (formula with the
+  release's SHA256SUMS) and winget (manifest set), with the
+  remaining manual steps documented in
+  `packaging/README.md`.
+
 ## 0.3.2 — 2026-12-03
 
 - **Outcome-fed routing** (see `docs/ORCHESTRATOR.md`,

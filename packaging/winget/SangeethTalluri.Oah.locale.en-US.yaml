@@ -1,0 +1,22 @@
+# DRAFT — ready to submit to microsoft/winget-pkgs (see
+# packaging/README.md). Not yet submitted.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: SangeethTalluri.Oah
+PackageVersion: 0.3.2
+PackageLocale: en-US
+Publisher: Sangeeth Talluri
+PublisherUrl: https://github.com/Sangeeth-Talluri
+PackageName: OpenAgentHarness
+PackageUrl: https://github.com/Sangeeth-Talluri/open-agent-harness
+License: MIT
+LicenseUrl: https://github.com/Sangeeth-Talluri/open-agent-harness/blob/main/LICENSE
+ShortDescription: A model-agnostic agent harness with an Agent Graph, gates, and verifiable runs
+Description: OpenAgentHarness (oah) runs tasks against any major LLM provider behind human-only gates, records every run in a queryable Agent Graph, and leaves a self-contained HTML/Markdown artifact bundle for each completed run.
+Tags:
+  - ai
+  - agent
+  - cli
+  - developer-tools
+  - llm
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

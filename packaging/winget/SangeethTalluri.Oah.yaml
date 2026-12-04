@@ -1,0 +1,8 @@
+# DRAFT — ready to submit to microsoft/winget-pkgs (see
+# packaging/README.md). Not yet submitted.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.6.0.schema.json
+PackageIdentifier: SangeethTalluri.Oah
+PackageVersion: 0.3.2
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

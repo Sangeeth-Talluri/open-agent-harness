@@ -105,6 +105,29 @@ output stays plain and parseable. From `oah ui preview` and
 
 The full design language is in [docs/UI.md](docs/UI.md).
 
+## Artifacts, diagrams, stats
+
+Every completed run leaves something a human can open:
+
+- **Artifacts** — `oah artifacts` lists the bundle each run
+  leaves in the data dir; `oah artifacts show <id>` opens one:
+  a self-contained `report.html` (no external assets, all run
+  content escaped) and `report.md` with the task, the router's
+  model decisions and their reasons, the step timeline, checks,
+  review verdicts, tokens and cost (unknown stays "unknown"),
+  and the lessons the run produced.
+- **Diagrams** — `oah graph export --format mermaid|dot`
+  renders the Agent Graph (GitHub renders Mermaid natively);
+  `oah map show --mermaid` draws the plan map; agents can save
+  their own diagrams with the `diagram` tool, and each bundle's
+  Markdown embeds the run graph as a Mermaid block.
+- **Stats** — `oah stats [--days N]` rolls up the outcomes
+  ledger and traces: runs per model with strong-success rates,
+  tokens, and cost with unknown-cost runs counted honestly
+  apart.
+
+Details: [docs/ARTIFACTS.md](docs/ARTIFACTS.md).
+
 ## Documentation
 
 | Doc | What it covers |
@@ -113,6 +136,7 @@ The full design language is in [docs/UI.md](docs/UI.md).
 | [docs/DISCOVERY.md](docs/DISCOVERY.md) | `oah discover`, imports and their safety rules, the lessons lifecycle |
 | [docs/SKILLS-AND-WORKFLOW.md](docs/SKILLS-AND-WORKFLOW.md) | The built-in skills and the workflow adaptations behind them |
 | [docs/UI.md](docs/UI.md) | The CLI design language and the plain-when-piped contract |
+| [docs/ARTIFACTS.md](docs/ARTIFACTS.md) | Run artifact bundles, Mermaid/dot graph export, the diagram tool, `oah stats` |
 | [docs/AUTH.md](docs/AUTH.md) | Provider auth: API keys, OAuth flows, AWS chain, ADC |
 | [docs/GAPS.md](docs/GAPS.md) | The field's missing safety practices, mapped to the features that close them |
 | [docs/LANDSCAPE.md](docs/LANDSCAPE.md) | The survey of harnesses and factories behind the design |
@@ -159,6 +183,19 @@ git clone https://github.com/Sangeeth-Talluri/open-agent-harness
 cd open-agent-harness
 cargo build --release          # binary lands in target/release/oah
 ```
+
+**With Docker:**
+
+```bash
+docker build -t oah .
+docker run --rm -it -v "$PWD:/work" -w /work \
+  -e ANTHROPIC_API_KEY oah run "fix the failing test"
+```
+
+State (sessions, traces, artifacts, the Agent Graph) lives in
+`/home/oah/.local/share/oah` in the container — mount a volume
+there to keep it. Package-manager drafts (Homebrew formula,
+winget manifests) live in [packaging/](packaging/README.md).
 
 **Supported platforms:** every release ships prebuilt binaries for
 **Linux x86_64, macOS (Apple Silicon and Intel), and Windows x86_64**,

@@ -1,0 +1,20 @@
+# DRAFT — ready to submit to microsoft/winget-pkgs (see
+# packaging/README.md). Not yet submitted.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: SangeethTalluri.Oah
+PackageVersion: 0.3.2
+ReleaseDate: 2026-12-03
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      # The release zip wraps the binary in its version folder.
+      - RelativeFilePath: oah-0.3.2-x86_64-pc-windows-msvc\oah.exe
+        PortableCommandAlias: oah
+    InstallerUrl: https://github.com/Sangeeth-Talluri/open-agent-harness/releases/download/v0.3.2/oah-0.3.2-x86_64-pc-windows-msvc.zip
+    # From the v0.3.2 release's SHA256SUMS (the same hash
+    # install.ps1 verifies).
+    InstallerSha256: 8C96D4B3C875034E380C531F76F242A8AFD389C45E17F833A2CD8E1C1AFEF441
+ManifestType: installer
+ManifestVersion: 1.6.0
