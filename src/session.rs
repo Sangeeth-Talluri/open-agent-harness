@@ -588,7 +588,7 @@ mod tests {
             reason: "phrase: cannot prompt during non-interactive".into(),
             detail: "Reauthentication failed".into(),
         };
-        let mut w = SessionWriter::create(&path).unwrap();
+        let w = SessionWriter::create(&path).unwrap();
         // No wait recorded: nothing pending.
         drop(w);
         assert!(pending_human_wait(&path).is_none());
