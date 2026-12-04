@@ -273,6 +273,8 @@ mod tests {
             eval_passed: None,
             provider_error_switch: false,
             stop_reason: "completed".to_string(),
+            blocked_command: None,
+            human_action: None,
         }
     }
 

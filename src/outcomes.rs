@@ -76,8 +76,17 @@ pub struct OutcomeRecord {
     /// provider errors.
     pub provider_error_switch: bool,
     /// The trace's final status, in words ("completed", "failed",
-    /// "incomplete", ...).
+    /// "incomplete", ...). A run paused on a human action reads
+    /// `"waiting_human"` here — its own status, never a failure.
     pub stop_reason: String,
+    /// For a `waiting_human` run: the blocked command and the
+    /// human action that unblocks it, from the trace's
+    /// `human_wait` meta. `None` for every other run (and absent
+    /// from the JSON, so old ledgers and new ones mix cleanly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_action: Option<String>,
 }
 
 impl OutcomeRecord {
@@ -194,6 +203,20 @@ pub fn records_from_trace(trace: &Trace, eval: Option<&EvalVerdict>) -> Vec<Outc
         })
         .unwrap_or(false);
 
+    // A paused run's block (humanwait.rs): the trace meta the
+    // agent loop set when it stopped as waiting_human.
+    let (blocked_command, human_action) = match trace.meta.get("human_wait") {
+        Some(hw) => (
+            hw.get("command")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            hw.get("instructions")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        ),
+        None => (None, None),
+    };
+
     vec![OutcomeRecord {
         ts: trace.started_at,
         provider,
@@ -206,6 +229,8 @@ pub fn records_from_trace(trace: &Trace, eval: Option<&EvalVerdict>) -> Vec<Outc
         eval_passed,
         provider_error_switch,
         stop_reason: trace.status.clone(),
+        blocked_command,
+        human_action,
     }]
 }
 
@@ -467,6 +492,8 @@ mod tests {
             eval_passed,
             provider_error_switch: false,
             stop_reason: "completed".to_string(),
+            blocked_command: None,
+            human_action: None,
         }
     }
 
@@ -648,6 +675,38 @@ mod tests {
         // No decision recorded: unrouted.
         assert_eq!(r.task_class, "unrouted");
         assert!(r.is_weak());
+    }
+
+    #[test]
+    fn extraction_waiting_human_carries_the_block() {
+        // A run paused on a human action: its own stop_reason,
+        // not completed, no evaluative signal (weak evidence —
+        // a pause is neither a success nor a failure), and the
+        // blocked command + human action ride along.
+        let mut b = TraceBuilder::new("task-wait", "claude-sonnet-4-5");
+        b.trace.meta["provider"] = json!("anthropic");
+        b.trace.meta["human_wait"] = json!({
+            "tool": "bash",
+            "command": "gcloud alloydb instances list",
+            "instructions": "gcloud auth login",
+            "reason": "phrase: cannot prompt during non-interactive",
+            "detail": "Reauthentication failed",
+        });
+        let trace = b.finish("waiting_human", json!(""), false);
+        let r = &records_from_trace(&trace, None)[0];
+        assert_eq!(r.stop_reason, "waiting_human");
+        assert!(!r.completed);
+        assert!(r.is_weak(), "a pause is weak evidence, not a failure");
+        assert_eq!(r.blocked_command.as_deref(), Some("gcloud alloydb instances list"));
+        assert_eq!(r.human_action.as_deref(), Some("gcloud auth login"));
+        // The record round-trips through the ledger JSON, and a
+        // pre-feature ledger line (no wait fields) still parses.
+        let line = serde_json::to_string(r).unwrap();
+        let back: OutcomeRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, *r);
+        let old = r#"{"ts":1.0,"provider":"anthropic","model":"m","task_class":"unrouted","completed":true,"checks_passed":null,"checks_failed":null,"critic":null,"eval_passed":null,"provider_error_switch":false,"stop_reason":"completed"}"#;
+        let old_rec: OutcomeRecord = serde_json::from_str(old).unwrap();
+        assert!(old_rec.blocked_command.is_none() && old_rec.human_action.is_none());
     }
 
     #[test]

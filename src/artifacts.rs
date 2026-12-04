@@ -106,6 +106,10 @@ pub struct RunReport {
     pub final_output: String,
     pub lessons: Vec<String>,
     pub mermaid: String,
+    /// For a `waiting_human` run: (blocked command, human
+    /// action), from the trace's `human_wait` meta. The bundle
+    /// says what the pause needs, not just that it paused.
+    pub human_wait: Option<(String, String)>,
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -246,6 +250,12 @@ pub fn build_report(trace: &Trace, extras: &ArtifactExtras) -> RunReport {
         ),
     };
 
+    let human_wait = trace.meta.get("human_wait").and_then(|hw| {
+        let cmd = hw.get("command").and_then(|v| v.as_str())?;
+        let act = hw.get("instructions").and_then(|v| v.as_str())?;
+        Some((cmd.to_string(), act.to_string()))
+    });
+
     let (nodes, edges) = graph::extract_from_trace(trace);
     RunReport {
         trace_id: trace.trace_id.clone(),
@@ -274,6 +284,7 @@ pub fn build_report(trace: &Trace, extras: &ArtifactExtras) -> RunReport {
         final_output,
         lessons: extras.lessons.clone(),
         mermaid: diagrams::render_mermaid(&nodes, &edges),
+        human_wait,
     }
 }
 
@@ -369,6 +380,14 @@ pub fn render_html(r: &RunReport, diagram_files: &[String]) -> String {
         h.push_str(&format!("<tr><td>{k}</td><td>{v}</td></tr>"));
     }
     h.push_str("</table>\n");
+
+    if let Some((command, action)) = &r.human_wait {
+        h.push_str(&format!(
+            "<h2>Waiting on a human</h2><p>This run is paused, not failed. A step is blocked on an action only a human can take.</p><table class=\"meta\"><tr><td>blocked command</td><td><code>{}</code></td></tr><tr><td>human action</td><td><code>{}</code></td></tr></table>\n",
+            e(command),
+            e(action)
+        ));
+    }
 
     if !r.decisions.is_empty() {
         h.push_str("<h2>Model decisions</h2><table><tr><th>provider</th><th>model</th><th>class</th><th>source</th><th>reason</th></tr>");
@@ -526,6 +545,11 @@ pub fn render_markdown(r: &RunReport, diagram_files: &[String]) -> String {
             ));
         }
     }
+    if let Some((command, action)) = &r.human_wait {
+        m.push_str(&format!(
+            "\n## Waiting on a human\n\nThis run is paused, not failed. A step is blocked on an action only a human can take.\n\n- blocked command: `{command}`\n- human action: `{action}`\n- resume: `oah sessions resume <n>` (or `oah chat --resume <session file>`) — the blocked command is retried once the human has acted.\n"
+        ));
+    }
     if !r.final_output.is_empty() {
         m.push_str(&format!("\n## Result\n\n{}\n", r.final_output));
     }
@@ -617,6 +641,13 @@ pub struct BundleMeta {
     pub provider: String,
     pub model: String,
     pub status: String,
+    /// For a `waiting_human` bundle: the blocked command and the
+    /// human action that unblocks it. Absent otherwise (and
+    /// defaulted when reading older bundles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_action: Option<String>,
 }
 
 /// The artifacts root: `<data dir>/oah/artifacts`.
@@ -645,6 +676,8 @@ pub fn generate_at(root: &Path, trace: &Trace, extras: &ArtifactExtras) -> Resul
         provider: report.provider.clone(),
         model: report.model.clone(),
         status: report.status.clone(),
+        blocked_command: report.human_wait.as_ref().map(|(c, _)| c.clone()),
+        human_action: report.human_wait.as_ref().map(|(_, a)| a.clone()),
     };
     std::fs::write(dir.join("meta.json"), serde_json::to_string_pretty(&meta)?)?;
     Ok(dir)
@@ -681,6 +714,8 @@ pub fn list_bundles(root: &Path) -> Vec<(BundleMeta, PathBuf)> {
                 provider: String::new(),
                 model: String::new(),
                 status: String::new(),
+                blocked_command: None,
+                human_action: None,
             });
         out.push((meta, path));
     }

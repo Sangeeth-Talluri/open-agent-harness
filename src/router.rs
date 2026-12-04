@@ -1164,6 +1164,8 @@ mod tests {
             eval_passed,
             provider_error_switch,
             stop_reason: "completed".to_string(),
+            blocked_command: None,
+            human_action: None,
         }
     }
 
