@@ -632,9 +632,8 @@ pub struct Team {
     pub settings: TeamSettings,
     /// Depth of the lead agent; members run at `lead_depth + 1`.
     pub lead_depth: usize,
-    /// The run's working directory (the lead's tool root).
-    cwd: PathBuf,
-    /// The git repository root containing `cwd`, when worktree
+    /// The git repository root containing the run's working
+    /// directory, when worktree
     /// isolation is on and the run is inside a repository.
     repo_root: Option<PathBuf>,
     agents: Mutex<HashMap<String, AgentRecord>>,
@@ -747,7 +746,6 @@ impl Team {
             dir,
             settings,
             lead_depth,
-            cwd,
             repo_root,
             agents: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),

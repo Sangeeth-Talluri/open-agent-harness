@@ -1002,7 +1002,6 @@ async fn bedrock_streaming_assembles_tool_calls() {
 
 #[tokio::test]
 async fn responses_streaming_matches_non_streaming() {
-    use open_agent_harness::provider::Provider as _;
     let completed = json!({
         "id": "resp_1",
         "status": "completed",

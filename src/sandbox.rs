@@ -57,7 +57,15 @@ impl SandboxMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Backend {
+    // Each variant is constructed only on its own platform
+    // (Bubblewrap on Linux, Seatbelt on macOS) — plus, for
+    // Bubblewrap, in cross-platform tests. On every other
+    // platform the variant is legitimately never constructed,
+    // so the dead-code lint is silenced there only; on the
+    // native platform the lint stays live.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Bubblewrap(PathBuf),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Seatbelt(PathBuf),
 }
 
@@ -250,6 +258,10 @@ fn detect_backend() -> Option<Backend> {
     }
 }
 
+/// Resolve a binary on `PATH`. Only the Linux backend
+/// detection needs this (macOS uses the hardcoded
+/// `/usr/bin/sandbox-exec`), so it exists only on Linux.
+#[cfg(target_os = "linux")]
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {

@@ -780,7 +780,7 @@ mod tests {
 
     #[test]
     fn unknown_cost_stays_unknown() {
-        let mut b = TraceBuilder::new("t", "m");
+        let b = TraceBuilder::new("t", "m");
         let trace = b.finish("completed", json!("x"), true);
         let r = build_report(&trace, &ArtifactExtras::default());
         assert_eq!(r.cost_usd, None);

@@ -32,7 +32,7 @@ use open_agent_harness::session::{self, SessionWriter};
 use open_agent_harness::skills::{SkillCatalog, SkillTool};
 use open_agent_harness::spec;
 use open_agent_harness::tools::{
-    mcp::McpClient, AllowGate, Approval, ApprovalGate, DenyGate, ToolContext, ToolRegistry,
+    mcp::McpClient, AllowGate, Approval, ApprovalGate, DenyGate, ToolRegistry,
 };
 use open_agent_harness::types::{Message, Usage};
 use open_agent_harness::ui;
@@ -2355,7 +2355,7 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
                     continue;
                 };
                 let arg = line.strip_prefix("/rewind").unwrap_or("").trim().to_string();
-                let Ok(mut guard) = store.lock() else {
+                let Ok(guard) = store.lock() else {
                     eprintln!("[oah] rewind: checkpoint store is busy");
                     continue;
                 };
@@ -4085,7 +4085,9 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     let mut swarm_build: Option<SwarmBuild> = None;
     // The build trace, kept so the final artifact bundle (after
     // review + scope) can be regenerated from it at the end.
-    let mut build_trace_for_artifact: Option<Trace> = None;
+    // Assigned by whichever build path runs (swarm or single
+    // executor) — both branches assign it before any read.
+    let build_trace_for_artifact: Option<Trace>;
     // Surgical scope (the surgical-changes principle, mechanized): the build's diff
     // partitioned against the declared ownership (contract +
     // swarm tracks). Filled in by whichever build path runs.
@@ -7769,7 +7771,7 @@ async fn run_two_axis_review(
             model.clone(),
         )
     };
-    let mut standards_agent = mk_agent(
+    let standards_agent = mk_agent(
         "You are the Standards axis of a two-axis review, a fresh reviewer who did not write this code. Read-only tools only.",
     );
     let standards_prompt = rev::standards_prompt(&diff, &sources, build_text);
@@ -7784,7 +7786,7 @@ async fn run_two_axis_review(
     let spec_fut = async {
         match &contract_md {
             Some(md) => {
-                let mut spec_agent = mk_agent(
+                let spec_agent = mk_agent(
                     "You are the Spec axis of a two-axis review, a fresh reviewer who did not write this code. Read-only tools only.",
                 );
                 let prompt = rev::spec_prompt(&diff, md, build_text);
@@ -7938,7 +7940,7 @@ async fn cmd_diagnose(
         no_code_index: false,
     };
     let setup = setup(&run_args, false).await?;
-    let mut agent = make_agent(&setup, &run_args);
+    let agent = make_agent(&setup, &run_args);
     let mut events = PrintEvents::new();
     let outcome = agent
         .run(
