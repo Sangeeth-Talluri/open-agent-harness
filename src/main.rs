@@ -276,7 +276,13 @@ enum MapAction {
         text: Vec<String>,
     },
     /// Show a map (destination, generated decisions, frontier, fog).
-    Show { map: String },
+    Show {
+        map: String,
+        /// Also emit the map as a Mermaid flowchart (for pasting
+        /// into GitHub Markdown, where Mermaid renders natively).
+        #[arg(long)]
+        mermaid: bool,
+    },
     /// List all maps.
     List,
     /// Claim a frontier ticket for this session: `oah map claim <ticket-id>`.
@@ -328,6 +334,19 @@ enum GraphAction {
     Check,
     /// Summary: node/edge counts by type plus invariant status.
     Summary,
+    /// Export the graph as a diagram: Mermaid (default) or DOT.
+    /// With --session <trace-id>, only that run's subgraph.
+    Export {
+        /// Restrict the export to one run's subgraph (its trace id).
+        #[arg(long)]
+        session: Option<String>,
+        /// Output format: mermaid | dot.
+        #[arg(long, default_value = "mermaid")]
+        format: String,
+        /// Write to this file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -900,6 +919,14 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     match RememberTool::with_default_paths() {
         Ok(tool) => registry.register_external(Box::new(tool)),
         Err(e) => eprintln!("[oah] remember: tool unavailable, continuing without it: {e}"),
+    }
+
+    // The `diagram` tool (diagrams.rs): the agent's way to draw
+    // a Mermaid diagram that lands in the run's artifact bundle.
+    // Same registration path and gate review as `remember`.
+    match open_agent_harness::diagrams::DiagramTool::with_default_paths() {
+        Ok(tool) => registry.register_external(Box::new(tool)),
+        Err(e) => eprintln!("[oah] diagram: tool unavailable, continuing without it: {e}"),
     }
 
     // Project instructions: ./AGENTS.md, falling back to
@@ -5912,11 +5939,16 @@ fn cmd_map(action: MapAction) -> Result<i32> {
             let id = wmap::add_out_of_scope(&mut g, &map, &text.join(" "))?;
             println!("out-of-scope {id} added to map '{map}'");
         }
-        MapAction::Show { map } => {
+        MapAction::Show { map, mermaid } => {
             if ui::out().rich {
                 print_map_tree(&g, &map);
             } else {
                 print!("{}", wmap::render_map(&g, &map));
+            }
+            if mermaid {
+                println!("\n```mermaid");
+                print!("{}", open_agent_harness::diagrams::render_map_mermaid(&g, &map));
+                println!("```");
             }
         }
         MapAction::List => {
@@ -6419,6 +6451,40 @@ fn cmd_graph(action: GraphAction) -> Result<i32> {
         }
         GraphAction::Summary => {
             print_graph_summary(&graph);
+            Ok(0)
+        }
+        GraphAction::Export {
+            session,
+            format,
+            out,
+        } => {
+            use open_agent_harness::diagrams;
+            let (nodes, edges) = match &session {
+                Some(id) => {
+                    let (n, e) = diagrams::run_subgraph(&graph, id);
+                    if n.is_empty() {
+                        eprintln!("[oah] graph export: no run '{id}' in the graph");
+                        return Ok(1);
+                    }
+                    (n, e)
+                }
+                None => (graph.nodes().to_vec(), graph.edges().to_vec()),
+            };
+            let text = match format.as_str() {
+                "mermaid" => diagrams::render_mermaid(&nodes, &edges),
+                "dot" => diagrams::render_dot(&nodes, &edges),
+                other => {
+                    eprintln!("[oah] graph export: unknown format '{other}' (mermaid | dot)");
+                    return Ok(2);
+                }
+            };
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, text)?;
+                    println!("graph diagram written: {}", path.display());
+                }
+                None => print!("{text}"),
+            }
             Ok(0)
         }
         GraphAction::Check => {

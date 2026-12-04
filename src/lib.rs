@@ -80,6 +80,7 @@ pub mod providers;
 pub mod router;
 pub mod session;
 pub mod diagnose;
+pub mod diagrams;
 pub mod grill;
 pub mod map;
 pub mod review;
