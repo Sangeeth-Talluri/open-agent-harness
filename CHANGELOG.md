@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-04
 
 - **Human waits.** A bash step blocked on an out-of-band human
   action — the classic case is an interactive sign-in wall
