@@ -223,6 +223,12 @@ pub enum LoopStop {
     /// A cycle was denied one or more human-only actions and
     /// the check still fails: the fix needs a human at the gate.
     HumanOnly(Vec<String>),
+    /// A cycle paused on an out-of-band human action (an
+    /// interactive sign-in — see `humanwait.rs`): the run ended
+    /// `waiting_human`, so there is nothing for the check to
+    /// judge and no next cycle can get past the wall. The loop
+    /// stops; the session carries the pending wait for a resume.
+    WaitingHuman(crate::humanwait::HumanBlock),
     /// A cycle's run itself errored (e.g. provider failure).
     CycleError(String),
     /// A pre-flight requirement failed before cycle 1 (the
@@ -247,6 +253,10 @@ impl LoopStop {
                 "fix prepared, blocked on a human-only action: {}",
                 actions.join("; ")
             ),
+            LoopStop::WaitingHuman(block) => format!(
+                "cycle paused — waiting on a human: {} (blocked command: {}); do it in your terminal, then resume the loop session to retry the step",
+                block.instructions, block.command
+            ),
             LoopStop::CycleError(why) => format!("cycle errored: {why}"),
             LoopStop::Preflight(why) => why.clone(),
         }
@@ -268,6 +278,9 @@ pub struct CycleRecord {
     pub check_passed: Option<bool>,
     /// Human-only subjects the gate denied during this cycle.
     pub human_only_blocks: Vec<String>,
+    /// For a cycle that paused on a human action: the human
+    /// instructions (e.g. `gcloud auth login`).
+    pub waiting_human: Option<String>,
 }
 
 /// Render the end-of-loop summary: cycles run with per-cycle
@@ -298,6 +311,11 @@ pub fn render_summary(
             out.push_str(&format!(
                 "[oah]     human-only denied: {}\n",
                 c.human_only_blocks.join("; ")
+            ));
+        }
+        if let Some(action) = &c.waiting_human {
+            out.push_str(&format!(
+                "[oah]     waiting on a human: {action}\n"
             ));
         }
     }
@@ -438,5 +456,23 @@ mod tests {
             ho.reason(),
             "fix prepared, blocked on a human-only action: bash: git push origin main"
         );
+    }
+
+    #[test]
+    fn waiting_human_stop_names_the_action_and_the_resume() {
+        let block = crate::humanwait::HumanBlock {
+            tool: "bash".to_string(),
+            command: "gcloud alloydb instances list".to_string(),
+            input: serde_json::json!({"command": "gcloud alloydb instances list"}),
+            instructions: "gcloud auth login".to_string(),
+            reason: "phrase: cannot prompt during non-interactive".to_string(),
+            detail: "Reauthentication failed".to_string(),
+        };
+        let stop = LoopStop::WaitingHuman(block);
+        assert!(!stop.success());
+        let reason = stop.reason();
+        assert!(reason.contains("waiting on a human"), "{reason}");
+        assert!(reason.contains("gcloud auth login"), "{reason}");
+        assert!(reason.contains("resume the loop session"), "{reason}");
     }
 }

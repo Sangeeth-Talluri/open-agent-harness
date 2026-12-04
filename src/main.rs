@@ -16,6 +16,10 @@ use open_agent_harness::agent::{
 use open_agent_harness::eval::{eval_span, EvalRunner};
 use open_agent_harness::graph::{extract_from_trace, Edge, EdgeType, Graph, Node, NodeType};
 use open_agent_harness::discover;
+use open_agent_harness::humanwait::{
+    HumanBlock, HumanWaitPrompter, WaitDecision, MAX_WAIT_ATTEMPTS,
+};
+use open_agent_harness::session::SessionEvent;
 use open_agent_harness::lessons::LessonStore;
 use open_agent_harness::memory::{MemoryRecord, MemoryStore, RememberTool};
 use open_agent_harness::orchestrator::{
@@ -746,6 +750,213 @@ impl ApprovalGate for PromptGate {
                 }
             }
             Err(_) => Approval::Deny,
+        }
+    }
+}
+
+// ---------------- human waits ----------------
+
+/// The chat front end's human-wait prompter (see humanwait.rs):
+/// renders the wait panel on stderr and reads the human's
+/// decision from stdin. The harness never runs the human's
+/// action itself — this only asks, waits, and reports the
+/// answer back to the loop, which retries the work command.
+struct TerminalWaitPrompter;
+
+impl TerminalWaitPrompter {
+    /// The panel body lines for one wait (shared by the
+    /// interactive prompter and the headless "pending wait"
+    /// notice, so both surfaces say the same thing).
+    fn panel_lines(block: &HumanBlock, attempt: u32) -> Vec<String> {
+        let mut lines = vec![
+            "A step is blocked on something only you can do.".to_string(),
+            String::new(),
+            "Blocked command:".to_string(),
+            format!("  {}", block.command),
+            String::new(),
+            "Do this in your own terminal:".to_string(),
+            format!("  {}", block.instructions),
+            String::new(),
+            "The harness will not run it for you, and it never sees your password or tokens.".to_string(),
+        ];
+        if attempt > 1 {
+            lines.push(format!(
+                "(attempt {attempt} of {MAX_WAIT_ATTEMPTS} — the step is still blocked)"
+            ));
+        }
+        if !block.detail.is_empty() {
+            lines.push(String::new());
+            lines.push("The command said:".to_string());
+            for l in block.detail.lines() {
+                lines.push(format!("  {l}"));
+            }
+        }
+        lines
+    }
+
+    fn render_panel(block: &HumanBlock, attempt: u32) {
+        let u = ui::err();
+        let lines = Self::panel_lines(block, attempt);
+        if u.rich {
+            let body: Vec<String> = lines
+                .iter()
+                .flat_map(|l| {
+                    if l.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        ui::wrap(l, u.width.saturating_sub(6))
+                    }
+                })
+                .collect();
+            eprintln!("\n{}", u.panel("waiting on you", &body, ui::Role::Warn));
+        } else {
+            eprintln!("\n[oah] WAITING ON YOU");
+            for l in &lines {
+                eprintln!("[oah] {l}");
+            }
+        }
+    }
+}
+
+impl HumanWaitPrompter for TerminalWaitPrompter {
+    fn wait_for_human(&self, block: &HumanBlock, attempt: u32) -> WaitDecision {
+        Self::render_panel(block, attempt);
+        loop {
+            eprint!("[oah] press Enter when done — or type 'skip' to continue without it, 'abort' to end: ");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            match lock.read_line(&mut line) {
+                // EOF: the human is gone. Never fake a "done" —
+                // aborting ends the run cleanly, and the wait
+                // stays on record.
+                Ok(0) | Err(_) => return WaitDecision::Abort,
+                Ok(_) => match line.trim().to_ascii_lowercase().as_str() {
+                    "" | "done" | "y" | "yes" => return WaitDecision::Done,
+                    "skip" => return WaitDecision::Skip,
+                    "abort" | "quit" | "exit" => return WaitDecision::Abort,
+                    _ => {
+                        eprintln!("[oah] please answer: Enter/done, skip, or abort");
+                        continue;
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Resolve a resumed session's pending human wait before the
+/// run starts (see humanwait.rs): show the pending action, and
+/// on "done" retry the blocked step through the registry, then
+/// hand the run a message that tells the model what happened.
+/// Returns `Some(exit_code)` when the caller should stop here
+/// (no human present, the human aborted, or the step is still
+/// blocked past the attempt cap); `None` to continue the run
+/// with the resolution message appended to `messages`.
+async fn resolve_pending_wait(
+    block: &HumanBlock,
+    interactive: bool,
+    agent: &Agent,
+    writer: &mut SessionWriter,
+    messages: &mut Vec<Message>,
+) -> Option<i32> {
+    use std::io::IsTerminal;
+    if !interactive && !std::io::stdin().is_terminal() {
+        // Nobody to ask: say what the session is waiting on and
+        // leave the wait pending — never hang, never fake it.
+        TerminalWaitPrompter::render_panel(block, 1);
+        eprintln!(
+            "[oah] this session is paused on the action above (status: waiting_human). Resume it from a terminal to complete the step: oah chat --resume <session file>"
+        );
+        return Some(2);
+    }
+    let prompter = TerminalWaitPrompter;
+    let mut block = block.clone();
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match prompter.wait_for_human(&block, attempt) {
+            WaitDecision::Done => {
+                eprintln!("[oah] human wait: done — retrying the blocked command");
+                let retry = agent
+                    .tools
+                    .execute(&agent.tool_ctx, "bash", &block.input)
+                    .await;
+                if retry.is_error {
+                    if let Some(block2) =
+                        open_agent_harness::humanwait::classify_human_block(
+                            "bash",
+                            &block.input,
+                            &retry.content,
+                        )
+                    {
+                        if attempt >= MAX_WAIT_ATTEMPTS {
+                            // Still walled past the cap: record
+                            // the fresh block as the pending wait
+                            // and stop here.
+                            let _ = writer.write_event(&SessionEvent::HumanWait {
+                                block: block2.clone(),
+                            });
+                            eprintln!(
+                                "[oah] still blocked after {attempt} attempt(s): {} — the session stays paused (waiting_human); fix the sign-in and resume again",
+                                block2.instructions
+                            );
+                            return Some(2);
+                        }
+                        let _ = writer.write_event(&SessionEvent::HumanWait {
+                            block: block2.clone(),
+                        });
+                        block = block2;
+                        continue;
+                    }
+                }
+                let _ = writer.write_event(&SessionEvent::HumanWaitResolved {
+                    resolution: "done".to_string(),
+                });
+                let msg = Message::user_text(format!(
+                    "[human wait resolved] The human completed the out-of-band step: {instructions}. The blocked command was retried automatically just now and produced:\n{output}\nContinue the original task from here.",
+                    instructions = block.instructions,
+                    output = retry.content,
+                ));
+                let _ = writer.write_event(&SessionEvent::Message {
+                    message: msg.clone(),
+                });
+                messages.push(msg);
+                eprintln!("[oah] human wait resolved: the blocked step has been retried");
+                return None;
+            }
+            WaitDecision::Skip => {
+                let _ = writer.write_event(&SessionEvent::HumanWaitResolved {
+                    resolution: "skipped".to_string(),
+                });
+                let msg = Message::user_text(format!(
+                    "[human wait resolved] The blocked step ({command}) needed a human action ({instructions}) and the human chose to skip it. Continue without that step; do not retry it and do not work around it.",
+                    command = block.command,
+                    instructions = block.instructions,
+                ));
+                let _ = writer.write_event(&SessionEvent::Message {
+                    message: msg.clone(),
+                });
+                messages.push(msg);
+                eprintln!("[oah] human wait resolved: step skipped by the human");
+                return None;
+            }
+            WaitDecision::Abort => {
+                let _ = writer.write_event(&SessionEvent::HumanWaitResolved {
+                    resolution: "aborted".to_string(),
+                });
+                let note = Message::user_text(format!(
+                    "[human wait resolved] The human declined to perform the out-of-band step ({instructions}) for the blocked command ({command}) and ended the session here.",
+                    instructions = block.instructions,
+                    command = block.command,
+                ));
+                let _ = writer.write_event(&SessionEvent::Message { message: note });
+                eprintln!(
+                    "[oah] human wait: ended by the human — the step was not retried"
+                );
+                return Some(0);
+            }
         }
     }
 }
@@ -1506,6 +1717,14 @@ fn print_outcome(
     if let open_agent_harness::agent::AgentStop::ProviderError(detail) = &outcome.stop {
         eprintln!("[oah] provider error: {detail}");
     }
+    // A waiting_human stop must say WHAT the human should do —
+    // the pause is only useful if the action is right there.
+    if let Some(block) = &outcome.human_wait {
+        eprintln!(
+            "[oah] waiting on a human: {} (blocked command: {})",
+            block.instructions, block.command
+        );
+    }
     // Token economics: the spent-vs-budget line at the end of every run.
     eprintln!(
         "[oah] spend: {}",
@@ -1573,6 +1792,14 @@ fn print_outcome_styled(
             "stop".to_string(),
             u.chip(&outcome.stop.as_str().replace('_', " "), stop_role),
         ),
+    ];
+    if let Some(block) = &outcome.human_wait {
+        rows.push((
+            "waiting on".to_string(),
+            format!("{} (blocked: {})", block.instructions, block.command),
+        ));
+    }
+    rows.extend([
         ("steps".to_string(), format!("{}", outcome.steps)),
         (
             "tokens".to_string(),
@@ -1587,7 +1814,7 @@ fn print_outcome_styled(
             "cost".to_string(),
             ui::human_cost(outcome.cost_usd),
         ),
-    ];
+    ]);
     if let Some(d) = elapsed {
         rows.push(("duration".to_string(), ui::human_duration(d)));
     }
@@ -2047,6 +2274,14 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
     }
     let setup = setup(&args, interactive).await?;
     let mut agent = make_agent(&setup, &args);
+    // Human waits: chat is the one front with a human at the
+    // terminal, so it is the one that gets a wait prompter.
+    // `oah run` deliberately does not — a blocked step pauses
+    // the run as waiting_human instead of hanging (see
+    // humanwait.rs).
+    if interactive {
+        agent.human_wait = Some(Arc::new(TerminalWaitPrompter));
+    }
     let session_path = match args.session.clone().or_else(|| args.resume.clone()) {
         Some(p) => p,
         None => session::default_session_path()?,
@@ -2095,6 +2330,18 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
     if let Some(resume) = &args.resume {
         messages = session::load_messages(resume)?;
         eprintln!("[oah] resumed {} messages from {}", messages.len(), resume.display());
+        // A session paused on a human action surfaces the
+        // pending wait before anything else runs: the human
+        // does their part, the blocked step is retried, and
+        // only then does the run continue.
+        if let Some(block) = session::pending_human_wait(resume) {
+            if let Some(code) =
+                resolve_pending_wait(&block, interactive, &agent, &mut writer, &mut messages)
+                    .await
+            {
+                return Ok(code);
+            }
+        }
     }
     if interactive {
         // chat REPL
@@ -2535,6 +2782,21 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
     std::fs::write(&tp, outcome.trace.to_json())?;
     print_outcome(&outcome, events.streamed, setup.agent_config.cost_budget_usd, Some(run_started.elapsed()));
     eprintln!("[oah] session: {}", session_path.display());
+    // A paused run says how to unpause it, right where the user
+    // is looking — the action, then the resume command.
+    if let Some(block) = &outcome.human_wait {
+        match session::session_number(&session_path) {
+            Some(n) => eprintln!(
+                "[oah] paused, not failed — after you run `{}` in your terminal, resume with: oah sessions resume {n}",
+                block.instructions
+            ),
+            None => eprintln!(
+                "[oah] paused, not failed — after you run `{}` in your terminal, resume with: oah chat --resume {}",
+                block.instructions,
+                session_path.display()
+            ),
+        }
+    }
     eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
     // Memory + knowledge graph: record this run, then append a memory
     // for the next run to recall. Best-effort (see the helper).
@@ -3028,11 +3290,33 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
             cost_usd: outcome.cost_usd,
             check_passed: None,
             human_only_blocks: outcome.human_only_blocks.clone(),
+            waiting_human: outcome
+                .human_wait
+                .as_ref()
+                .map(|b| b.instructions.clone()),
         };
         print_outcome(&outcome, events.streamed, cycle_setup.agent_config.cost_budget_usd, None);
         outcome.trace.meta["loop_id"] = json!(loop_id);
         outcome.trace.meta["loop_cycle"] = json!(cycle);
         outcome.trace.meta["loop_check"] = json!(check_desc);
+        // A cycle paused on a human action ends the loop: the
+        // check has nothing to judge (the work is not done, it
+        // is waiting), and no later cycle can pass the same
+        // wall. The cycle's records are written like any
+        // terminal cycle's, and the session keeps the pending
+        // wait for the resume.
+        if let Some(block) = outcome.human_wait.clone() {
+            let tp = loop_trace_path(&args, &loop_id, cycle)?;
+            std::fs::write(&tp, outcome.trace.to_json())?;
+            eprintln!("[oah] loop cycle {cycle} trace: {}", tp.display());
+            record_run_in_graph_and_memory(&outcome.trace, &session_path);
+            capture_lessons(&outcome.trace, None);
+            capture_outcome(&outcome.trace, None);
+            capture_artifact(&outcome.trace, None, Vec::new());
+            cycles.push(record);
+            stop = LoopStop::WaitingHuman(block);
+            break;
+        }
         // Run the check (harness-executed, in the working
         // directory — for --watch-pr it is `gh pr checks <n>`,
         // which is read-only).
@@ -4004,6 +4288,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
     print_outcome(&plan_outcome, events.streamed, setup.agent_config.cost_budget_usd, None);
     if plan_outcome.stop != open_agent_harness::agent::AgentStop::Completed {
         eprintln!("[oah orchestrate] plan phase did not complete (stop: {}); stopping before build", plan_outcome.stop.as_str());
+        note_human_wait("plan", &plan_outcome);
         return Ok(2);
     }
 
@@ -4274,6 +4559,7 @@ async fn cmd_orchestrate(args: OrchestrateArgs) -> Result<i32> {
                 }
             }
             eprintln!("[oah orchestrate] build phase did not complete (stop: {}); stopping before test", exec_outcome.stop.as_str());
+            note_human_wait("build", &exec_outcome);
             return Ok(2);
         }
         (
@@ -5397,6 +5683,18 @@ fn record_verify_in_graph_scoped(
 /// graph/memory recording: a ledger failure is a warning, never
 /// a run failure. Traces that name no provider (verify
 /// bookkeeping traces) record nothing.
+/// When a phase stopped as `waiting_human`, say what the human
+/// must do — the bare stop label alone would leave the pause
+/// unactionable (see humanwait.rs).
+fn note_human_wait(phase: &str, outcome: &open_agent_harness::agent::RunOutcome) {
+    if let Some(block) = &outcome.human_wait {
+        eprintln!(
+            "[oah orchestrate] {phase} phase is paused on a human action: {} (blocked command: {}) — do it in your terminal, then resume the phase session to retry the step",
+            block.instructions, block.command
+        );
+    }
+}
+
 fn capture_outcome(trace: &Trace, eval: Option<&open_agent_harness::eval::EvalVerdict>) {
     if let Err(e) = open_agent_harness::outcomes::record_trace(trace, eval) {
         eprintln!("[oah] warning: outcome capture failed: {e}");
