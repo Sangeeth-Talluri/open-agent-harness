@@ -29,6 +29,9 @@ use crate::economics::{
     SpendLedger, StepKind,
 };
 use crate::hooks::HookRunner;
+use crate::humanwait::{
+    classify_human_block, HumanBlock, HumanWaitPrompter, WaitDecision, MAX_WAIT_ATTEMPTS,
+};
 use crate::memory::{recall_for_task, MemoryStore};
 use crate::orchestrator::Checkpoint;
 use crate::provider::Provider;
@@ -187,6 +190,15 @@ pub enum AgentStop {
     /// at a step boundary because the lead, a teammate, or the user
     /// asked this agent to stop.
     Stopped,
+    /// Paused on a human action (see `humanwait.rs`): a step is
+    /// blocked on something only a human can do outside the
+    /// harness — an interactive sign-in — and no human was at
+    /// this terminal to do it (run / loop / orchestrate mode),
+    /// or the human's retries kept hitting the same block. NOT
+    /// a failure: the session records the blocked step, and a
+    /// resume retries it once the human has acted. Carries the
+    /// human instructions (what the human should run).
+    WaitingHuman(String),
 }
 
 impl AgentStop {
@@ -200,12 +212,17 @@ impl AgentStop {
             AgentStop::CriticBlocked(_) => "critic_blocked",
             AgentStop::ProviderError(_) => "provider_error",
             AgentStop::Stopped => "stopped",
+            AgentStop::WaitingHuman(_) => crate::humanwait::WAITING_HUMAN_STATUS,
         }
     }
     pub fn trace_status(&self) -> &'static str {
         match self {
             AgentStop::Completed => "completed",
             AgentStop::ProviderError(_) | AgentStop::CriticBlocked(_) => "failed",
+            // A paused run is its own trace status, never folded
+            // into "failed" or "incomplete": every downstream
+            // record (artifacts meta.json, outcomes) inherits it.
+            AgentStop::WaitingHuman(_) => crate::humanwait::WAITING_HUMAN_STATUS,
             _ => "incomplete",
         }
     }
@@ -217,7 +234,8 @@ impl AgentStop {
         match self {
             AgentStop::CircuitBreaker(s)
             | AgentStop::CriticBlocked(s)
-            | AgentStop::ProviderError(s) => Some(s),
+            | AgentStop::ProviderError(s)
+            | AgentStop::WaitingHuman(s) => Some(s),
             _ => None,
         }
     }
@@ -315,6 +333,13 @@ pub struct RunOutcome {
     /// this to stop instead of circling a gate only a human can
     /// open.
     pub human_only_blocks: Vec<String>,
+    /// The step this run is paused on, when it stopped with
+    /// `AgentStop::WaitingHuman`: the blocked command and the
+    /// human action that unblocks it. Callers (CLI, `oah loop`,
+    /// orchestrate) surface it so the pause is actionable, and
+    /// the session file carries the same block for the resume.
+    /// `None` for every other stop.
+    pub human_wait: Option<HumanBlock>,
 }
 
 /// Live events for front ends (CLI printing). All methods default to
@@ -452,6 +477,14 @@ pub struct Agent {
     /// live inbox. The lead has `team` but no link — that is also
     /// how the loop knows who may spawn.
     pub team_link: Option<TeamLink>,
+    /// The human-wait prompter (see `humanwait.rs`): consulted
+    /// when a step blocks on an out-of-band human action. Only
+    /// interactive fronts set it (chat). `None` — run, loop,
+    /// orchestrate, team members — means no human is at this
+    /// terminal, so a blocked step pauses the run as
+    /// `waiting_human` instead of hanging on a prompt nobody
+    /// will answer.
+    pub human_wait: Option<Arc<dyn HumanWaitPrompter>>,
 }
 
 /// A team member's identity + live inbox, carried by its `Agent`.
@@ -496,6 +529,7 @@ impl Agent {
             hooks: Arc::new(HookRunner::default()),
             team: None,
             team_link: None,
+            human_wait: None,
         }
     }
 
@@ -668,6 +702,12 @@ impl Agent {
         // Subjects the human-only gate denied, first-attempt order
         // (see RunOutcome::human_only_blocks).
         let mut human_only_blocks: Vec<String> = Vec::new();
+        // Human waits (see humanwait.rs): a step that ends the
+        // run paused (or aborted by the human) records its stop
+        // here, applied once the step's results are written —
+        // and the block itself, carried on the outcome.
+        let mut wait_stop: Option<AgentStop> = None;
+        let mut human_wait_block: Option<HumanBlock> = None;
         // Model routing state: the active provider/model start as
         // the decided ones (the router pick, or the configured ones
         // in manual mode) and change only on a recorded switch.
@@ -1104,7 +1144,25 @@ impl Agent {
                     )
                 } else {
                     let out = self.tools.execute(&self.tool_ctx, name, input).await;
-                    (out.content, out.is_error, None)
+                    // Human waits: a registry result that is
+                    // really a blocked-on-a-human step (an
+                    // interactive sign-in wall) is resolved here
+                    // — paused, prompted, retried, or skipped —
+                    // before the model ever sees it as a result.
+                    let (content, is_error) = self
+                        .resolve_human_block(
+                            name,
+                            input,
+                            out,
+                            &mut session,
+                            &mut builder,
+                            events,
+                            &mut warnings,
+                            &mut wait_stop,
+                            &mut human_wait_block,
+                        )
+                        .await;
+                    (content, is_error, None)
                 };
                 // Human-only denials are recorded structurally on
                 // the outcome (not just as tool-result text), so a
@@ -1180,6 +1238,15 @@ impl Agent {
                 let _ = w.write_event(&SessionEvent::Message { message: result_msg });
             }
 
+            // A human wait ends the run here: paused as
+            // waiting_human, or stopped by the human's abort.
+            // This is applied before — and wins over — the
+            // circuit breakers below: a pause is not a failure
+            // streak, and an abort is not an error.
+            if let Some(ws) = wait_stop.take() {
+                stop = ws;
+                break;
+            }
             if matches!(stop, AgentStop::CircuitBreaker(_)) {
                 break;
             }
@@ -1418,6 +1485,14 @@ impl Agent {
             builder.trace.meta["model_switches"] = json!(model_switch_events);
             builder.trace.meta["final_model"] = json!(active_model);
         }
+        // Human wait: the block lands in trace meta so every
+        // record derived from the trace — the outcomes ledger,
+        // the artifact bundle's meta.json — carries the blocked
+        // command and the human action next to the
+        // `waiting_human` status.
+        if let Some(block) = &human_wait_block {
+            builder.trace.meta["human_wait"] = block.to_json();
+        }
         debug_assert_eq!(ledger.totals().0, total_usage);
         debug_assert_eq!(ledger.spent_usd(), total_cost);
         // Lifecycle event: the run has finished. Emitted before the
@@ -1454,6 +1529,7 @@ impl Agent {
             model_decisions,
             messages,
             human_only_blocks,
+            human_wait: human_wait_block,
         })
     }
 
@@ -1487,6 +1563,182 @@ impl Agent {
         }
         builder.push(span);
         outcome
+    }
+
+    /// Human waits (see `humanwait.rs`): inspect one registry
+    /// tool result; when it is a step blocked on an out-of-band
+    /// human action, resolve the wait before the model sees the
+    /// result. Returns the (content, is_error) the model should
+    /// see. Three resolutions:
+    ///
+    /// - **No prompter** (run / loop / orchestrate / team
+    ///   member): the result becomes the PAUSED text and
+    ///   `wait_stop` is set to `WaitingHuman` — the caller ends
+    ///   the run once the step's results are written.
+    /// - **Prompter** (chat): the human is asked. Done → the
+    ///   original call is re-executed through the registry and
+    ///   its real output (prefixed with the retried note) is the
+    ///   result; a retry that hits the same block re-presents,
+    ///   up to [`MAX_WAIT_ATTEMPTS`], past which the run pauses
+    ///   as `WaitingHuman` like the headless case. Skip → the
+    ///   SKIPPED text, not an error. Abort → the STOPPED text
+    ///   and `wait_stop` = `Stopped`.
+    ///
+    /// Every wait is recorded as it happens: a `human_wait`
+    /// session event (the pending state a resume reads), a
+    /// `human_wait` lifecycle event in the trace, and a
+    /// resolution session event once the human answers. The
+    /// harness never runs the human's sign-in itself and never
+    /// handles credentials — it waits, then retries the work
+    /// command.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_human_block(
+        &self,
+        name: &str,
+        input: &Value,
+        out: ToolOutput,
+        session: &mut Option<&mut SessionWriter>,
+        builder: &mut TraceBuilder,
+        events: &mut dyn EventSink,
+        warnings: &mut Vec<String>,
+        wait_stop: &mut Option<AgentStop>,
+        wait_block: &mut Option<HumanBlock>,
+    ) -> (String, bool) {
+        if name != "bash" || !out.is_error || wait_stop.is_some() {
+            return (out.content, out.is_error);
+        }
+        let Some(mut block) = classify_human_block(name, input, &out.content) else {
+            return (out.content, out.is_error);
+        };
+        // Record the wait before anything else: even if the
+        // process dies at the panel, the session shows a pending
+        // wait, not a mysterious stop.
+        if let Some(w) = session.as_deref_mut() {
+            let _ = w.write_event(&SessionEvent::HumanWait {
+                block: block.clone(),
+            });
+        }
+        self.emit_event(
+            builder,
+            "human_wait",
+            json!({
+                "command": block.command,
+                "instructions": block.instructions,
+                "reason": block.reason,
+            }),
+            warnings,
+        );
+        events.notice(&format!(
+            "waiting on a human: {} (blocked: {})",
+            block.instructions, block.command
+        ));
+
+        let Some(prompter) = &self.human_wait else {
+            // No human at this terminal: pause the run. The
+            // model sees PAUSED, not a failure, and the stop is
+            // applied by the caller after the step's results.
+            *wait_block = Some(block.clone());
+            *wait_stop = Some(AgentStop::WaitingHuman(block.instructions.clone()));
+            return (crate::humanwait::paused_result(&block), true);
+        };
+
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match prompter.wait_for_human(&block, attempt) {
+                WaitDecision::Done => {
+                    events.notice("human wait: done — retrying the blocked command");
+                    let retry = self.tools.execute(&self.tool_ctx, name, input).await;
+                    if retry.is_error {
+                        if let Some(block2) = classify_human_block(name, input, &retry.content) {
+                            if attempt >= MAX_WAIT_ATTEMPTS {
+                                // The same wall, again and
+                                // again: pause the run rather
+                                // than ask forever. The fresh
+                                // block stays pending in the
+                                // session for the resume.
+                                if let Some(w) = session.as_deref_mut() {
+                                    let _ = w.write_event(&SessionEvent::HumanWait {
+                                        block: block2.clone(),
+                                    });
+                                }
+                                self.emit_event(
+                                    builder,
+                                    "human_wait",
+                                    json!({
+                                        "command": block2.command,
+                                        "instructions": block2.instructions,
+                                        "reason": block2.reason,
+                                        "attempt": attempt,
+                                    }),
+                                    warnings,
+                                );
+                                *wait_block = Some(block2.clone());
+                                *wait_stop =
+                                    Some(AgentStop::WaitingHuman(block2.instructions.clone()));
+                                return (
+                                    crate::humanwait::still_blocked_result(&block2, attempt),
+                                    true,
+                                );
+                            }
+                            // Re-present with the fresh block.
+                            block = block2;
+                            if let Some(w) = session.as_deref_mut() {
+                                let _ = w.write_event(&SessionEvent::HumanWait {
+                                    block: block.clone(),
+                                });
+                            }
+                            self.emit_event(
+                                builder,
+                                "human_wait",
+                                json!({
+                                    "command": block.command,
+                                    "instructions": block.instructions,
+                                    "reason": block.reason,
+                                    "attempt": attempt,
+                                }),
+                                warnings,
+                            );
+                            events.notice(&format!(
+                                "waiting on a human: still blocked — {}",
+                                block.instructions
+                            ));
+                            continue;
+                        }
+                    }
+                    if let Some(w) = session.as_deref_mut() {
+                        let _ = w.write_event(&SessionEvent::HumanWaitResolved {
+                            resolution: "done".to_string(),
+                        });
+                    }
+                    let content = format!(
+                        "{}\n{}",
+                        crate::humanwait::retried_note(&block),
+                        retry.content
+                    );
+                    return (content, retry.is_error);
+                }
+                WaitDecision::Skip => {
+                    if let Some(w) = session.as_deref_mut() {
+                        let _ = w.write_event(&SessionEvent::HumanWaitResolved {
+                            resolution: "skipped".to_string(),
+                        });
+                    }
+                    events.notice("human wait: skipped by the human — continuing without it");
+                    return (crate::humanwait::skipped_result(&block), false);
+                }
+                WaitDecision::Abort => {
+                    if let Some(w) = session.as_deref_mut() {
+                        let _ = w.write_event(&SessionEvent::HumanWaitResolved {
+                            resolution: "aborted".to_string(),
+                        });
+                    }
+                    events.notice("human wait: the human ended the run here");
+                    *wait_stop = Some(AgentStop::Stopped);
+                    return (crate::humanwait::aborted_result(&block), true);
+                }
+            }
+        }
     }
 
     /// Run one delegated child task through the same machinery as
@@ -1610,6 +1862,11 @@ impl Agent {
             // `build_member_agent`, a separate path.)
             team: None,
             team_link: None,
+            // A delegated child runs inside the parent's turn, in
+            // front of the same human: it inherits the wait
+            // prompter, so a subagent's blocked step pauses at
+            // the same panel instead of dying as an error.
+            human_wait: self.human_wait.clone(),
         };
         events.notice("subagent spawned");
         // Boxed: the subagent call makes `run` recursive.
@@ -1999,6 +2256,11 @@ impl Agent {
             hooks: self.hooks.clone(),
             team: Some(team.clone()),
             team_link: None,
+            // Team members run in the background, away from the
+            // terminal: no wait prompter. A member whose step
+            // blocks on a human action stops as waiting_human,
+            // where the lead (and the human) can see it.
+            human_wait: None,
         };
         // Three-pillars provisioning (access / knowledge / tools):
         // assembled once, at spawn, from the member exactly as

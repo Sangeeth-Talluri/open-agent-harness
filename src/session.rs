@@ -59,6 +59,23 @@ pub enum SessionEvent {
         checkpoint_id: String,
         keep_messages: usize,
     },
+    /// A step blocked on an out-of-band human action (an
+    /// interactive sign-in — see `humanwait.rs`). The block
+    /// carries the exact tool input, so a resume can retry the
+    /// step verbatim once the human has acted. A wait with no
+    /// later `HumanWaitResolved` is *pending*: resuming the
+    /// session surfaces it before anything else runs (see
+    /// [`pending_human_wait`]).
+    HumanWait {
+        block: crate::humanwait::HumanBlock,
+    },
+    /// The human answered a wait: `"done"` (the blocked step
+    /// was retried), `"skipped"` (the run continued without
+    /// it), or `"aborted"` (the human ended the run there).
+    /// Closes the most recent `HumanWait`.
+    HumanWaitResolved {
+        resolution: String,
+    },
 }
 
 pub struct SessionWriter {
@@ -292,6 +309,27 @@ pub fn session_number(path: &Path) -> Option<usize> {
         .iter()
         .position(|e| e.path.file_name() == Some(name))
         .map(|i| i + 1)
+}
+
+/// The pending human wait in a session file, if any: the most
+/// recent `HumanWait` block that no `HumanWaitResolved` closed.
+/// This is how a resume knows the session is paused on a human
+/// action (and exactly which step to retry) rather than merely
+/// unfinished. An unreadable file has no pending wait.
+pub fn pending_human_wait(path: &Path) -> Option<crate::humanwait::HumanBlock> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut pending = None;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<SessionEvent>(line) {
+            Ok(SessionEvent::HumanWait { block }) => pending = Some(block),
+            Ok(SessionEvent::HumanWaitResolved { .. }) => pending = None,
+            _ => {}
+        }
+    }
+    pending
 }
 
 /// Load all messages from a session file (for resume).
@@ -533,6 +571,54 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, Role::User);
         assert_eq!(msgs[1].text(), "hi");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pending_human_wait_tracks_unresolved_blocks() {
+        use crate::humanwait::HumanBlock;
+        let dir = std::env::temp_dir().join(format!("oah-sess-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let block = HumanBlock {
+            tool: "bash".into(),
+            command: "gcloud alloydb instances list".into(),
+            input: serde_json::json!({"command": "gcloud alloydb instances list"}),
+            instructions: "gcloud auth login".into(),
+            reason: "phrase: cannot prompt during non-interactive".into(),
+            detail: "Reauthentication failed".into(),
+        };
+        let mut w = SessionWriter::create(&path).unwrap();
+        // No wait recorded: nothing pending.
+        drop(w);
+        assert!(pending_human_wait(&path).is_none());
+        let mut w = SessionWriter::create(&path).unwrap();
+        w.write_event(&SessionEvent::HumanWait {
+            block: block.clone(),
+        })
+        .unwrap();
+        drop(w);
+        let pending = pending_human_wait(&path).expect("an unresolved wait is pending");
+        assert_eq!(pending, block);
+        // A resolution closes it.
+        let mut w = SessionWriter::create(&path).unwrap();
+        w.write_event(&SessionEvent::HumanWaitResolved {
+            resolution: "done".into(),
+        })
+        .unwrap();
+        drop(w);
+        assert!(pending_human_wait(&path).is_none());
+        // A later wait re-opens the pending state, with the
+        // LATEST block (a retry that hit the wall again).
+        let mut block2 = block.clone();
+        block2.detail = "still reauthentication failed".into();
+        let mut w = SessionWriter::create(&path).unwrap();
+        w.write_event(&SessionEvent::HumanWait {
+            block: block2.clone(),
+        })
+        .unwrap();
+        drop(w);
+        assert_eq!(pending_human_wait(&path), Some(block2));
         std::fs::remove_dir_all(&dir).ok();
     }
 
