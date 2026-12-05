@@ -46,6 +46,15 @@ pub struct Config {
     pub orchestrator: Option<OrchestratorSection>,
     pub verify: Option<VerifySection>,
     pub compaction: Option<CompactionSection>,
+    /// Prompt profile (`[prompt]`): `"standard"` (default) or
+    /// `"lean"` — see `lean.rs`.
+    pub prompt: Option<PromptSection>,
+    /// Tool surface (`[tools]`): `"all"` (default) or
+    /// `"bash-only"` — see `lean.rs`.
+    pub tools: Option<ToolsSection>,
+    /// Self-kept working context (`[context]`): the session
+    /// scratchpad — see `scratchpad.rs`.
+    pub context: Option<ContextSection>,
     pub sandbox: Option<SandboxSection>,
     /// Built-in code index (`[code]`): tree-sitter repo index
     /// refreshed automatically in Git repos, feeding the
@@ -249,6 +258,89 @@ impl SandboxSection {
                 )
             }
         })
+    }
+}
+
+/// Prompt profile (`[prompt]`).
+///
+/// ```toml
+/// [prompt]
+/// profile = "lean"   # "standard" (default) | "lean"
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PromptSection {
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// Tool surface (`[tools]`).
+///
+/// ```toml
+/// [tools]
+/// mode = "bash-only"   # "all" (default) | "bash-only"
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ToolsSection {
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+/// Self-kept working context (`[context]`).
+///
+/// ```toml
+/// [context]
+/// scratchpad = true   # default false
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextSection {
+    #[serde(default)]
+    pub scratchpad: Option<bool>,
+}
+
+impl Config {
+    /// The `[prompt]` profile, resolved fail-closed like the
+    /// compaction mode: an unknown value is a startup error, never
+    /// a silent standard run — a user who asked for the lean
+    /// prompt must learn they mistyped it.
+    pub fn prompt_profile(&self) -> Result<crate::lean::PromptProfile> {
+        let raw = self
+            .prompt
+            .as_ref()
+            .and_then(|p| p.profile.as_deref())
+            .map(|m| m.trim().to_ascii_lowercase());
+        match raw.as_deref() {
+            None | Some("standard") => Ok(crate::lean::PromptProfile::Standard),
+            Some("lean") => Ok(crate::lean::PromptProfile::Lean),
+            Some(other) => Err(anyhow::anyhow!(
+                "[prompt] profile '{other}' is not supported — use \"standard\" (default) or \"lean\""
+            )),
+        }
+    }
+
+    /// Whether `[tools] mode = "bash-only"` is in force, resolved
+    /// fail-closed the same way: an unknown mode is an error, not
+    /// a silent all-tools run.
+    pub fn bash_only(&self) -> Result<bool> {
+        let raw = self
+            .tools
+            .as_ref()
+            .and_then(|t| t.mode.as_deref())
+            .map(|m| m.trim().to_ascii_lowercase());
+        match raw.as_deref() {
+            None | Some("all") => Ok(false),
+            Some("bash-only") | Some("bash_only") | Some("bashonly") => Ok(true),
+            Some(other) => Err(anyhow::anyhow!(
+                "[tools] mode '{other}' is not supported — use \"all\" (default) or \"bash-only\""
+            )),
+        }
+    }
+
+    /// Whether `[context] scratchpad` is on (default off).
+    pub fn scratchpad_enabled(&self) -> bool {
+        self.context
+            .as_ref()
+            .and_then(|c| c.scratchpad)
+            .unwrap_or(false)
     }
 }
 

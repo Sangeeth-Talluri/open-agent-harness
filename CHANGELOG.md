@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **Lean runs: a smaller surface for strong models (opt-in).**
+  Three independent features, all off by default, in
+  `docs/LEAN.md`. (1) **Lean prompt profile**
+  (`[prompt] profile = "lean"` / `--lean`): the assembled system
+  prompt (skills listing, project instructions, lessons) is
+  replaced by one short descriptive prompt of 210 words that
+  states what the runtime is and leaves approach, tool choice
+  and bookkeeping to the model; a governing spec, the
+  scratchpad section and the plan-mode note still ride along.
+  (2) **Bash-only mode** (`[tools] mode = "bash-only"` /
+  `--bash-only`): the model is offered the `bash` tool and
+  nothing else — setup registers no external tools and spawns
+  no MCP servers, the definition allowlist is exactly `["bash"]`,
+  and the loop refuses any other call; the approval gate, OS
+  sandbox, write scopes, budgets and hooks are unchanged.
+  (3) **Session scratchpad** (`[context] scratchpad = true` /
+  `--scratchpad`): a working-context file beside the session
+  file (`<session>.context.md`) whose contents ride in the
+  system prompt at every step, maintained by the model through
+  a `scratchpad` tool (or any file tool, or shell redirection
+  in bash-only mode); it persists with the session, so a resumed
+  session finds its notes as they were left. Unknown
+  `[prompt]`/`[tools]` values are startup errors (fail-closed).
+  Runs record `prompt_profile`, `bash_only` and `scratchpad` in
+  the trace meta. Measured on this repo's own setup, the
+  composed lean + bash-only surface is ~450 estimated tokens of
+  fixed overhead against ~990 for the standard surface.
 - **Autonomous mode — `oah auto "<task>"` runs until done.**
   A completion-driven driver over the existing engines: the
   planner decomposes the task into a track graph (the swarm

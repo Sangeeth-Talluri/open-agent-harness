@@ -22,6 +22,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::economics::{
@@ -114,6 +115,26 @@ pub struct AgentConfig {
     /// When set, only these tool names are offered to the model
     /// (phase tool policy, orchestrator slice). None = all tools.
     pub tool_allowlist: Option<Vec<String>>,
+    /// Prompt profile (see `lean.rs`): `Standard` assembles the
+    /// system prompt from the parts below; `Lean` replaces the
+    /// assembly with one short descriptive prompt. Set by
+    /// `[prompt] profile` / `--lean`. Default `Standard`.
+    pub prompt_profile: crate::lean::PromptProfile,
+    /// Bash-only mode (see `lean.rs`): the model is offered the
+    /// `bash` tool and nothing else (setup pairs this with a
+    /// `tool_allowlist` of exactly `["bash"]`), and the loop
+    /// refuses any other tool call — everything else is done
+    /// through the shell. The gate, sandbox and write-scope
+    /// protections are untouched. Set by `[tools] mode =
+    /// "bash-only"` / `--bash-only`. Default off.
+    pub bash_only: bool,
+    /// The session scratchpad file (see `scratchpad.rs`): when
+    /// set, its contents ride in the system prompt at every step
+    /// and the model can rewrite them with the `scratchpad` tool.
+    /// The path is derived from the session file by the caller, so
+    /// a resumed session finds its notes. Subagents never inherit
+    /// it. Default `None` (no scratchpad).
+    pub scratchpad: Option<PathBuf>,
     /// Plan mode: explore read-only and produce a plan; every
     /// non-read-only tool call is refused by the loop itself (not
     /// merely unoffered), and the system prompt asks for a plan.
@@ -167,6 +188,9 @@ impl Default for AgentConfig {
             instructions_source: None,
             lessons_prompt: None,
             tool_allowlist: None,
+            prompt_profile: crate::lean::PromptProfile::Standard,
+            bash_only: false,
+            scratchpad: None,
             plan_mode: false,
             spec: None,
             require_spec: false,
@@ -357,6 +381,10 @@ impl EventSink for NullEvents {}
 /// Tools usable in plan mode: read-only exploration plus the
 /// `skill` tool (loading instructions changes nothing on disk).
 pub const PLAN_MODE_TOOLS: &[&str] = &["read", "grep", "glob", "ls", "skill"];
+
+/// The system-prompt note plan mode adds, whichever prompt
+/// profile assembled the prompt.
+pub const PLAN_MODE_NOTE: &str = "You are in PLAN MODE. Explore the workspace read-only and produce a concrete plan; do not attempt to change anything — write, edit, and shell tools are disabled and calls to them will be refused. End your turn with the plan: the goal restated, the files involved, the steps in order, the checks that will prove it worked, and any open questions for the human.";
 
 const TASK_TOOL_NAME: &str = "task";
 
@@ -553,6 +581,15 @@ impl Agent {
             defs.push(team_tool_def());
             defs.push(context_tool_def());
         }
+        // The session scratchpad tool (scratchpad.rs): offered
+        // when a scratchpad is attached to this session. Pushed
+        // before the allowlist filter below, so plan mode and
+        // bash-only mode unoffer it like everything else — in
+        // bash-only mode the model edits the file through the
+        // shell instead, which the prompt section tells it.
+        if self.config.scratchpad.is_some() {
+            defs.push(crate::scratchpad::scratchpad_tool_def());
+        }
         // Phase tool policy (orchestrator slice): when an allowlist
         // is set, the model is only offered the allowed tools — a
         // planner never sees `write`, so it cannot waste a step on
@@ -565,6 +602,34 @@ impl Agent {
     }
 
     fn system_prompt(&self) -> Option<String> {
+        // The scratchpad section is read fresh on every call —
+        // and this is called at every step — so the model's own
+        // edits to its working context land in the next request.
+        let scratchpad = self
+            .config
+            .scratchpad
+            .as_deref()
+            .and_then(crate::scratchpad::render_section);
+        // Lean profile (lean.rs): one short descriptive prompt
+        // instead of the assembly below. A governing spec, the
+        // scratchpad and the plan-mode note still ride along —
+        // they are the user's own instructions for this run, not
+        // harness scaffolding.
+        if self.config.prompt_profile == crate::lean::PromptProfile::Lean {
+            let mut parts = vec![crate::lean::LEAN_PROMPT.to_string()];
+            if let Some(spec) = &self.config.spec {
+                parts.push(format!(
+                    "The following spec governs this task. Follow it; do not break what it says must not break.\n\n{spec}"
+                ));
+            }
+            if let Some(section) = scratchpad {
+                parts.push(section);
+            }
+            if self.config.plan_mode {
+                parts.push(PLAN_MODE_NOTE.to_string());
+            }
+            return Some(parts.join("\n\n"));
+        }
         let mut parts = Vec::new();
         if let Some(s) = &self.config.system_prompt {
             parts.push(s.clone());
@@ -585,11 +650,11 @@ impl Agent {
         if let Some(lessons) = &self.config.lessons_prompt {
             parts.push(lessons.clone());
         }
+        if let Some(section) = scratchpad {
+            parts.push(section);
+        }
         if self.config.plan_mode {
-            parts.push(
-                "You are in PLAN MODE. Explore the workspace read-only and produce a concrete plan; do not attempt to change anything — write, edit, and shell tools are disabled and calls to them will be refused. End your turn with the plan: the goal restated, the files involved, the steps in order, the checks that will prove it worked, and any open questions for the human."
-                    .to_string(),
-            );
+            parts.push(PLAN_MODE_NOTE.to_string());
         }
         if parts.is_empty() {
             None
@@ -673,6 +738,17 @@ impl Agent {
         // shows the run's instruction provenance.
         if let Some(src) = &self.config.instructions_source {
             builder.trace.meta["instructions_file"] = json!(src);
+        }
+        // The run's prompt/tool surface (lean.rs, scratchpad.rs):
+        // recorded so a graded trace shows the shape the model
+        // actually worked under, not the default shape.
+        builder.trace.meta["prompt_profile"] = json!(match self.config.prompt_profile {
+            crate::lean::PromptProfile::Standard => "standard",
+            crate::lean::PromptProfile::Lean => "lean",
+        });
+        builder.trace.meta["bash_only"] = json!(self.config.bash_only);
+        if self.config.scratchpad.is_some() {
+            builder.trace.meta["scratchpad"] = json!(true);
         }
         let mut total_usage = Usage::default();
         let mut total_cost: Option<f64> = Some(0.0);
@@ -1065,6 +1141,22 @@ impl Agent {
                         true,
                         None,
                     )
+                } else if self.config.bash_only && name != "bash" {
+                    // Bash-only mode is enforced here, in the
+                    // loop, not just by unoffering the tools —
+                    // the same reasoning as plan mode above: a
+                    // hallucinated call to anything but the shell
+                    // is refused, and the model is pointed at
+                    // `bash` instead. The gate, sandbox and
+                    // write-scope checks on the shell itself are
+                    // unchanged; only the surface shrank.
+                    (
+                        format!(
+                            "bash-only mode: the '{name}' tool is not available in this run. The shell is the only tool — do it with `bash`."
+                        ),
+                        true,
+                        None,
+                    )
                 } else if name == TASK_TOOL_NAME
                     && self.config.enable_subagents
                     && self.depth < self.config.max_subagent_depth
@@ -1137,6 +1229,19 @@ impl Agent {
                     )
                 } else if name == CONTEXT_TOOL_NAME && self.team.is_some() {
                     let out = self.exec_context_tool(input);
+                    (
+                        crate::tools::cap_result(&out.content, self.tools.result_max_chars),
+                        out.is_error,
+                        None,
+                    )
+                } else if name == crate::scratchpad::SCRATCHPAD_TOOL_NAME
+                    && self.config.scratchpad.is_some()
+                {
+                    // The session scratchpad (scratchpad.rs):
+                    // executed by the loop, like the team tools,
+                    // because the file belongs to the session, not
+                    // the workspace registry.
+                    let out = self.exec_scratchpad_tool(input);
                     (
                         crate::tools::cap_result(&out.content, self.tools.result_max_chars),
                         out.is_error,
@@ -1809,6 +1914,10 @@ impl Agent {
         events: &mut dyn EventSink,
     ) -> Result<(String, Trace, Usage, Option<f64>, AgentStop, usize)> {
         let mut child_config = self.config.clone();
+        // The scratchpad belongs to the top-level session; a
+        // subagent neither reads nor writes its parent's notes
+        // (anything it needs is in its task text).
+        child_config.scratchpad = None;
         child_config.max_steps = self.config.subagent_max_steps;
         child_config.context_cap_tokens = self.config.subagent_context_cap_tokens;
         child_config.enable_subagents = self.depth + 1 < self.config.max_subagent_depth;
@@ -2222,6 +2331,11 @@ impl Agent {
         cfg.tool_allowlist = None;
         cfg.spec = None;
         cfg.require_spec = false;
+        // A member's prompt is its role prompt (set below), not
+        // the lead's profile: the lean profile would replace it
+        // wholesale. The session scratchpad is the lead's too.
+        cfg.prompt_profile = crate::lean::PromptProfile::Standard;
+        cfg.scratchpad = None;
         // Worktree isolation: the member's file tools and bash
         // root in its own worktree when it has one, and its
         // system prompt says which branch it owns. Its own `task`
@@ -2692,6 +2806,18 @@ impl Agent {
     }
 
     /// Execute the `context` tool (gated like every tool).
+    /// Execute a `scratchpad` tool call (see `scratchpad.rs`).
+    /// Deliberately NOT gated: keeping one's own working notes is
+    /// bookkeeping, like `remember` — its subject matches no
+    /// human-only pattern, and the file it can touch is exactly
+    /// the one session file.
+    pub fn exec_scratchpad_tool(&self, input: &Value) -> ToolOutput {
+        let Some(path) = &self.config.scratchpad else {
+            return ToolOutput::err("scratchpad is not enabled for this session");
+        };
+        crate::scratchpad::execute(path, input)
+    }
+
     pub fn exec_context_tool(&self, input: &Value) -> ToolOutput {
         let Some(team) = &self.team else {
             return ToolOutput::err(
@@ -4702,6 +4828,194 @@ mod tests {
             })
         });
         assert!(saw_refusal, "the model must see the plan-mode refusal");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lean_profile_replaces_the_assembled_prompt() {
+        // Standard profile: the assembly carries the skills
+        // listing, project instructions and lessons. Lean profile:
+        // exactly the lean prompt — none of the assembly survives.
+        let mut config = AgentConfig::default();
+        config.skills_prompt = Some("SKILLS-LISTING".to_string());
+        config.instructions_prompt = Some("PROJECT-INSTRUCTIONS".to_string());
+        config.lessons_prompt = Some("LESSONS".to_string());
+        let agent = agent_with(vec![], config.clone());
+        let standard = agent.system_prompt().expect("standard prompt");
+        assert!(standard.contains("SKILLS-LISTING"), "{standard}");
+        assert!(standard.contains("PROJECT-INSTRUCTIONS"), "{standard}");
+        assert!(standard.contains("LESSONS"), "{standard}");
+
+        config.prompt_profile = crate::lean::PromptProfile::Lean;
+        let agent = agent_with(vec![], config);
+        let lean = agent.system_prompt().expect("lean prompt");
+        assert_eq!(lean, crate::lean::LEAN_PROMPT);
+        assert!(!lean.contains("SKILLS-LISTING"), "{lean}");
+        assert!(!lean.contains("PROJECT-INSTRUCTIONS"), "{lean}");
+        assert!(!lean.contains("LESSONS"), "{lean}");
+    }
+
+    #[test]
+    fn lean_profile_keeps_a_governing_spec() {
+        // A spec is the user's own instruction for the task, not
+        // scaffolding: lean drops the assembly, never the spec.
+        let mut config = AgentConfig::default();
+        config.prompt_profile = crate::lean::PromptProfile::Lean;
+        config.spec = Some("SPEC-TEXT".to_string());
+        let agent = agent_with(vec![], config);
+        let lean = agent.system_prompt().expect("lean prompt");
+        assert!(lean.starts_with(crate::lean::LEAN_PROMPT), "{lean}");
+        assert!(lean.contains("SPEC-TEXT"), "{lean}");
+    }
+
+    #[tokio::test]
+    async fn bash_only_offers_only_bash_and_refuses_the_rest() {
+        // The surface is exactly one tool, and a hallucinated call
+        // to anything else is refused by the loop (not executed) —
+        // while a bash call runs normally through the same gate.
+        let dir = std::env::temp_dir().join(format!("oah-bashonly-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = AgentConfig::default();
+        config.bash_only = true;
+        config.tool_allowlist = Some(vec!["bash".to_string()]);
+        let mut agent = agent_with(
+            vec![
+                ScriptStep {
+                    text: None,
+                    tool_calls: vec![ScriptToolCall {
+                        name: "read".into(),
+                        input: json!({"path": "secret.txt"}),
+                    }],
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+                ScriptStep {
+                    text: None,
+                    tool_calls: vec![ScriptToolCall {
+                        name: "bash".into(),
+                        input: json!({"argv": ["echo", "shell-marker"]}),
+                    }],
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+                ScriptStep {
+                    text: Some("done".into()),
+                    tool_calls: vec![],
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+            ],
+            config,
+        );
+        agent.tool_ctx.cwd = dir.clone();
+        assert_eq!(agent.offered_tool_names(), vec!["bash".to_string()]);
+        let out = agent
+            .run(
+                "bashonly1",
+                vec![Message::user_text("do it in the shell")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        let results: Vec<&str> = out
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|c| match c {
+                crate::types::Content::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            results.iter().any(|r| r.contains("bash-only mode")),
+            "the read call must be refused with the bash-only message: {results:?}"
+        );
+        assert!(
+            results.iter().any(|r| r.contains("shell-marker")),
+            "the bash call must still run: {results:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn scratchpad_rides_in_the_prompt_and_survives_a_fresh_agent() {
+        // Step 1 writes the pad through the scratchpad tool; the
+        // NEXT request's system prompt must already carry the
+        // note (the prompt is reassembled per step). A fresh agent
+        // over the same session path — a resume — sees it too.
+        let dir = std::env::temp_dir().join(format!("oah-pad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = dir.join("s.context.md");
+        let mut config = AgentConfig::default();
+        config.scratchpad = Some(pad.clone());
+
+        let provider = Arc::new(FakeProvider::new(vec![
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "scratchpad".into(),
+                    input: json!({"action": "write", "content": "PAD-MARKER: goal is the parser"}),
+                }],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+            ScriptStep {
+                text: Some("done".into()),
+                tool_calls: vec![],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+        ]));
+        let tools = Arc::new(ToolRegistry::new(Arc::new(AllowGate)));
+        let mut agent = Agent::new(provider.clone(), "fake-1", tools, config.clone());
+        agent.tool_ctx.cwd = dir.clone();
+        assert!(
+            agent.offered_tool_names().iter().any(|n| n == "scratchpad"),
+            "the scratchpad tool is offered when a pad is attached"
+        );
+        let out = agent
+            .run(
+                "pad1",
+                vec![Message::user_text("start")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        {
+            let calls = provider.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            let first = calls[0].system.clone().unwrap_or_default();
+            assert!(
+                !first.contains("PAD-MARKER"),
+                "step 1 ran before the note existed: {first}"
+            );
+            let second = calls[1].system.clone().unwrap_or_default();
+            assert!(
+                second.contains("PAD-MARKER"),
+                "step 2's prompt must carry the note written at step 1: {second}"
+            );
+        }
+        // The file on disk holds the note — persistence is the file.
+        assert!(
+            std::fs::read_to_string(&pad)
+                .unwrap()
+                .contains("PAD-MARKER"),
+            "the pad file must hold the note"
+        );
+        // A fresh agent (a resumed session) over the same path
+        // renders the note into its prompt without any new write.
+        let agent2 = agent_with(vec![], config);
+        let prompt = agent2.system_prompt().expect("resumed prompt");
+        assert!(prompt.contains("PAD-MARKER"), "{prompt}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

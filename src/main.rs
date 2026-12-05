@@ -569,6 +569,24 @@ struct RunArgs {
     /// when done, genuinely blocked on a human, or capped.
     #[arg(long)]
     until_done: bool,
+    /// Lean prompt profile: replace the assembled system prompt
+    /// (skills listing, project instructions, lessons) with one
+    /// short descriptive prompt (~200 words). Same as
+    /// `[prompt] profile = "lean"` in oah.toml. (run/chat)
+    #[arg(long)]
+    lean: bool,
+    /// Bash-only mode: offer the model the `bash` tool and
+    /// nothing else — everything else is done through the shell.
+    /// The approval gate, sandbox and write scope stay as
+    /// configured. Same as `[tools] mode = "bash-only"`. (run/chat)
+    #[arg(long)]
+    bash_only: bool,
+    /// Session scratchpad: a working-context file beside the
+    /// session file whose contents ride in the prompt at every
+    /// step, for the agent to rewrite as it works. Same as
+    /// `[context] scratchpad = true`. (run/chat)
+    #[arg(long)]
+    scratchpad: bool,
 }
 
 /// Arguments for `oah orchestrate`.
@@ -1053,10 +1071,21 @@ struct Setup {
     /// Per-turn file checkpoints for run/chat: on unless
     /// `checkpoints = false` in oah.toml or `--no-checkpoints`.
     checkpoints_enabled: bool,
+    /// Session scratchpad (`[context] scratchpad` / `--scratchpad`,
+    /// see scratchpad.rs): the flag travels here because the file's
+    /// path is derived from the session file, which only cmd_run
+    /// knows; cmd_run attaches it to the agent there.
+    scratchpad_enabled: bool,
 }
 
 async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     let cfg = open_agent_harness::config::load()?;
+    // Lean surface (lean.rs): resolved fail-closed first because
+    // it shapes everything below — in bash-only mode no external
+    // tool is registered and no MCP server is spawned, since none
+    // of their tools can ever be offered. The CLI flag wins over
+    // the config file, as with the other run flags.
+    let bash_only = cfg.bash_only()? || args.bash_only;
     let mut store = CredentialStore::load()?;
     // Layer 0 ("one model out of the box"): when no provider is given
     // on the CLI or in config, and no credential source exists for the
@@ -1279,6 +1308,10 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
             }
         }
     }
+    // Bash-only mode: no MCP tool can ever be offered, so no
+    // server is spawned for one (the discovery records above
+    // still stand — they describe the machine, not this run).
+    let mcp_servers = if bash_only { Vec::new() } else { mcp_servers };
     for (srv, origin) in &mcp_servers {
         match McpClient::spawn(srv.clone()).await {
             Ok(client) => match client.discover().await {
@@ -1309,7 +1342,10 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     let skills_settings = cfg.skills_settings();
     let mut skills_prompt: Option<String> = None;
     let mut skills_available: Vec<String> = Vec::new();
-    if skills_settings.enabled {
+    // Bash-only mode skips the catalog too: the `skill` tool can
+    // never be offered, and the lean surface reads instructions
+    // through the shell when it needs them.
+    if skills_settings.enabled && !bash_only {
         let user_skills = open_agent_harness::auth::config_dir()
             .map(|d| d.join("skills"))
             .ok();
@@ -1404,6 +1440,34 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
 
     let mut agent_config = AgentConfig::default();
     cfg.apply_to(&mut agent_config);
+    // Lean surface (lean.rs): the prompt profile and bash-only
+    // mode resolved from oah.toml; the CLI flags override. The
+    // profile resolution is fail-closed — an unknown value in
+    // oah.toml stops the run here rather than silently assembling
+    // the standard prompt.
+    agent_config.prompt_profile = if args.lean {
+        open_agent_harness::lean::PromptProfile::Lean
+    } else {
+        cfg.prompt_profile()?
+    };
+    if agent_config.prompt_profile == open_agent_harness::lean::PromptProfile::Lean {
+        eprintln!(
+            "[oah] prompt profile: lean ({} words; spec, scratchpad and plan notes still apply)",
+            open_agent_harness::lean::word_count(open_agent_harness::lean::LEAN_PROMPT)
+        );
+    }
+    if bash_only {
+        agent_config.bash_only = true;
+        agent_config.tool_allowlist = Some(
+            open_agent_harness::lean::BASH_ONLY_TOOLS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        eprintln!(
+            "[oah] tools: bash only — every other tool is unoffered and refused; the gate, sandbox and write scope are unchanged"
+        );
+    }
     // [compaction]: the mode resolves fail-closed — an unknown
     // mode is a startup error, never a silent extractive run.
     if let Some(c) = &cfg.compaction {
@@ -1436,18 +1500,21 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     // The `remember` tool: the agent's memory write path (memory.rs).
     // Registered like every other external tool — same gate review;
     // its subject (`remember`) matches no human-only pattern, so
-    // remembering is never gated, by design.
-    match RememberTool::with_default_paths() {
-        Ok(tool) => registry.register_external(Box::new(tool)),
-        Err(e) => eprintln!("[oah] remember: tool unavailable, continuing without it: {e}"),
-    }
+    // remembering is never gated, by design. (Not registered in
+    // bash-only mode — it could never be offered there.)
+    if !bash_only {
+        match RememberTool::with_default_paths() {
+            Ok(tool) => registry.register_external(Box::new(tool)),
+            Err(e) => eprintln!("[oah] remember: tool unavailable, continuing without it: {e}"),
+        }
 
-    // The `diagram` tool (diagrams.rs): the agent's way to draw
-    // a Mermaid diagram that lands in the run's artifact bundle.
-    // Same registration path and gate review as `remember`.
-    match open_agent_harness::diagrams::DiagramTool::with_default_paths() {
-        Ok(tool) => registry.register_external(Box::new(tool)),
-        Err(e) => eprintln!("[oah] diagram: tool unavailable, continuing without it: {e}"),
+        // The `diagram` tool (diagrams.rs): the agent's way to draw
+        // a Mermaid diagram that lands in the run's artifact bundle.
+        // Same registration path and gate review as `remember`.
+        match open_agent_harness::diagrams::DiagramTool::with_default_paths() {
+            Ok(tool) => registry.register_external(Box::new(tool)),
+            Err(e) => eprintln!("[oah] diagram: tool unavailable, continuing without it: {e}"),
+        }
     }
 
     // The built-in code index (codeindex.rs): inside a Git repo,
@@ -1457,7 +1524,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     // failure here never fails the run — the agent simply works
     // without the index, as it did before the index existed.
     let code_settings = cfg.code_settings();
-    if code_settings.enabled && !args.no_code_index {
+    if code_settings.enabled && !args.no_code_index && !bash_only {
         if let Some(repo_root) = open_agent_harness::worktree::repo_root(&project_root) {
             match open_agent_harness::codeindex::refresh(&repo_root, &code_settings) {
                 Ok((index, report)) => {
@@ -1713,6 +1780,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         team: team_settings,
         sandbox,
         checkpoints_enabled: cfg.checkpoints.unwrap_or(true) && !args.no_checkpoints,
+        scratchpad_enabled: cfg.scratchpad_enabled() || args.scratchpad,
     })
 }
 
@@ -2440,6 +2508,19 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
         Some(p) => p,
         None => session::default_session_path()?,
     };
+    // Session scratchpad (scratchpad.rs): the file lives beside
+    // the session file, so this is the first moment its path is
+    // known. Attaching it here covers run, chat and resume alike —
+    // a resumed session reattaches to the same file and finds the
+    // notes exactly as they were left.
+    if setup.scratchpad_enabled {
+        let path = open_agent_harness::scratchpad::path_for_session(&session_path);
+        eprintln!(
+            "[oah] scratchpad: {} — its contents ride in the prompt at every step; the agent rewrites them as it works",
+            path.display()
+        );
+        agent.config.scratchpad = Some(path);
+    }
     let mut writer = SessionWriter::create(&session_path)?;
     // Agent teams ([team] enabled = true): the team belongs to
     // this session, and its dir sits beside the session file, so
@@ -3258,6 +3339,7 @@ fn setup_with_budgets(setup: &Setup, token_budget: Option<u64>, cost_budget: Opt
         team: setup.team.clone(),
         sandbox: setup.sandbox.clone(),
         checkpoints_enabled: setup.checkpoints_enabled,
+        scratchpad_enabled: setup.scratchpad_enabled,
     }
 }
 
@@ -3441,6 +3523,9 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         no_checkpoints: false,
         no_code_index: false,
         until_done: false,
+        lean: false,
+        bash_only: false,
+        scratchpad: false,
     };
     let setup = setup(&run_args, false).await?;
     let mut budget = LoopBudget::new(
@@ -3715,6 +3800,9 @@ fn auto_run_args(args: &AutoArgs) -> RunArgs {
         no_checkpoints: false,
         no_code_index: false,
         until_done: false,
+        lean: false,
+        bash_only: false,
+        scratchpad: false,
     }
 }
 
@@ -5099,6 +5187,9 @@ fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
         no_checkpoints: false,
         no_code_index: false,
         until_done: false,
+        lean: false,
+        bash_only: false,
+        scratchpad: false,
     }
 }
 
@@ -6655,6 +6746,22 @@ human_only = [
 # max_agents = 8
 # default_agent_budget_tokens = 50000
 # worktrees = true   # per-agent git worktree isolation (default on in a git repo)
+
+# Lean runs (docs/LEAN.md): a smaller surface for strong models.
+# All opt-in; the defaults are the long-standing behaviour.
+# [prompt]
+# profile = "lean"      # "standard" (default) | "lean" — one
+#                       # ~200-word descriptive prompt instead of
+#                       # the assembled one; --lean does the same
+# [tools]
+# mode = "bash-only"    # "all" (default) | "bash-only" — the
+#                       # shell is the only tool offered; the
+#                       # gate, sandbox and budgets are unchanged;
+#                       # --bash-only does the same
+# [context]
+# scratchpad = true     # a working-context file beside the
+#                       # session file, kept by the agent itself
+#                       # and re-sent every step; --scratchpad too
 
 # Loop defaults for `oah loop` (run-check-act cycles): the most
 # cycles a loop may run before stopping. The --max-cycles flag
@@ -9408,6 +9515,9 @@ async fn cmd_sessions(action: Option<SessionsAction>) -> Result<i32> {
                 no_checkpoints: false,
                 no_code_index: false,
                 until_done: false,
+                lean: false,
+                bash_only: false,
+                scratchpad: false,
             };
             cmd_run(args, true).await
         }
@@ -9952,6 +10062,9 @@ async fn cmd_diagnose(
         no_checkpoints: false,
         no_code_index: false,
         until_done: false,
+        lean: false,
+        bash_only: false,
+        scratchpad: false,
     };
     let setup = setup(&run_args, false).await?;
     let agent = make_agent(&setup, &run_args);
@@ -10361,6 +10474,9 @@ async fn cmd_verify(
             no_checkpoints: false,
             no_code_index: false,
             until_done: false,
+            lean: false,
+            bash_only: false,
+            scratchpad: false,
         };
         let setup = setup(&run_args, false).await?;
         let report = run_two_axis_review(
