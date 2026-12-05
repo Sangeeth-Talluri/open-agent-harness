@@ -13,6 +13,16 @@
 //! - `~/.codex/config.toml` — Codex: `[mcp_servers.<name>]` tables.
 //! - `~/.cursor/mcp.json` — Cursor: `mcpServers`, Claude-shaped.
 //!
+//! Entries a source marks disabled (`"disabled": true` in JSON
+//! configs, `enabled = false` in Codex, or a name listed in a
+//! Claude project's `disabledMcpServers`) are skipped with a
+//! warning — a server its owner turned off is never imported or
+//! loaded. Per-project servers from `~/.claude.json` carry their
+//! project path and only ever apply to that project (see
+//! [`DiscoveredServer::applies_to`]): the scan reports them all,
+//! but import and the automatic pickup at run setup filter by the
+//! current project.
+//!
 //! Safety rules, enforced here and documented in DISCOVERY.md:
 //!
 //! - A discovery *report* never prints env values — names only.
@@ -98,6 +108,13 @@ pub struct DiscoveredServer {
     pub source_label: String,
     /// The file the server was found in.
     pub source_path: PathBuf,
+    /// For per-project servers (`claude-project` source): the
+    /// project directory the server belongs to, exactly as keyed
+    /// in `~/.claude.json`. `None` for global and project-file
+    /// sources, which are already scoped by where their file
+    /// lives. Used by [`DiscoveredServer::applies_to`] so one
+    /// project's servers never leak into another.
+    pub project: Option<PathBuf>,
     /// stdio transport.
     pub command: Option<String>,
     pub args: Vec<String>,
@@ -113,6 +130,20 @@ pub struct DiscoveredServer {
 impl DiscoveredServer {
     pub fn is_http(&self) -> bool {
         self.url.is_some()
+    }
+
+    /// Does this server apply to a run started in `project_dir`?
+    /// Global servers (top-level `~/.claude.json`, Codex, Cursor)
+    /// and servers from files inside the project (`./.mcp.json`,
+    /// `./.vscode/mcp.json`) always apply. A per-project server
+    /// from `~/.claude.json` applies only to its own project —
+    /// this is the filter that keeps one project's servers out of
+    /// another project's `oah.toml` and runs.
+    pub fn applies_to(&self, project_dir: &Path) -> bool {
+        match &self.project {
+            None => true,
+            Some(p) => same_project(p, project_dir),
+        }
     }
 
     /// The normalised `[[mcp.servers]]` config, with env values as
@@ -249,6 +280,22 @@ pub fn env_disposition(key: &str, raw_value: &str) -> EnvEntry {
     }
 }
 
+/// Are two paths the same project directory? Claude Code keys
+/// `projects` by the absolute path it recorded, which may differ
+/// from the caller's path by symlinks (e.g. macOS `/tmp` vs
+/// `/private/tmp`) or a trailing separator — so compare
+/// canonicalised forms when both sides resolve, and fall back to
+/// the literal paths when they do not.
+pub fn same_project(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSON-shaped sources (Claude, project .mcp.json, Copilot, Cursor)
 // ---------------------------------------------------------------------------
@@ -259,46 +306,87 @@ fn json_str_array(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Where a JSON server map came from: the slug and label every
+/// entry inherits, the file it was read from, and — for
+/// per-project maps — the project the entries belong to.
+struct JsonMapSource<'a> {
+    source: &'a str,
+    source_label: &'a str,
+    source_path: &'a Path,
+    project: Option<PathBuf>,
+}
+
 /// One server entry from a JSON `mcpServers`/`servers` object.
 /// Returns `None` (with a warning) for entries with neither a
-/// command nor a URL — there is nothing to normalise.
+/// command nor a URL — there is nothing to normalise — and for
+/// entries the source marks `"disabled": true`: a server its
+/// owner turned off is never imported or loaded.
 fn server_from_json(
     name: &str,
     v: &Value,
-    source: &str,
-    source_label: &str,
-    source_path: &Path,
+    src: &JsonMapSource,
     warnings: &mut Vec<String>,
 ) -> Option<DiscoveredServer> {
+    let source = src.source;
+    let source_label = src.source_label;
+    let source_path = src.source_path;
+    let project = src.project.clone();
+    if v.get("disabled").and_then(|d| d.as_bool()) == Some(true) {
+        warnings.push(format!(
+            "server '{name}' in {} is disabled in its source config, skipped",
+            source_path.display()
+        ));
+        return None;
+    }
     let command = v.get("command").and_then(|c| c.as_str()).map(|s| s.to_string());
     let url = v.get("url").and_then(|u| u.as_str()).map(|s| s.to_string());
     if command.is_none() && url.is_none() {
         warnings.push(format!(
-            "discover: server '{name}' in {} has neither a command nor a url, skipped",
+            "server '{name}' in {} has neither a command nor a url, skipped",
             source_path.display()
         ));
         return None;
     }
     // Bearer token by env-var name: an explicit field (some tools)
-    // or an `Authorization: Bearer ${VAR}` header.
+    // or an `Authorization: Bearer ${VAR}` header. oah's HTTP
+    // client carries no other headers, so anything else a source
+    // config sets is reported by name — never silently dropped,
+    // and a literal token value is never copied anywhere.
     let mut bearer_env = v
         .get("bearer_token_env_var")
         .and_then(|b| b.as_str())
         .map(|s| s.to_string());
-    if bearer_env.is_none() {
-        if let Some(headers) = v.get("headers").and_then(|h| h.as_object()) {
-            for (k, hv) in headers {
-                if k.eq_ignore_ascii_case("authorization") {
-                    if let Some(hs) = hv.as_str() {
-                        let hs = normalize_env_refs(hs);
-                        if let Some(rest) = hs.strip_prefix("Bearer ") {
-                            let refs = referenced_vars(rest.trim());
-                            if let Some(var) = refs.first() {
-                                bearer_env = Some(var.clone());
-                            }
-                        }
-                    }
+    if let Some(headers) = v.get("headers").and_then(|h| h.as_object()) {
+        for (k, hv) in headers {
+            if k.eq_ignore_ascii_case("authorization") {
+                if bearer_env.is_some() {
+                    continue;
                 }
+                let hs = hv.as_str().map(normalize_env_refs);
+                let bearer_var = hs.as_deref().and_then(|hs| {
+                    let rest = hs.strip_prefix("Bearer ")?.trim();
+                    let refs = referenced_vars(rest);
+                    if refs.len() == 1 && rest == format!("${{{}}}", refs[0]) {
+                        Some(refs[0].clone())
+                    } else {
+                        None
+                    }
+                });
+                match bearer_var {
+                    Some(var) => bearer_env = Some(var),
+                    None => warnings.push(format!(
+                        "server '{name}' in {} has an Authorization header oah cannot carry \
+                         (only 'Bearer ${{VAR}}' is supported) — the value was not copied; \
+                         set the token in an env var and reference it as Bearer ${{VAR}}",
+                        source_path.display()
+                    )),
+                }
+            } else {
+                warnings.push(format!(
+                    "server '{name}' in {} sets HTTP header '{k}', which oah cannot carry \
+                     (only 'Authorization: Bearer ${{VAR}}' is supported) — imported without it",
+                    source_path.display()
+                ));
             }
         }
     }
@@ -318,6 +406,7 @@ fn server_from_json(
         source: source.to_string(),
         source_label: source_label.to_string(),
         source_path: source_path.to_path_buf(),
+        project,
         command,
         args: v.get("args").map(json_str_array).unwrap_or_default(),
         url,
@@ -327,18 +416,26 @@ fn server_from_json(
 }
 
 /// All servers in one JSON object of `name → entry` pairs.
+/// `skip_names` (a Claude project's `disabledMcpServers`) are
+/// skipped with a warning, like `"disabled": true` entries.
 fn servers_from_json_map(
     map: &serde_json::Map<String, Value>,
-    source: &str,
-    source_label: &str,
-    source_path: &Path,
+    src: &JsonMapSource,
+    skip_names: &[String],
     warnings: &mut Vec<String>,
     out: &mut Vec<DiscoveredServer>,
 ) {
     let mut names: Vec<&String> = map.keys().collect();
     names.sort();
     for name in names {
-        if let Some(s) = server_from_json(name, &map[name], source, source_label, source_path, warnings) {
+        if skip_names.iter().any(|n| n == name) {
+            warnings.push(format!(
+                "server '{name}' in {} is disabled in its source config, skipped",
+                src.source_path.display()
+            ));
+            continue;
+        }
+        if let Some(s) = server_from_json(name, &map[name], src, warnings) {
             out.push(s);
         }
     }
@@ -350,7 +447,7 @@ fn read_json_file(path: &Path, warnings: &mut Vec<String>) -> Option<Value> {
         Ok(v) => Some(v),
         Err(e) => {
             warnings.push(format!(
-                "discover: {} is not valid JSON, skipped: {e}",
+                "{} is not valid JSON, skipped: {e}",
                 path.display()
             ));
             None
@@ -367,9 +464,13 @@ fn scan_claude_json(path: &Path, report: &mut ScanReport) {
     if let Some(map) = v.get("mcpServers").and_then(|m| m.as_object()) {
         servers_from_json_map(
             map,
-            "claude",
-            "Claude Code (~/.claude.json)",
-            path,
+            &JsonMapSource {
+                source: "claude",
+                source_label: "Claude Code (~/.claude.json)",
+                source_path: path,
+                project: None,
+            },
+            &[],
             &mut report.warnings,
             &mut report.servers,
         );
@@ -385,12 +486,22 @@ fn scan_claude_json(path: &Path, report: &mut ScanReport) {
                 if map.is_empty() {
                     continue;
                 }
+                // Claude Code also disables per project by name:
+                // a `disabledMcpServers` list on the project entry.
+                let disabled: Vec<String> = projects[proj]
+                    .get("disabledMcpServers")
+                    .map(json_str_array)
+                    .unwrap_or_default();
                 let label = format!("Claude Code project {proj} (~/.claude.json)");
                 servers_from_json_map(
                     map,
-                    "claude-project",
-                    &label,
-                    path,
+                    &JsonMapSource {
+                        source: "claude-project",
+                        source_label: &label,
+                        source_path: path,
+                        project: Some(PathBuf::from(proj)),
+                    },
+                    &disabled,
                     &mut report.warnings,
                     &mut report.servers,
                 );
@@ -414,9 +525,13 @@ fn scan_json_map_file(
     if let Some(map) = v.get(key).and_then(|m| m.as_object()) {
         servers_from_json_map(
             map,
-            source,
-            source_label,
-            path,
+            &JsonMapSource {
+                source,
+                source_label,
+                source_path: path,
+                project: None,
+            },
+            &[],
             &mut report.warnings,
             &mut report.servers,
         );
@@ -438,7 +553,7 @@ fn scan_codex_toml(path: &Path, report: &mut ScanReport) {
         Ok(v) => v,
         Err(e) => {
             report.warnings.push(format!(
-                "discover: {} is not valid TOML, skipped: {e}",
+                "{} is not valid TOML, skipped: {e}",
                 path.display()
             ));
             return;
@@ -451,11 +566,18 @@ fn scan_codex_toml(path: &Path, report: &mut ScanReport) {
     names.sort();
     for name in names {
         let entry = &table[name];
+        if entry.get("enabled").and_then(|e| e.as_bool()) == Some(false) {
+            report.warnings.push(format!(
+                "codex server '{name}' in {} is disabled (enabled = false), skipped",
+                path.display()
+            ));
+            continue;
+        }
         let command = entry.get("command").and_then(|c| c.as_str()).map(|s| s.to_string());
         let url = entry.get("url").and_then(|u| u.as_str()).map(|s| s.to_string());
         if command.is_none() && url.is_none() {
             report.warnings.push(format!(
-                "discover: codex server '{name}' in {} has neither a command nor a url, skipped",
+                "codex server '{name}' in {} has neither a command nor a url, skipped",
                 path.display()
             ));
             continue;
@@ -485,6 +607,7 @@ fn scan_codex_toml(path: &Path, report: &mut ScanReport) {
             source: "codex".to_string(),
             source_label: "Codex (~/.codex/config.toml)".to_string(),
             source_path: path.to_path_buf(),
+            project: None,
             command,
             args,
             url,
@@ -522,9 +645,13 @@ pub fn scan(home: &Path, cwd: &Path) -> ScanReport {
             if let Some(map) = v.get(key).and_then(|m| m.as_object()) {
                 servers_from_json_map(
                     map,
-                    "copilot",
-                    "VS Code / Copilot (.vscode/mcp.json)",
-                    &vscode_path,
+                    &JsonMapSource {
+                        source: "copilot",
+                        source_label: "VS Code / Copilot (.vscode/mcp.json)",
+                        source_path: &vscode_path,
+                        project: None,
+                    },
+                    &[],
                     &mut report.warnings,
                     &mut report.servers,
                 );
@@ -1025,6 +1152,144 @@ mod tests {
     }
 
     #[test]
+    fn disabled_servers_are_skipped_with_warnings() {
+        let home = tmp();
+        write(
+            &home.join(".claude.json"),
+            &json!({
+                "mcpServers": {
+                    "on": {"command": "run-me"},
+                    "off": {"command": "run-me", "disabled": true}
+                },
+                "projects": {
+                    "/work/alpha": {
+                        "mcpServers": {
+                            "kept": {"command": "run-me"},
+                            "named-off": {"command": "run-me"}
+                        },
+                        "disabledMcpServers": ["named-off"]
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let report = scan(&home, &home.join("no-such-project"));
+        let names: Vec<&str> = report.servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["on", "kept"], "{:?}", report.warnings);
+        assert_eq!(
+            report.warnings.iter().filter(|w| w.contains("disabled")).count(),
+            2,
+            "{:?}",
+            report.warnings
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn codex_disabled_servers_are_skipped() {
+        let home = tmp();
+        write(
+            &home.join(".codex").join("config.toml"),
+            r#"
+[mcp_servers.on]
+command = "run-me"
+
+[mcp_servers.off]
+command = "run-me"
+enabled = false
+"#,
+        );
+        let report = scan(&home, &home.join("nope"));
+        assert_eq!(report.servers.len(), 1, "{:?}", report.warnings);
+        assert_eq!(report.servers[0].name, "on");
+        assert!(report.warnings.iter().any(|w| w.contains("disabled")));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn per_project_servers_apply_only_to_their_project() {
+        let home = tmp();
+        let proj = tmp();
+        let other = tmp();
+        write(
+            &home.join(".claude.json"),
+            &json!({
+                "mcpServers": {"global": {"command": "run-me"}},
+                "projects": {
+                    proj.to_string_lossy(): {"mcpServers": {"mine": {"command": "run-me"}}}
+                }
+            })
+            .to_string(),
+        );
+        let report = scan(&home, &proj);
+        let mine = report.servers.iter().find(|s| s.name == "mine").unwrap();
+        assert_eq!(mine.source, "claude-project");
+        assert!(mine.applies_to(&proj), "its own project");
+        assert!(!mine.applies_to(&other), "not another project");
+        let global = report.servers.iter().find(|s| s.name == "global").unwrap();
+        assert!(global.applies_to(&proj) && global.applies_to(&other));
+        // Symlinked spellings of the same directory still match.
+        #[cfg(unix)]
+        {
+            let link = proj.join("self-link");
+            std::os::unix::fs::symlink(&proj, &link).unwrap();
+            assert!(mine.applies_to(&link));
+        }
+        std::fs::remove_dir_all(&home).ok();
+        std::fs::remove_dir_all(&proj).ok();
+        std::fs::remove_dir_all(&other).ok();
+    }
+
+    #[test]
+    fn http_headers_are_carried_or_reported_never_dropped_silently() {
+        let home = tmp();
+        write(
+            &home.join(".claude.json"),
+            &json!({
+                "mcpServers": {
+                    "bearer": {
+                        "type": "http",
+                        "url": "https://mcp.example.com/mcp",
+                        "headers": {"Authorization": "Bearer ${MY_TOKEN}"}
+                    },
+                    "custom": {
+                        "type": "http",
+                        "url": "https://mcp.example.com/mcp",
+                        "headers": {"X-Api-Key": "some-literal-value"}
+                    },
+                    "literal": {
+                        "type": "http",
+                        "url": "https://mcp.example.com/mcp",
+                        "headers": {"Authorization": "Bearer abcdefghij0123456789"}
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let report = scan(&home, &home.join("nope"));
+        let bearer = report.servers.iter().find(|s| s.name == "bearer").unwrap();
+        assert_eq!(bearer.bearer_env.as_deref(), Some("MY_TOKEN"));
+        // The custom header and the literal bearer are each
+        // reported by name; neither value is copied anywhere.
+        assert!(
+            report.warnings.iter().any(|w| w.contains("'custom'") && w.contains("X-Api-Key")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("'literal'") && w.contains("Authorization")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("some-literal-value") || w.contains("abcdefghij")),
+            "header values must never be printed: {:?}",
+            report.warnings
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
     fn parses_project_mcp_json_and_cursor() {
         let home = tmp();
         let proj = tmp();
@@ -1153,6 +1418,7 @@ bearer_token_env_var = "REMOTE_MCP_TOKEN"
             source: source.to_string(),
             source_label: source.to_string(),
             source_path: proj.join("src.json"),
+            project: None,
             command: Some("run-me".to_string()),
             args: vec!["--flag".to_string()],
             url: None,
@@ -1183,6 +1449,7 @@ bearer_token_env_var = "REMOTE_MCP_TOKEN"
             source: "claude".to_string(),
             source_label: "Claude Code".to_string(),
             source_path: proj.join(".claude.json"),
+            project: None,
             command: Some("npx".to_string()),
             args: vec![],
             url: None,
