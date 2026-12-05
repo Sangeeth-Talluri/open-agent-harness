@@ -40,6 +40,9 @@ pub struct Config {
     /// `oah loop` defaults (`[loop]`).
     #[serde(default, rename = "loop")]
     pub loop_section: Option<LoopSection>,
+    /// `oah auto` cap defaults (`[auto]`).
+    #[serde(default, rename = "auto")]
+    pub auto_section: Option<AutoSection>,
     pub orchestrator: Option<OrchestratorSection>,
     pub verify: Option<VerifySection>,
     pub compaction: Option<CompactionSection>,
@@ -343,6 +346,27 @@ pub struct LoopSection {
     pub max_cycles: Option<usize>,
 }
 
+/// `oah auto` caps (`[auto]`): the leash for autonomous runs.
+/// CLI flags win over these; unset fields fall back to the
+/// `autonomous.rs` defaults. A configured 0 is a hard error at
+/// resolution time (fail-closed, never an infinite run).
+///
+/// ```toml
+/// [auto]
+/// max_rounds = 8          # plan/build/verify rounds
+/// max_track_attempts = 3  # failed attempts per track before it escalates to the human
+/// max_wall_secs = 3600    # wall clock per invocation (raise it for long runs)
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoSection {
+    #[serde(default)]
+    pub max_rounds: Option<usize>,
+    #[serde(default)]
+    pub max_track_attempts: Option<usize>,
+    #[serde(default)]
+    pub max_wall_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CriticSection {
     pub provider: String,
@@ -640,6 +664,34 @@ impl Config {
 
     /// The `[skills]` section as runtime settings (defaults:
     /// enabled, no allowlist).
+    /// The `[auto]` caps, when configured. Any configured zero
+    /// is a hard error — fail closed rather than silently running
+    /// with a different leash than configured. Fields left unset
+    /// come back `None`; the caller applies its defaults.
+    pub fn auto_caps(&self) -> Result<Option<AutoSection>> {
+        match &self.auto_section {
+            None => Ok(None),
+            Some(a) => {
+                if a.max_rounds == Some(0) {
+                    return Err(anyhow::anyhow!(
+                        "[auto] max_rounds must be at least 1 (or omit it for the default)"
+                    ));
+                }
+                if a.max_track_attempts == Some(0) {
+                    return Err(anyhow::anyhow!(
+                        "[auto] max_track_attempts must be at least 1 (or omit it for the default)"
+                    ));
+                }
+                if a.max_wall_secs == Some(0) {
+                    return Err(anyhow::anyhow!(
+                        "[auto] max_wall_secs must be at least 1 (or omit it for the default)"
+                    ));
+                }
+                Ok(Some(a.clone()))
+            }
+        }
+    }
+
     pub fn skills_settings(&self) -> crate::skills::SkillsSettings {
         match &self.skills {
             Some(s) => crate::skills::SkillsSettings {

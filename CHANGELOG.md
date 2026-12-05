@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+- **Autonomous mode — `oah auto "<task>"` runs until done.**
+  A completion-driven driver over the existing engines: the
+  planner decomposes the task into a track graph (the swarm
+  plan's `blocked_by` frontier, declared ownership enforced as
+  worker write scope), the ready frontier runs as parallel
+  delegated worker subagents (per-subtask router picks apply,
+  retries included), a failed track retries with a changed
+  approach up to a per-track attempt cap (default 3), and when
+  all tracks are done the run verifies completion against
+  evidence — a `--check` command, the configured `[[checks]]`,
+  or a fresh-context verifier agent — never on the lead's
+  say-so. A failed verification replans from the gaps into the
+  next round (default cap 8 rounds). The run stops only for
+  three honest reasons: verified completion (exit 0, the only
+  success); `waiting_human` — a worker's step blocked on an
+  out-of-band human action (the humanwait machinery, recorded
+  in the session and resumable), a declared human-only track,
+  a human-only gate denial, or a track that exhausted its
+  attempts and needs a human decision — with independent
+  branches always finishing first; or a cap stop (rounds, the
+  run's token/cost budget, or the wall clock, default 3600s)
+  that names the cap and states the task is NOT complete. Caps
+  are configurable via flags and a new `[auto]` config section
+  and are printed before any model spend. Run state persists
+  beside the session (`<session>.auto.json`) after every
+  transition; `oah auto --resume <session>` answers the pending
+  ask (step blocks retry the blocked command through the
+  registry, as in run/chat resume) and keeps driving, and caps
+  are re-read at resume so a raised cap continues the same run.
+  Also reachable as `oah run --until-done "<task>"` and as
+  `/auto <task>` inside `oah chat`. Existing modes are
+  unchanged. See docs/AUTONOMOUS.md.
+
 ## 0.6.1 — 2026-12-05
 
 - **MCP servers from other tools are picked up automatically.**

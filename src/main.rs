@@ -62,6 +62,12 @@ enum Command {
     /// command passes (`oah loop "<task>" --check "<command>"`),
     /// or watch a PR's CI with `--watch-pr`. See `looping.rs`.
     Loop(LoopArgs),
+    /// Autonomous mode: plan the task as a graph, spawn parallel
+    /// subagents, retry and replan around failures, and verify
+    /// completion — keep going until the task is verifiably done,
+    /// a human is genuinely required, or a cap stops the run.
+    /// See `autonomous.rs` and docs/AUTONOMOUS.md.
+    Auto(AutoArgs),
     /// Interactive chat (REPL) with session persistence.
     Chat(RunArgs),
     /// Dry-run the model router for a task: print the classification,
@@ -557,6 +563,12 @@ struct RunArgs {
     /// `[code] code_index = false` in oah.toml.
     #[arg(long)]
     no_code_index: bool,
+    /// Autonomous mode: hand the task to the completion-driven
+    /// driver (`oah auto`) — plan a task graph, spawn parallel
+    /// subagents, retry/replan, and verify completion; stops only
+    /// when done, genuinely blocked on a human, or capped.
+    #[arg(long)]
+    until_done: bool,
 }
 
 /// Arguments for `oah orchestrate`.
@@ -2378,6 +2390,36 @@ fn cmd_route(task: &str) -> Result<i32> {
 }
 
 async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
+    // `--until-done`: hand the task to the autonomous driver
+    // (`oah auto`) instead of running one agent pass. The run's
+    // provider/model/budget/session flags carry over.
+    if args.until_done {
+        let Some(task) = args.task.clone() else {
+            return Err(anyhow!(
+                "`oah run --until-done` needs a task: oah run --until-done \"your task\""
+            ));
+        };
+        return cmd_auto(AutoArgs {
+            task: Some(task),
+            check: None,
+            max_rounds: None,
+            max_attempts: None,
+            max_wall_secs: None,
+            provider: args.provider.clone(),
+            model: args.model.clone(),
+            max_steps: args.max_steps,
+            budget_tokens: args.budget_tokens,
+            budget_cost: args.budget_cost,
+            session: args.session.clone(),
+            resume: None,
+            trace_out: args.trace_out.clone(),
+            cwd: args.cwd.clone(),
+            script: args.script.clone(),
+            single_model: args.single_model,
+            approve_all: args.approve_all,
+        })
+        .await;
+    }
     // `--resume <n>`: a bare number names a session from the
     // `oah sessions` list; an existing path always wins, and
     // anything else passes through to the usual read error.
@@ -2481,11 +2523,9 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
         if plan_on {
             eprintln!("[oah] plan mode ON (--plan) — /plan off resumes normal work");
         }
-        eprintln!("[oah] /plan toggles plan mode; /rewind lists this session's file checkpoints");
+        eprintln!("[oah] /plan toggles plan mode; /rewind lists this session's file checkpoints; /auto <task> runs a task autonomously until done");
         if let Some(n) = session::session_number(&session_path) {
-            eprintln!(
-                "[oah] this is session #{n} — resume it later with: oah sessions resume {n}"
-            );
+            eprintln!("[oah] this is session #{n} — resume it later with: oah sessions resume {n}");
         }
         // Agent teams: the chat focus. When set, plain lines go to
         // that agent as follow-ups instead of to the lead. Focus
@@ -2695,6 +2735,40 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
                         }
                     }
                     Err(e) => eprintln!("[oah] focus: {e}"),
+                }
+                continue;
+            }
+            if line == "/auto" || line.starts_with("/auto ") {
+                let task = line.strip_prefix("/auto").unwrap_or("").trim().to_string();
+                if task.is_empty() {
+                    eprintln!("[oah] usage: /auto <task> — hand a task to the autonomous driver (oah auto): it plans, spawns parallel subagents, retries/replans, and verifies, stopping only when done, blocked on you, or capped");
+                    continue;
+                }
+                eprintln!("[oah] /auto: handing the task to the autonomous driver (it runs in its own session; this chat's session is untouched)");
+                let auto_args = AutoArgs {
+                    task: Some(task),
+                    check: None,
+                    max_rounds: None,
+                    max_attempts: None,
+                    max_wall_secs: None,
+                    provider: args.provider.clone(),
+                    model: args.model.clone(),
+                    max_steps: args.max_steps,
+                    budget_tokens: args.budget_tokens,
+                    budget_cost: args.budget_cost,
+                    session: None,
+                    resume: None,
+                    trace_out: None,
+                    cwd: args.cwd.clone(),
+                    script: args.script.clone(),
+                    single_model: args.single_model,
+                    approve_all: args.approve_all,
+                };
+                match cmd_auto(auto_args).await {
+                    Ok(code) => {
+                        eprintln!("[oah] /auto finished (exit {code}) — its summary is above")
+                    }
+                    Err(e) => eprintln!("[oah] /auto failed to run: {e}"),
                 }
                 continue;
             }
@@ -3088,14 +3162,81 @@ struct LoopArgs {
     single_model: bool,
 }
 
+/// Arguments for `oah auto` (autonomous mode).
+#[derive(clap::Args)]
+struct AutoArgs {
+    /// The task to complete autonomously. Omit with `--resume`
+    /// (the task comes from the saved run state).
+    task: Option<String>,
+    /// Completion check command (`bash -c` in the working
+    /// directory; exit 0 = the task is verified complete). When
+    /// given — or when `[[checks]]` are configured — checks are
+    /// the completion evidence; otherwise a fresh-context
+    /// verifier agent judges the work against the task.
+    #[arg(long)]
+    check: Option<String>,
+    /// Maximum plan/build/verify rounds (default: `[auto]
+    /// max_rounds`, else 8).
+    #[arg(long)]
+    max_rounds: Option<usize>,
+    /// Maximum failed attempts per track before the track
+    /// escalates to the human (default: `[auto]
+    /// max_track_attempts`, else 3).
+    #[arg(long)]
+    max_attempts: Option<usize>,
+    /// Wall-clock cap in seconds for this invocation (default:
+    /// `[auto] max_wall_secs`, else 3600). Checked at wave/round
+    /// boundaries — a wave in flight is not interrupted.
+    #[arg(long)]
+    max_wall_secs: Option<u64>,
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    max_steps: Option<usize>,
+    /// Total token budget across the WHOLE run — planner,
+    /// workers, and verifiers (default: the run's configured
+    /// token budget).
+    #[arg(long)]
+    budget_tokens: Option<u64>,
+    /// Total cost budget across the WHOLE run (default: the
+    /// run's configured cost budget).
+    #[arg(long)]
+    budget_cost: Option<f64>,
+    /// Session file (default: a new `auto-<ts>.jsonl` in the
+    /// sessions directory). The run state lives beside it as
+    /// `<session>.auto.json`.
+    #[arg(long)]
+    session: Option<PathBuf>,
+    /// Resume a paused autonomous run from its session file (or
+    /// a session number, like `oah sessions`): answers the
+    /// pending human ask, if any, and keeps driving.
+    #[arg(long)]
+    resume: Option<PathBuf>,
+    /// Where to write the OpenAgentEval-format trace (default:
+    /// traces dir).
+    #[arg(long)]
+    trace_out: Option<PathBuf>,
+    /// Working directory for tools and checks.
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Script file for the fake provider (--provider fake).
+    #[arg(long)]
+    script: Option<PathBuf>,
+    /// Allow builder and verifier to share a model family
+    /// (verifier is then advisory-only).
+    #[arg(long)]
+    single_model: bool,
+    /// Approve human-only actions without asking (dangerous; off by default).
+    #[arg(long)]
+    approve_all: bool,
+}
+
 /// A copy of `setup` whose agent budgets are the given ones —
 /// the loop rebuilds each cycle's agent with the *remaining*
 /// loop budget, so the per-run gate enforces the loop total.
-fn setup_with_budgets(
-    setup: &Setup,
-    token_budget: Option<u64>,
-    cost_budget: Option<f64>,
-) -> Setup {
+fn setup_with_budgets(setup: &Setup, token_budget: Option<u64>, cost_budget: Option<f64>) -> Setup {
     let mut agent_config = setup.agent_config.clone();
     if token_budget.is_some() {
         agent_config.token_budget = token_budget;
@@ -3299,6 +3440,7 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         plan: false,
         no_checkpoints: false,
         no_code_index: false,
+        until_done: false,
     };
     let setup = setup(&run_args, false).await?;
     let mut budget = LoopBudget::new(
@@ -3539,6 +3681,1394 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
     Ok(if stop.success() { 0 } else { 2 })
 }
 
+// ---------------- auto (autonomous mode) ----------------
+
+use open_agent_harness::autonomous::{
+    AutoAsk, AutoCaps, AutoState, AutoStatus, NextStep, TrackStatus, VerifyRecord,
+};
+
+/// Build the `RunArgs` the shared `setup()` needs from auto flags.
+fn auto_run_args(args: &AutoArgs) -> RunArgs {
+    RunArgs {
+        task: args.task.clone(),
+        provider: args.provider.clone(),
+        model: args.model.clone(),
+        base_url: None,
+        spec: None,
+        require_spec: false,
+        max_steps: args.max_steps,
+        budget_tokens: args.budget_tokens,
+        budget_cost: args.budget_cost,
+        session: None,
+        resume: None,
+        trace_out: args.trace_out.clone(),
+        eval: false,
+        stream: false,
+        approve_all: args.approve_all,
+        ask: false,
+        cwd: args.cwd.clone(),
+        script: args.script.clone(),
+        single_model: args.single_model,
+        sandbox: None,
+        scope: Vec::new(),
+        plan: false,
+        no_checkpoints: false,
+        no_code_index: false,
+        until_done: false,
+    }
+}
+
+/// Recover a worker's human block from its trace meta (the agent
+/// loop records `human_wait` there when a run pauses — see
+/// humanwait.rs). The trace rendering omits the verbatim tool
+/// input; for a bash block the command text *is* the input, so
+/// the block is reconstructed with it.
+fn auto_block_from_trace(trace: &Trace) -> Option<HumanBlock> {
+    let hw = trace.meta.get("human_wait")?;
+    let get = |k: &str| hw.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let command = get("command");
+    if command.is_empty() {
+        return None;
+    }
+    Some(HumanBlock {
+        tool: {
+            let t = get("tool");
+            if t.is_empty() {
+                "bash".to_string()
+            } else {
+                t
+            }
+        },
+        input: json!({ "command": command }),
+        command,
+        instructions: get("instructions"),
+        reason: get("reason"),
+        detail: get("detail"),
+    })
+}
+
+/// The worker prompt for one track attempt. A retry carries the
+/// previous attempt's stop and output, and demands a different
+/// approach — repeating the failed path is how runs spin.
+fn auto_worker_prompt(
+    state: &AutoState,
+    track: &open_agent_harness::orchestrator::Track,
+) -> String {
+    let owned = if track.owned_files.is_empty() {
+        "(none declared)".to_string()
+    } else {
+        track.owned_files.join(", ")
+    };
+    let mut prompt = format!(
+        "You are a worker agent implementing one track of a larger task. An autonomous harness is driving the whole task: it will keep spawning workers until the task is verified complete, so finish your track fully and report honestly — do not declare the overall task done, that judgement belongs to the verifier.\n\nOVERALL TASK:\n{}\n\nYOUR TRACK: {}\n{}\nOwned files: {}\nDone criteria: {}\n\nImplement only your track. When finished, summarize what you did and how the done criteria are met.",
+        state.task, track.name, track.task, owned, track.done_criteria
+    );
+    if let Some(ts) = state.track(&track.name) {
+        if ts.attempts > 0 {
+            prompt.push_str(&format!(
+                "\n\nRETRY — attempt {}: your previous attempt at this track stopped ({}) without completing it. Take a DIFFERENT approach this time; do not repeat the failed path. The previous attempt's output was:\n{}",
+                ts.attempts + 1,
+                ts.last_stop.as_deref().unwrap_or("unknown stop"),
+                ts.last_output
+            ));
+        }
+    }
+    prompt
+}
+
+/// One verification pass over the finished work. Evidence, in
+/// the order the sources are configured: a `--check` command,
+/// the configured `[[checks]]`, or — with neither — a
+/// fresh-context verifier agent. Every configured source must
+/// pass; the gaps text feeds the replan.
+struct AutoVerification {
+    passed: bool,
+    source: String,
+    summary: String,
+    gaps: String,
+    spans: Vec<Span>,
+    usage: Usage,
+    cost_usd: Option<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn auto_verify(
+    setup: &Setup,
+    run_args: &RunArgs,
+    verifier_provider: Arc<dyn Provider>,
+    verifier_model: &str,
+    single_model: bool,
+    state: &AutoState,
+    check_cmd: &Option<String>,
+    cfg_checks: &[open_agent_harness::verify::CheckDef],
+    cwd: &Path,
+    events: &mut PrintEvents,
+) -> Result<AutoVerification> {
+    let mut sources: Vec<String> = Vec::new();
+    let mut summaries: Vec<String> = Vec::new();
+    let mut gaps: Vec<String> = Vec::new();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut usage = Usage::default();
+    let mut cost: Option<f64> = Some(0.0);
+    let mut passed = true;
+
+    if let Some(cmd) = check_cmd {
+        sources.push(format!("check: {cmd}"));
+        match open_agent_harness::looping::run_check(cmd, cwd) {
+            Ok(outcome) => {
+                let mut span = Span::new("other", "auto/check");
+                span.outputs = json!(outcome.output_tail);
+                span.error = if outcome.passed {
+                    None
+                } else {
+                    Some(format!("check exited {:?}", outcome.exit_code))
+                };
+                spans.push(span);
+                if outcome.passed {
+                    summaries.push("check passed".to_string());
+                } else {
+                    passed = false;
+                    summaries.push(format!("check failed (exit {:?})", outcome.exit_code));
+                    gaps.push(format!(
+                        "The check `{cmd}` failed (exit {:?}) with:\n{}",
+                        outcome.exit_code, outcome.output_tail
+                    ));
+                }
+            }
+            Err(why) => {
+                passed = false;
+                summaries.push(format!("check could not run: {why}"));
+                gaps.push(format!(
+                    "The check `{cmd}` could not run at all: {why}. Fix the check setup so it can run."
+                ));
+            }
+        }
+    }
+    if !cfg_checks.is_empty() {
+        sources.push("checks ([[checks]])".to_string());
+        let report = open_agent_harness::verify::verify(cfg_checks, cwd)?;
+        for r in &report.results {
+            let mut span = Span::new("other", "auto/verify-check");
+            span.inputs = json!({ "check": r.name, "checked": r.checked });
+            span.outputs = json!(r.reason);
+            span.error = if r.passed {
+                None
+            } else {
+                Some(r.reason.clone())
+            };
+            spans.push(span);
+        }
+        if report.passed {
+            summaries.push("all [[checks]] passed".to_string());
+        } else {
+            passed = false;
+            let failed: Vec<String> = report
+                .results
+                .iter()
+                .filter(|r| !r.passed)
+                .map(|r| format!("{} — {}\n{}", r.name, r.reason, r.output_tail))
+                .collect();
+            summaries.push(format!("{} check(s) failed", failed.len()));
+            gaps.push(format!(
+                "These configured checks failed:\n{}",
+                failed.join("\n")
+            ));
+        }
+    }
+    if sources.is_empty() {
+        sources.push("verifier".to_string());
+        let sections = state
+            .tracks
+            .iter()
+            .map(|ts| {
+                let track_task = state
+                    .plan
+                    .as_ref()
+                    .and_then(|p| p.tracks.iter().find(|t| t.name == ts.name))
+                    .map(|t| format!("{}\nDone criteria: {}", t.task, t.done_criteria))
+                    .unwrap_or_default();
+                format!(
+                    "### Track {} ({})\n{}\n\nWorker output:\n{}",
+                    ts.name,
+                    ts.last_stop.as_deref().unwrap_or(""),
+                    track_task,
+                    ts.last_output
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let verifier = phase_agent(
+            setup,
+            run_args,
+            phase_registry(setup, Phase::Review),
+            Phase::Review,
+            "You are the Verifier for an autonomous run — a fresh reviewer who did none of this work. Judge only whether the original task is fully satisfied by the track results, reading files with your read-only tools when the outputs are not proof enough. End with exactly one line: 'VERDICT: PASS' or 'VERDICT: BLOCK'. After a BLOCK, add a line 'GAPS:' followed by one concrete, actionable gap per line.".to_string(),
+            single_model,
+            false,
+            verifier_provider,
+            verifier_model.to_string(),
+        );
+        let out = verifier
+            .run(
+                "auto/verify",
+                vec![Message::user_text(format!(
+                    "Verify this autonomously executed task.\n\nTASK:\n{}\n\nTRACK RESULTS:\n{}",
+                    state.task, sections
+                ))],
+                None,
+                events,
+            )
+            .await?;
+        usage.add(&out.usage);
+        cost = match (cost, out.cost_usd) {
+            (Some(acc), Some(c)) => Some(acc + c),
+            _ => None,
+        };
+        let mut span = Span::new("agent", "auto/verifier");
+        span.tokens_in = out.trace.spans.iter().map(|s| s.tokens_in).sum();
+        span.tokens_out = out.trace.spans.iter().map(|s| s.tokens_out).sum();
+        span.children = out.trace.spans.clone();
+        span.meta = json!({ "stop": out.stop.as_str() });
+        spans.push(span);
+        match verdict_of(&out) {
+            Some(true) => summaries.push("verifier: VERDICT: PASS".to_string()),
+            Some(false) => {
+                passed = false;
+                summaries.push("verifier: VERDICT: BLOCK".to_string());
+                let gap_text = out
+                    .final_text
+                    .split_once("GAPS:")
+                    .map(|(_, rest)| rest.trim().to_string())
+                    .unwrap_or_else(|| out.final_text.clone());
+                gaps.push(format!(
+                    "The verifier blocked completion with these gaps:\n{gap_text}"
+                ));
+            }
+            None => {
+                // No verdict is never a pass.
+                passed = false;
+                summaries.push(format!(
+                    "verifier returned no verdict (stop: {})",
+                    out.stop.as_str()
+                ));
+                gaps.push(format!(
+                    "The verifier produced no usable verdict. Its output was:\n{}",
+                    out.final_text
+                ));
+            }
+        }
+    }
+
+    // Cost: check sources call no model, so `cost` only moves in
+    // the verifier branch (Some(0.0) when only checks ran).
+    Ok(AutoVerification {
+        passed,
+        source: sources.join(" + "),
+        summary: summaries.join("; "),
+        gaps: gaps.join("\n\n"),
+        spans,
+        usage,
+        cost_usd: cost,
+    })
+}
+
+/// Ask the human about a non-step ask at a resume (human-only
+/// track, gate denial, exhausted track). Prints the panel and
+/// reads one answer line: Enter/`done`, `skip`, `abort`; EOF is
+/// an abort, never a faked "done" — the `resolve_pending_wait`
+/// rule.
+fn auto_ask_panel(ask: &AutoAsk) -> WaitDecision {
+    let u = ui::err();
+    let (title, body_lines, done_means, skip_means): (&str, Vec<String>, &str, &str) = match ask {
+        AutoAsk::HumanOnlyTrack { track, task } => (
+            "waiting on you",
+            vec![
+                format!("Track '{track}' is a human-only procedure — no worker can do it:"),
+                format!("  {task}"),
+                String::new(),
+                "Do it yourself, in your own way, then answer.".to_string(),
+            ],
+            "mark the track complete (you did it)",
+            "drop the track — its dependents are stranded and the run ends incomplete",
+        ),
+        AutoAsk::GateDenied { track, subjects } => (
+            "waiting on you",
+            vec![
+                format!("Track '{track}' was denied human-only action(s):"),
+                format!("  {}", subjects.join("; ")),
+                String::new(),
+                "The harness will not route around the gate. Do the action yourself if it should happen.".to_string(),
+            ],
+            "retry the track (attempts reset)",
+            "drop the track — its dependents are stranded and the run ends incomplete",
+        ),
+        AutoAsk::DecisionNeeded {
+            track,
+            failure,
+            attempts,
+        } => (
+            "waiting on you",
+            vec![
+                format!("Track '{track}' failed {attempts} attempt(s) and cannot move forward on its own."),
+                format!("Last stop: {failure}"),
+                String::new(),
+                "Give it another chance (perhaps after fixing something out-of-band), or drop it.".to_string(),
+            ],
+            "retry the track (attempts reset)",
+            "drop the track — its dependents are stranded and the run ends incomplete",
+        ),
+        AutoAsk::StepBlock { .. } => unreachable!("step blocks resolve via resolve_pending_wait"),
+    };
+    let mut lines = body_lines;
+    lines.push(String::new());
+    lines.push(format!("Enter / done — {done_means}"));
+    lines.push(format!("skip — {skip_means}"));
+    lines.push("abort — end the run here (task NOT complete)".to_string());
+    if u.rich {
+        let body: Vec<String> = lines
+            .iter()
+            .flat_map(|l| {
+                if l.is_empty() {
+                    vec![String::new()]
+                } else {
+                    ui::wrap(l, u.width.saturating_sub(6))
+                }
+            })
+            .collect();
+        eprintln!("\n{}", u.panel(title, &body, ui::Role::Warn));
+    } else {
+        eprintln!("\n[oah] WAITING ON YOU");
+        for l in &lines {
+            eprintln!("[oah] {l}");
+        }
+    }
+    eprint!("[oah] your answer (Enter/done, skip, abort): ");
+    let _ = std::io::stderr().flush();
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    {
+        use std::io::BufRead as _;
+        let mut lock = stdin.lock();
+        match lock.read_line(&mut line) {
+            Ok(0) | Err(_) => return WaitDecision::Abort,
+            Ok(_) => {}
+        }
+    }
+    match line.trim().to_ascii_lowercase().as_str() {
+        "" | "done" | "y" | "yes" => WaitDecision::Done,
+        "skip" => WaitDecision::Skip,
+        _ => WaitDecision::Abort,
+    }
+}
+
+/// `oah auto "<task>"`: the completion-driven driver (see
+/// docs/AUTONOMOUS.md). Plans the task as a track graph, runs the
+/// ready frontier as parallel delegated workers, retries failed
+/// tracks with changed approaches, replans from verification
+/// gaps, and verifies completion against evidence. Stops only on
+/// verified completion, a genuine human block (`waiting_human`,
+/// resumable), or a configured cap (honest NOT-complete). Exit 0
+/// only when verification passed.
+async fn cmd_auto(args: AutoArgs) -> Result<i32> {
+    use open_agent_harness::looping::LoopBudget;
+
+    let invocation_started = std::time::Instant::now();
+    let resuming = args.resume.is_some();
+
+    // Session + state paths. A resume names the session (path or
+    // `oah sessions` number); a fresh run refuses to mix into an
+    // existing session/state.
+    let session_path = if let Some(resume) = &args.resume {
+        session::resolve_resume_arg(resume)?
+    } else if let Some(p) = &args.session {
+        p.clone()
+    } else {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        session::sessions_dir()?.join(format!("auto-{ts}.jsonl"))
+    };
+    let state_path = AutoState::state_path_for(&session_path);
+
+    let mut state: AutoState = if resuming {
+        if !state_path.exists() {
+            return Err(anyhow!(
+                "no autonomous run state beside {} — was that session an `oah auto` run?",
+                session_path.display()
+            ));
+        }
+        AutoState::load(&state_path)?
+    } else {
+        let Some(task) = args.task.clone() else {
+            return Err(anyhow!(
+                "`oah auto` needs a task: oah auto \"your task\" (or --resume <session>)"
+            ));
+        };
+        if state_path.exists() || session_path.exists() {
+            return Err(anyhow!(
+                "session {} already exists — resume it with `oah auto --resume {}`, or pick a new --session",
+                session_path.display(),
+                session_path.display()
+            ));
+        }
+        AutoState::new(&task)
+    };
+    if state.status == AutoStatus::Complete {
+        println!(
+            "{}",
+            open_agent_harness::autonomous::render_summary(&state, &session_path)
+        );
+        eprintln!("[oah] auto: this run already completed and verified — nothing to resume.");
+        return Ok(0);
+    }
+
+    // Shared setup (provider, budgets, gates, registry).
+    let run_args = auto_run_args(&args);
+    let setup = setup(&run_args, false).await?;
+    let cfg = open_agent_harness::config::load()?;
+
+    // Caps: flags > [auto] config > defaults; the token/cost
+    // budgets are the run's budgets (flags/config via setup).
+    let cfg_auto = cfg.auto_caps()?;
+    let mut caps = AutoCaps {
+        max_rounds: args
+            .max_rounds
+            .or_else(|| cfg_auto.as_ref().and_then(|a| a.max_rounds))
+            .unwrap_or(open_agent_harness::autonomous::DEFAULT_MAX_ROUNDS),
+        max_track_attempts: args
+            .max_attempts
+            .or_else(|| cfg_auto.as_ref().and_then(|a| a.max_track_attempts))
+            .unwrap_or(open_agent_harness::autonomous::DEFAULT_MAX_TRACK_ATTEMPTS),
+        max_wall_secs: args
+            .max_wall_secs
+            .or_else(|| cfg_auto.as_ref().and_then(|a| a.max_wall_secs))
+            .or(Some(open_agent_harness::autonomous::DEFAULT_MAX_WALL_SECS)),
+        token_budget: setup.agent_config.token_budget,
+        cost_budget_usd: setup.agent_config.cost_budget_usd,
+    };
+    // A zero cap from a flag is a hard error, not "no cap"
+    // (fail-closed, the loop-mode rule) — validate() enforces it.
+    if args.max_rounds == Some(0) {
+        caps.max_rounds = 0;
+    }
+    if args.max_attempts == Some(0) {
+        caps.max_track_attempts = 0;
+    }
+    if args.max_wall_secs == Some(0) {
+        caps.max_wall_secs = Some(0);
+    }
+    caps.validate()?;
+
+    let cwd = args
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    if resuming {
+        eprintln!(
+            "[oah] auto: resuming {} — task: {}",
+            session_path.display(),
+            state.task
+        );
+    }
+    eprintln!(
+        "[oah] auto: running until done; caps: {} | session: {}",
+        caps.describe(),
+        session_path.display()
+    );
+    state.save(&state_path)?;
+
+    let mut writer = SessionWriter::create(&session_path)?;
+    let mut events = PrintEvents::new();
+    let mut spans: Vec<Span> = Vec::new();
+    // Whole-run spend: seeded from the saved state on a resume,
+    // so the budgets bind across invocations of the same run.
+    let mut budget = LoopBudget::new(caps.token_budget, caps.cost_budget_usd);
+    budget.spent_tokens = state.spent_tokens;
+    budget.spent_cost = state.spent_cost;
+
+    // ---- resume: answer the pending ask before driving ----
+    if resuming {
+        if let Some(ask) = state.ask.clone() {
+            state.ask = None;
+            match &ask {
+                AutoAsk::StepBlock { track, block } => {
+                    let lead = make_agent(&setup, &run_args);
+                    let mut messages: Vec<Message> = Vec::new();
+                    match resolve_pending_wait(block, true, &lead, &mut writer, &mut messages).await
+                    {
+                        Some(2) => {
+                            // Still walled (or nobody answered):
+                            // refresh the stored block from the
+                            // session and stay paused.
+                            if let Some(fresh) = session::pending_human_wait(&session_path) {
+                                state.ask = Some(AutoAsk::StepBlock {
+                                    track: track.clone(),
+                                    block: fresh,
+                                });
+                            } else {
+                                state.ask = Some(ask.clone());
+                            }
+                            state.status = AutoStatus::WaitingHuman;
+                            state.save(&state_path)?;
+                            eprintln!(
+                                "[oah] auto: still waiting on a human — see the panel above."
+                            );
+                            return Ok(2);
+                        }
+                        Some(_) => {
+                            state.status = AutoStatus::Incomplete;
+                            state.stop_detail = Some("ended by the human at resume".to_string());
+                            return auto_finalize(
+                                &setup,
+                                &run_args,
+                                &mut state,
+                                &state_path,
+                                &session_path,
+                                spans,
+                                &budget,
+                            );
+                        }
+                        None => {
+                            state.reset_track(track);
+                        }
+                    }
+                }
+                AutoAsk::HumanOnlyTrack { track, .. } => match auto_ask_panel(&ask) {
+                    WaitDecision::Done => {
+                        state.complete_track(
+                            track,
+                            "",
+                            Some("completed by the human out-of-band".to_string()),
+                        );
+                        let _ = writer.write_event(&SessionEvent::HumanWaitResolved {
+                            resolution: "done".to_string(),
+                        });
+                    }
+                    WaitDecision::Skip => {
+                        state.drop_track(track, "dropped by the human at resume");
+                        let _ = writer.write_event(&SessionEvent::HumanWaitResolved {
+                            resolution: "skipped".to_string(),
+                        });
+                    }
+                    WaitDecision::Abort => {
+                        state.status = AutoStatus::Incomplete;
+                        state.stop_detail = Some("ended by the human at resume".to_string());
+                        return auto_finalize(
+                            &setup,
+                            &run_args,
+                            &mut state,
+                            &state_path,
+                            &session_path,
+                            spans,
+                            &budget,
+                        );
+                    }
+                },
+                AutoAsk::GateDenied { track, .. } | AutoAsk::DecisionNeeded { track, .. } => {
+                    match auto_ask_panel(&ask) {
+                        WaitDecision::Done => {
+                            state.reset_track(track);
+                            let _ = writer.write_event(&SessionEvent::HumanWaitResolved {
+                                resolution: "done".to_string(),
+                            });
+                        }
+                        WaitDecision::Skip => {
+                            state.drop_track(track, "dropped by the human at resume");
+                            let _ = writer.write_event(&SessionEvent::HumanWaitResolved {
+                                resolution: "skipped".to_string(),
+                            });
+                        }
+                        WaitDecision::Abort => {
+                            state.status = AutoStatus::Incomplete;
+                            state.stop_detail = Some("ended by the human at resume".to_string());
+                            return auto_finalize(
+                                &setup,
+                                &run_args,
+                                &mut state,
+                                &state_path,
+                                &session_path,
+                                spans,
+                                &budget,
+                            );
+                        }
+                    }
+                }
+            }
+            state.status = AutoStatus::Running;
+            state.stop_detail = None;
+            state.save(&state_path)?;
+        } else {
+            state.status = AutoStatus::Running;
+            state.save(&state_path)?;
+        }
+    }
+
+    // ---- roles + providers (the orchestrate resolution) ----
+    let single_model = args.single_model || setup.provider_id == "fake";
+    if setup.provider_id == "fake" && !args.single_model {
+        eprintln!("[oah] auto: note: the scripted fake provider is a single-model demo — the verifier is advisory-only, not independent.");
+    }
+    let pins = match &cfg.orchestrator {
+        Some(section) => section.role_pins()?,
+        None => open_agent_harness::orchestrator::RolePins::default(),
+    };
+    let roles = match open_agent_harness::orchestrator::resolve_roles_pinned(
+        &setup.provider_id,
+        &setup.model,
+        &pins,
+        single_model,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(
+                "[oah] auto: WARNING: {e}; proceeding with a same-family verifier (advisory-only)"
+            );
+            open_agent_harness::orchestrator::resolve_roles_pinned(
+                &setup.provider_id,
+                &setup.model,
+                &pins,
+                true,
+            )?
+        }
+    };
+    for w in &roles.warnings {
+        eprintln!("[oah] auto: warning: {w}");
+    }
+    let mut role_providers: std::collections::HashMap<(String, String), Arc<dyn Provider>> =
+        std::collections::HashMap::new();
+    role_providers.insert(
+        (setup.provider_id.clone(), setup.model.clone()),
+        setup.provider.clone(),
+    );
+    let planner_provider = build_role_provider(
+        &mut role_providers,
+        "planner",
+        &roles.planner,
+        &args.script,
+        cfg.api_key.as_deref(),
+    )
+    .await?;
+    let executor_provider = build_role_provider(
+        &mut role_providers,
+        "executor",
+        &roles.executor,
+        &args.script,
+        cfg.api_key.as_deref(),
+    )
+    .await?;
+    let verifier_provider = build_role_provider(
+        &mut role_providers,
+        "verifier",
+        &roles.verifier,
+        &args.script,
+        cfg.api_key.as_deref(),
+    )
+    .await?;
+
+    // ---- plan (round 1; skipped on a resume that has one) ----
+    if state.plan.is_none() {
+        eprintln!("[oah] auto: planning — decomposing the task into tracks");
+        let planner = phase_agent(
+            &setup,
+            &run_args,
+            phase_registry(&setup, Phase::Plan),
+            Phase::Plan,
+            "You are the Planner for an autonomous run. Read the task, inspect the workspace with read-only tools (read, grep, glob, ls), and decompose the work into a track graph. Do not write or edit files and do not run commands.".to_string(),
+            single_model,
+            false,
+            planner_provider.clone(),
+            roles.planner.model.clone(),
+        );
+        let plan_prompt = format!(
+            "Plan this task for an autonomous run.\n\nTASK:\n{}\n\nThe harness will execute your plan with parallel worker subagents, retry failures with changed approaches, and verify the result against evidence — no human will answer questions mid-run, so decide ordinary questions yourself and record them as assumptions.\n\nEnd your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\", \"blocked_by\": [\"names of tracks that must finish first\"], \"human_only\": false}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers. Only declare blocked_by for true dependencies; a track that is itself a human-only procedure (a credential step, a physical action, an approval only a person can give) gets \"human_only\": true. Also end your reply with a fenced ```json block of the form {{\"assumptions\": [\"what you assumed rather than verified\"]}} — do NOT return open questions; an unanswered question stalls the run, an assumption can be corrected later.",
+            state.task
+        );
+        let mut plan_outcome = None;
+        for attempt in 1..=2 {
+            let out = planner
+                .run(
+                    "auto/plan",
+                    vec![Message::user_text(plan_prompt.clone())],
+                    Some(&mut writer),
+                    &mut events,
+                )
+                .await?;
+            budget.record(&out.usage, out.cost_usd);
+            state.record_spend(&out.usage, out.cost_usd);
+            let mut span = Span::new("agent", "auto/plan");
+            span.tokens_in = out.trace.spans.iter().map(|s| s.tokens_in).sum();
+            span.tokens_out = out.trace.spans.iter().map(|s| s.tokens_out).sum();
+            span.children = out.trace.spans.clone();
+            span.meta = json!({ "stop": out.stop.as_str(), "attempt": attempt });
+            spans.push(span);
+            if out.stop == open_agent_harness::agent::AgentStop::Completed {
+                plan_outcome = Some(out);
+                break;
+            }
+            eprintln!(
+                "[oah] auto: planner attempt {attempt} stopped ({}); {}",
+                out.stop.as_str(),
+                if attempt < 2 {
+                    "retrying once"
+                } else {
+                    "giving up"
+                }
+            );
+        }
+        let Some(plan_outcome) = plan_outcome else {
+            state.status = AutoStatus::Failed;
+            state.stop_detail = Some("the planner did not complete after 2 attempts".to_string());
+            return auto_finalize(
+                &setup,
+                &run_args,
+                &mut state,
+                &state_path,
+                &session_path,
+                spans,
+                &budget,
+            );
+        };
+        let notes = open_agent_harness::orchestrator::extract_plan_notes(&plan_outcome.final_text);
+        state.assumptions = notes.assumptions.clone();
+        if !notes.open_questions.is_empty() {
+            // Auto mode never blocks on a planner question: the
+            // questions are surfaced as assumptions (the planner
+            // was instructed to decide), and the run proceeds.
+            eprintln!(
+                "[oah] auto: the planner returned {} open question(s); per autonomous mode they are treated as assumptions, not blockers:",
+                notes.open_questions.len()
+            );
+            for q in &notes.open_questions {
+                eprintln!("  - {q}");
+                state
+                    .assumptions
+                    .push(format!("planner question decided by assumption: {q}"));
+            }
+        }
+        if !state.assumptions.is_empty() {
+            eprintln!("[oah] auto: planner assumptions (surfaced, not verified):");
+            for a in &state.assumptions {
+                eprintln!("  - {a}");
+            }
+        }
+        let plan = match open_agent_harness::orchestrator::extract_swarm_plan(
+            &plan_outcome.final_text,
+        ) {
+            Some(p) if p.validate().is_ok() => {
+                eprintln!(
+                    "[oah] auto: plan — {} track(s), {} verifier(s)",
+                    p.worker_count(),
+                    p.verifier_count()
+                );
+                p
+            }
+            _ => {
+                eprintln!("[oah] auto: the planner produced no valid track plan — running the task as a single track");
+                open_agent_harness::orchestrator::SwarmPlan {
+                    tracks: vec![open_agent_harness::orchestrator::Track {
+                        name: "task".to_string(),
+                        task: state.task.clone(),
+                        owned_files: Vec::new(),
+                        done_criteria: "the task is complete".to_string(),
+                        blocked_by: Vec::new(),
+                        human_only: false,
+                    }],
+                    verifiers: 1,
+                }
+            }
+        };
+        state.set_plan(plan);
+        state.save(&state_path)?;
+        if let Some(plan) = &state.plan {
+            let report = plan.frontier_report(
+                &Default::default(),
+                &Default::default(),
+                &state
+                    .tracks
+                    .iter()
+                    .filter(|t| t.status == TrackStatus::HumanBlocked)
+                    .map(|t| t.name.clone())
+                    .collect(),
+            );
+            eprint!(
+                "{}",
+                report
+                    .render()
+                    .replace("frontier report:", "[oah] auto: plan frontier:")
+            );
+        }
+    }
+
+    // ---- the driver loop ----
+    let wall_exceeded = |caps: &AutoCaps| -> bool {
+        caps.max_wall_secs
+            .map(|max| invocation_started.elapsed().as_secs() >= max)
+            .unwrap_or(false)
+    };
+    loop {
+        // Cap checks before any further spend.
+        if let Some(why) = budget.exhausted() {
+            state.status = AutoStatus::CapStop;
+            state.cap = Some(if why.starts_with("token") {
+                "token budget".to_string()
+            } else {
+                "cost budget".to_string()
+            });
+            state.stop_detail = Some(why);
+            break;
+        }
+        if wall_exceeded(&caps) {
+            state.status = AutoStatus::CapStop;
+            state.cap = Some("wall clock".to_string());
+            state.stop_detail = Some(format!(
+                "wall-clock cap of {}s reached",
+                caps.max_wall_secs.unwrap_or(0)
+            ));
+            break;
+        }
+        if state.round > caps.max_rounds {
+            state.status = AutoStatus::CapStop;
+            state.cap = Some("rounds".to_string());
+            state.stop_detail = Some(format!(
+                "round cap of {} reached with the task not verified complete",
+                caps.max_rounds
+            ));
+            break;
+        }
+
+        // Build waves for this round: the ready frontier runs
+        // concurrently; failures retry in later waves.
+        let plan_tracks: Vec<open_agent_harness::orchestrator::Track> = state
+            .plan
+            .as_ref()
+            .map(|p| p.tracks.clone())
+            .unwrap_or_default();
+        let mut owned: Vec<String> = plan_tracks
+            .iter()
+            .flat_map(|t| t.owned_files.iter().cloned())
+            .collect();
+        owned.sort();
+        owned.dedup();
+        let build_registry = if owned.is_empty() {
+            setup.registry.clone()
+        } else {
+            eprintln!(
+                "[oah] auto: write scope enforced for workers: [{}]",
+                owned.join(", ")
+            );
+            Arc::new(setup.registry.clone_with_scope(owned))
+        };
+        let mut budget_stop: Option<String> = None;
+        while budget_stop.is_none() {
+            let ready = state.ready();
+            if ready.is_empty() {
+                break;
+            }
+            if wall_exceeded(&caps) {
+                budget_stop = Some(format!(
+                    "wall-clock cap of {}s reached",
+                    caps.max_wall_secs.unwrap_or(0)
+                ));
+                state.cap = Some("wall clock".to_string());
+                break;
+            }
+            if let Some(why) = budget.exhausted() {
+                state.cap = Some(
+                    if why.starts_with("token") {
+                        "token budget"
+                    } else {
+                        "cost budget"
+                    }
+                    .to_string(),
+                );
+                budget_stop = Some(why);
+                break;
+            }
+            // The wave's coordinator is built per wave with the
+            // budget that remains, so the per-run gate enforces
+            // the whole-run total (the loop-mode pattern).
+            let wave_setup =
+                setup_with_budgets(&setup, budget.remaining_tokens(), budget.remaining_cost());
+            let coordinator = {
+                let mut c = phase_agent(
+                    &wave_setup,
+                    &run_args,
+                    build_registry.clone(),
+                    Phase::Build,
+                    "You are the Executor. Carry out the build work: implement the change, using write/edit/bash as needed. Own the files listed in your track.".to_string(),
+                    single_model,
+                    true,
+                    executor_provider.clone(),
+                    roles.executor.model.clone(),
+                );
+                // Subtasks route individually when the router is
+                // on (a phase-agent limit orchestrate keeps; auto
+                // lifts it — every worker delegation is a fresh
+                // routing decision, retries included).
+                c.router = setup.router.clone();
+                c.fallback = setup.fallback.clone();
+                Arc::new(c)
+            };
+            let wave_no = spans
+                .iter()
+                .filter(|s| s.name.starts_with("auto/wave"))
+                .count()
+                + 1;
+            eprintln!(
+                "[oah] auto: round {} wave {}: {}",
+                state.round,
+                wave_no,
+                ready.join(", ")
+            );
+            let mut handles = Vec::new();
+            for name in &ready {
+                let track = plan_tracks
+                    .iter()
+                    .find(|t| &t.name == name)
+                    .cloned()
+                    .expect("ready track exists in the plan");
+                let prompt = auto_worker_prompt(&state, &track);
+                let c = coordinator.clone();
+                handles.push((
+                    name.clone(),
+                    tokio::spawn(async move {
+                        let mut ev = NullEvents;
+                        c.run_delegated("auto/build", &prompt, "auto wave", &mut ev)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }),
+                ));
+            }
+            let mut wave_span = Span::new("agent", &format!("auto/wave-{}", wave_no));
+            for (name, h) in handles {
+                let r = match h.await {
+                    Ok(r) => r,
+                    Err(e) => Err(format!("worker task failed to join: {e}")),
+                };
+                match r {
+                    Ok(o) => {
+                        budget.record(&o.usage, o.cost_usd);
+                        state.record_spend(&o.usage, o.cost_usd);
+                        let mut span = Span::new("agent", &format!("auto/worker:{name}"));
+                        span.tokens_in = o.trace.spans.iter().map(|s| s.tokens_in).sum();
+                        span.tokens_out = o.trace.spans.iter().map(|s| s.tokens_out).sum();
+                        span.children = o.trace.spans.clone();
+                        span.meta = json!({ "stop": o.stop.as_str(), "steps": o.steps });
+                        if o.stop != open_agent_harness::agent::AgentStop::Completed {
+                            span.error = Some(format!("worker stopped: {}", o.stop.as_str()));
+                        }
+                        wave_span.children.push(span);
+                        use open_agent_harness::agent::AgentStop as S;
+                        match &o.stop {
+                            S::Completed => {
+                                eprintln!(
+                                    "[oah] auto: worker '{name}': completed ({} steps)",
+                                    o.steps
+                                );
+                                state.complete_track(&name, &o.text, None);
+                            }
+                            S::WaitingHuman(_) => {
+                                if let Some(block) = auto_block_from_trace(&o.trace) {
+                                    eprintln!(
+                                        "[oah] auto: worker '{name}': paused on a human action — {}",
+                                        block.instructions
+                                    );
+                                    let _ = writer.write_event(&SessionEvent::HumanWait {
+                                        block: block.clone(),
+                                    });
+                                    state.human_block_track(
+                                        &name,
+                                        AutoAsk::StepBlock {
+                                            track: name.clone(),
+                                            block,
+                                        },
+                                        &o.text,
+                                    );
+                                } else {
+                                    let exhausted = state.fail_track(
+                                        &name,
+                                        "waiting_human (no block recorded)",
+                                        &o.text,
+                                        caps.max_track_attempts,
+                                    );
+                                    eprintln!(
+                                        "[oah] auto: worker '{name}': stopped waiting_human without a recorded block — counted as a failed attempt{}",
+                                        if exhausted { " (attempts exhausted)" } else { "" }
+                                    );
+                                }
+                            }
+                            S::TokenBudget | S::CostBudget => {
+                                budget_stop = Some(format!(
+                                    "worker '{name}' stopped on the {} budget",
+                                    if matches!(o.stop, S::TokenBudget) {
+                                        "token"
+                                    } else {
+                                        "cost"
+                                    }
+                                ));
+                                state.cap = Some(
+                                    if matches!(o.stop, S::TokenBudget) {
+                                        "token budget"
+                                    } else {
+                                        "cost budget"
+                                    }
+                                    .to_string(),
+                                );
+                                state.fail_track(
+                                    &name,
+                                    o.stop.as_str(),
+                                    &o.text,
+                                    caps.max_track_attempts,
+                                );
+                            }
+                            _ => {
+                                let blocks = human_only_blocks_in_trace(&o.trace);
+                                if !blocks.is_empty() {
+                                    eprintln!(
+                                        "[oah] auto: worker '{name}': blocked on human-only action(s): {}",
+                                        blocks.join(", ")
+                                    );
+                                    state.human_block_track(
+                                        &name,
+                                        AutoAsk::GateDenied {
+                                            track: name.clone(),
+                                            subjects: blocks,
+                                        },
+                                        &o.text,
+                                    );
+                                } else {
+                                    let exhausted = state.fail_track(
+                                        &name,
+                                        o.stop.as_str(),
+                                        &o.text,
+                                        caps.max_track_attempts,
+                                    );
+                                    eprintln!(
+                                        "[oah] auto: worker '{name}': {} (attempt {}/{}){}",
+                                        o.stop.as_str(),
+                                        state.track(&name).map(|t| t.attempts).unwrap_or(0),
+                                        caps.max_track_attempts,
+                                        if exhausted {
+                                            " — attempts exhausted, escalating"
+                                        } else {
+                                            " — will retry with a changed approach"
+                                        }
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let exhausted =
+                            state.fail_track(&name, "provider_error", &e, caps.max_track_attempts);
+                        eprintln!(
+                            "[oah] auto: worker '{name}': FAILED — {e}{}",
+                            if exhausted {
+                                " (attempts exhausted)"
+                            } else {
+                                ""
+                            }
+                        );
+                        let mut span = Span::new("agent", &format!("auto/worker:{name}"));
+                        span.error = Some(e);
+                        span.meta = json!({ "stop": "failed" });
+                        wave_span.children.push(span);
+                    }
+                }
+            }
+            spans.push(wave_span);
+            state.save(&state_path)?;
+        }
+        if let Some(why) = budget_stop {
+            state.status = AutoStatus::CapStop;
+            if state.cap.is_none() {
+                state.cap = Some("budget".to_string());
+            }
+            state.stop_detail = Some(why);
+            break;
+        }
+
+        // Nothing is ready: the state machine decides — verify,
+        // wait for a human, or end honestly.
+        match open_agent_harness::autonomous::next_step(&state) {
+            NextStep::WaitHuman(ask) => {
+                state.status = AutoStatus::WaitingHuman;
+                state.stop_detail = Some(format!("waiting on a human: {}", ask.describe()));
+                state.ask = Some(ask);
+                break;
+            }
+            NextStep::Incomplete(why) => {
+                state.status = AutoStatus::Incomplete;
+                state.stop_detail = Some(why);
+                break;
+            }
+            NextStep::Failed(why) => {
+                state.status = AutoStatus::Failed;
+                state.stop_detail = Some(why);
+                break;
+            }
+            NextStep::Verify => {}
+        }
+
+        // ---- verification ----
+        eprintln!("[oah] auto: all tracks done — verifying completion");
+        let verify_setup =
+            setup_with_budgets(&setup, budget.remaining_tokens(), budget.remaining_cost());
+        let v = auto_verify(
+            &verify_setup,
+            &run_args,
+            verifier_provider.clone(),
+            &roles.verifier.model,
+            single_model,
+            &state,
+            &args.check,
+            &cfg.checks,
+            &cwd,
+            &mut events,
+        )
+        .await?;
+        budget.record(&v.usage, v.cost_usd);
+        state.record_spend(&v.usage, v.cost_usd);
+        spans.extend(v.spans);
+        state.verifications.push(VerifyRecord {
+            round: state.round,
+            source: v.source.clone(),
+            passed: v.passed,
+            summary: v.summary.clone(),
+        });
+        state.save(&state_path)?;
+        if v.passed {
+            eprintln!("[oah] auto: verification PASSED ({})", v.summary);
+            state.status = AutoStatus::Complete;
+            state.stop_detail = Some(format!("verification passed: {}", v.summary));
+            break;
+        }
+        eprintln!(
+            "[oah] auto: verification FAILED ({}) — replanning from the gaps",
+            v.summary
+        );
+        // ---- replan from the gaps ----
+        state.round += 1;
+        if state.round > caps.max_rounds {
+            state.status = AutoStatus::CapStop;
+            state.cap = Some("rounds".to_string());
+            state.stop_detail = Some(format!(
+                "verification still failing after {} round(s); round cap {} reached",
+                state.round - 1,
+                caps.max_rounds
+            ));
+            break;
+        }
+        let plan_state_lines = state
+            .tracks
+            .iter()
+            .map(|ts| {
+                format!(
+                    "- {} [{:?}] {}",
+                    ts.name,
+                    ts.status,
+                    state
+                        .plan
+                        .as_ref()
+                        .and_then(|p| p.tracks.iter().find(|t| t.name == ts.name))
+                        .map(|t| t.task.clone())
+                        .unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let replanner = phase_agent(
+            &setup,
+            &run_args,
+            phase_registry(&setup, Phase::Plan),
+            Phase::Plan,
+            "You are the Planner for an autonomous run, replanning after a failed verification. Read-only tools only.".to_string(),
+            single_model,
+            false,
+            planner_provider.clone(),
+            roles.planner.model.clone(),
+        );
+        let replan_prompt = format!(
+            "Replan the remaining work for an autonomous run.\n\nTASK:\n{}\n\nCURRENT PLAN STATE:\n{}\n\nVERIFICATION FAILED with these gaps:\n{}\n\nEnd your reply with a delta swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\", \"blocked_by\": [\"...\"], \"human_only\": false}}], \"verifiers\": N}}: tracks to ADD, or existing tracks to REDO (same name, revised task). Include only tracks that address the gaps — work already done stays done unless a gap names it.",
+            state.task, plan_state_lines, v.gaps
+        );
+        let mut merged = false;
+        match replanner
+            .run(
+                "auto/replan",
+                vec![Message::user_text(replan_prompt)],
+                Some(&mut writer),
+                &mut events,
+            )
+            .await
+        {
+            Ok(out) => {
+                budget.record(&out.usage, out.cost_usd);
+                state.record_spend(&out.usage, out.cost_usd);
+                let mut span = Span::new("agent", "auto/replan");
+                span.tokens_in = out.trace.spans.iter().map(|s| s.tokens_in).sum();
+                span.tokens_out = out.trace.spans.iter().map(|s| s.tokens_out).sum();
+                span.children = out.trace.spans.clone();
+                span.meta = json!({ "stop": out.stop.as_str(), "round": state.round });
+                spans.push(span);
+                if let Some(delta) =
+                    open_agent_harness::orchestrator::extract_swarm_plan(&out.final_text)
+                {
+                    match state.merge_delta(&delta) {
+                        Ok(touched) => {
+                            eprintln!(
+                                "[oah] auto: replanned — {} track(s) added or redone: {}",
+                                touched.len(),
+                                touched.join(", ")
+                            );
+                            merged = true;
+                        }
+                        Err(e) => {
+                            eprintln!("[oah] auto: replan merge rejected ({e}); falling back to a fix-up track");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[oah] auto: replan run failed ({e}); falling back to a fix-up track");
+            }
+        }
+        if !merged {
+            let fixup =
+                open_agent_harness::autonomous::fixup_track(state.round, &state.task, &v.gaps);
+            let delta = open_agent_harness::orchestrator::SwarmPlan {
+                tracks: vec![fixup],
+                verifiers: 1,
+            };
+            match state.merge_delta(&delta) {
+                Ok(touched) => {
+                    eprintln!("[oah] auto: fix-up track added: {}", touched.join(", "));
+                }
+                Err(e) => {
+                    state.status = AutoStatus::Failed;
+                    state.stop_detail = Some(format!("could not merge a fix-up track: {e}"));
+                    break;
+                }
+            }
+        }
+        state.save(&state_path)?;
+    }
+
+    auto_finalize(
+        &setup,
+        &run_args,
+        &mut state,
+        &state_path,
+        &session_path,
+        spans,
+        &budget,
+    )
+}
+
+/// Close out an autonomous run: persist the state, write the
+/// run's trace (status + `auto` meta + the `human_wait` meta when
+/// paused, so lessons/outcomes/artifacts treat it like any other
+/// run), emit the handoff wizard for procedure-shaped asks,
+/// print the stdout summary, and return the exit code (0 only on
+/// verified completion).
+fn auto_finalize(
+    setup: &Setup,
+    run_args: &RunArgs,
+    state: &mut AutoState,
+    state_path: &Path,
+    session_path: &Path,
+    spans: Vec<Span>,
+    budget: &open_agent_harness::looping::LoopBudget,
+) -> Result<i32> {
+    state.spent_tokens = budget.spent_tokens;
+    state.spent_cost = budget.spent_cost;
+    state.save(state_path)?;
+
+    let mut builder = TraceBuilder::new("auto/run", &setup.model);
+    builder.trace.meta["provider"] = json!(setup.provider_id);
+    builder.trace.meta["auto"] = json!({
+        "status": state.status.as_str(),
+        "rounds": state.round,
+        "cap": state.cap,
+        "stop_detail": state.stop_detail,
+        "tracks": state.tracks.iter().map(|t| json!({
+            "name": t.name,
+            "status": format!("{:?}", t.status),
+            "attempts": t.attempts,
+            "note": t.note,
+        })).collect::<Vec<_>>(),
+        "verifications": state.verifications.iter().map(|v| json!({
+            "round": v.round,
+            "source": v.source,
+            "passed": v.passed,
+            "summary": v.summary,
+        })).collect::<Vec<_>>(),
+        "assumptions": state.assumptions,
+    });
+    if let Some(ask) = &state.ask {
+        let (command, action) = ask.human_wait_pair();
+        builder.trace.meta["human_wait"] = HumanBlock {
+            tool: "auto".to_string(),
+            command,
+            input: json!({}),
+            instructions: action,
+            reason: format!("auto ask: {}", ask.track()),
+            detail: state.stop_detail.clone().unwrap_or_default(),
+        }
+        .to_json();
+        builder.trace.meta["auto_ask"] = serde_json::to_value(ask).unwrap_or(json!(null));
+    }
+    for span in spans {
+        builder.push(span);
+    }
+    let summary_text = open_agent_harness::autonomous::render_summary(state, session_path);
+    let trace = builder.finish(
+        state.status.trace_status(),
+        json!(summary_text),
+        budget.spent_cost.is_none(),
+    );
+    let tp = trace_path(run_args)?;
+    std::fs::write(&tp, trace.to_json())?;
+    eprintln!("[oah] trace (OpenAgentEval format): {}", tp.display());
+    record_run_in_graph_and_memory(&trace, session_path);
+    capture_lessons(&trace, None);
+    capture_outcome(&trace, None);
+    capture_artifact(&trace, None, Vec::new());
+
+    // Procedure-shaped asks get the staged handoff wizard, like
+    // the loop's human-only stop and the orchestrate gate blocks.
+    if let Some(ask) = &state.ask {
+        let wizard_worthy = matches!(
+            ask,
+            AutoAsk::HumanOnlyTrack { .. } | AutoAsk::GateDenied { .. }
+        );
+        if wizard_worthy {
+            let (command, _) = ask.human_wait_pair();
+            let cwd = run_args
+                .cwd
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            match open_agent_harness::wizard::emit_handoff_wizard(
+                &[command],
+                &open_agent_harness::wizard::resume_command(),
+                &cwd,
+                "oah-wizard-auto.sh",
+            ) {
+                Ok(path) => eprintln!(
+                    "[oah] auto: handoff wizard: {} — walk it to do the human stages, then resume",
+                    path.display()
+                ),
+                Err(e) => eprintln!("[oah] warning: could not emit handoff wizard: {e}"),
+            }
+        }
+    }
+
+    print!("{summary_text}");
+    Ok(if state.status.success() { 0 } else { 2 })
+}
+
 // ---------------- orchestrate ----------------
 
 /// Build the `RunArgs` the shared `setup()` needs from orchestrate flags.
@@ -3568,6 +5098,7 @@ fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
         plan: false,
         no_checkpoints: false,
         no_code_index: false,
+        until_done: false,
     }
 }
 
@@ -5130,6 +6661,17 @@ human_only = [
 # overrides this; the built-in default is 10.
 # [loop]
 # max_cycles = 10
+
+# Autonomous mode caps for `oah auto` (the run-until-done
+# driver): rounds of plan/build/verify, failed attempts per
+# track before the track escalates to the human, and the
+# wall-clock cap per invocation. The --max-rounds /
+# --max-attempts / --max-wall-secs flags override these; the
+# built-in defaults are 8 / 3 / 3600.
+# [auto]
+# max_rounds = 8
+# max_track_attempts = 3
+# max_wall_secs = 3600
 
 # Lifecycle hooks: shell commands fired on loop events (run_started,
 # run_finished, pre_tool, post_tool, pre_compaction, budget_warning,
@@ -7865,6 +9407,7 @@ async fn cmd_sessions(action: Option<SessionsAction>) -> Result<i32> {
                 plan: false,
                 no_checkpoints: false,
                 no_code_index: false,
+                until_done: false,
             };
             cmd_run(args, true).await
         }
@@ -8408,6 +9951,7 @@ async fn cmd_diagnose(
         plan: false,
         no_checkpoints: false,
         no_code_index: false,
+        until_done: false,
     };
     let setup = setup(&run_args, false).await?;
     let agent = make_agent(&setup, &run_args);
@@ -8816,6 +10360,7 @@ async fn cmd_verify(
             plan: false,
             no_checkpoints: false,
             no_code_index: false,
+            until_done: false,
         };
         let setup = setup(&run_args, false).await?;
         let report = run_two_axis_review(
@@ -8879,6 +10424,7 @@ async fn main() {
     let result: Result<i32> = match cli.command {
         Command::Run(args) => cmd_run(args, false).await,
         Command::Loop(args) => cmd_loop(args).await,
+        Command::Auto(args) => cmd_auto(args).await,
         Command::Chat(args) => cmd_run(args, true).await,
         Command::Route { task } => cmd_route(&task),
         Command::Auth { action } => cmd_auth(action).await.map(|_| 0),

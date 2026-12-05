@@ -42,6 +42,11 @@
 //!   fed into the next cycle), with one budget across cycles and
 //!   an honest stop taxonomy — including stopping at the
 //!   human-only gate instead of retrying around it.
+//! - [`autonomous`] — `oah auto`: completion-driven runs (plan a
+//!   task graph, parallel worker subagents over the frontier,
+//!   bounded retries + replans, evidence-based verification)
+//!   that stop only on verified completion, a genuine human
+//!   block, or a configured cap. See `docs/AUTONOMOUS.md`.
 //! - [`router`] — the auto-decision layer: deterministic task
 //!   classification + catalogue scoring picks the model when
 //!   `[models] mode = "router"`; every pick is recorded.
@@ -75,6 +80,7 @@
 
 pub mod agent;
 pub mod artifacts;
+pub mod autonomous;
 pub mod checkpoints;
 pub mod auth;
 pub mod cloud;

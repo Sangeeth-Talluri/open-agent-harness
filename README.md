@@ -83,6 +83,18 @@ knowledge graph that records what was decided, built, and verified.
   retries on confirmation. The harness never runs the login
   itself and never sees a password or token.
   See [docs/HUMAN-WAITS.md](docs/HUMAN-WAITS.md).
+- **Autonomous mode** — `oah auto "<task>"` runs until done:
+  the harness plans the task as a graph of tracks, spawns
+  parallel worker subagents over the ready frontier, retries
+  failed tracks with changed approaches, replans from
+  verification gaps, and verifies completion against evidence
+  (a `--check` command, your `[[checks]]`, or a fresh-context
+  verifier) — never on the lead's say-so. It stops only for
+  three honest reasons: verified completion, a genuine human
+  block (`waiting_human`, resumable with `oah auto --resume`),
+  or a configured cap (rounds / attempts / budget / wall
+  clock), which ends the run NOT complete and says which cap.
+  See [docs/AUTONOMOUS.md](docs/AUTONOMOUS.md).
 
 ## Quick start
 
@@ -159,6 +171,7 @@ Details: [docs/ARTIFACTS.md](docs/ARTIFACTS.md).
 | Doc | What it covers |
 |---|---|
 | [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md) | Orchestrate, swarm, teams, routing (incl. outcome-fed routing), MCP, browser access |
+| [docs/AUTONOMOUS.md](docs/AUTONOMOUS.md) | `oah auto`: completion-driven runs — task graphs, parallel workers, retries/replans, verification, caps, human stops, resume |
 | [docs/DISCOVERY.md](docs/DISCOVERY.md) | `oah discover`, imports and their safety rules, the lessons lifecycle |
 | [docs/SKILLS-AND-WORKFLOW.md](docs/SKILLS-AND-WORKFLOW.md) | The built-in skills and the workflow adaptations behind them |
 | [docs/UI.md](docs/UI.md) | The CLI design language and the plain-when-piped contract |
@@ -245,6 +258,12 @@ oah route "Fix the bug in src/agent.rs"
 
 # Keep working a task until a check passes (run-check-act cycles)
 oah loop "make the test suite green" --check "cargo test"
+
+# Or hand the task over entirely: plan, parallel subagents,
+# retries and replans, verified completion — until done, blocked
+# on a human, or capped (also: oah run --until-done "<task>")
+oah auto "Refactor the auth module and make the tests pass"
+oah auto --resume <session file>   # pick a paused run up again
 
 # Watch a PR and fix its CI locally (never pushes — see the Loop bullet)
 oah loop --watch-pr
@@ -539,6 +558,30 @@ each credential comes from (never the secret).
   default_agent_budget_tokens = 50000
   # worktrees = true   # per-agent git worktrees (default on in a git repo)
   ```
+- **Autonomous mode** — `oah auto "<task>"` (also
+  `oah run --until-done "<task>"`, and `/auto <task>` in chat)
+  is the completion-driven driver: a planner decomposes the
+  task into a track graph (`blocked_by` edges, declared file
+  ownership — enforced as worker write scope), the ready
+  frontier runs as parallel delegated workers (routed per
+  subtask in router mode), a failed track retries with a
+  changed approach up to `[auto] max_track_attempts` (default
+  3), and when every track is done the run *verifies* — a
+  `--check` command, the configured `[[checks]]`, or a
+  fresh-context verifier agent — and a failed verification
+  replans from the gaps into the next round (default cap 8).
+  Stops are the honest three: `completed` (verification
+  passed — the only success), `waiting_human` (a worker's
+  step blocked on an out-of-band action, a human-only track,
+  a gate denial, or a track that exhausted its attempts —
+  independent branches always finish first, and
+  `oah auto --resume <session>` answers the ask and keeps
+  driving), or a cap stop naming the cap (rounds, the run's
+  token/cost budget, or the wall clock) with the task NOT
+  complete. Run state persists beside the session
+  (`<session>.auto.json`) after every transition, and the
+  caps are printed before any model spend so the leash is
+  known up front.
 - **Loop** — `oah loop "<task>" --check "<command>"` runs
   run-check-act cycles: one agent run per cycle, the check after
   each, and the check's failing output (tail-capped) fed into
