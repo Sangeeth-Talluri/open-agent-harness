@@ -165,6 +165,170 @@ fn discover_cli_reports_and_imports() {
     std::fs::remove_dir_all(home.parent().unwrap()).ok();
 }
 
+/// Run `oah <args>` in `dir` against the isolated home; returns
+/// (success, stdout, stderr).
+fn run_oah(home: &PathBuf, dir: &PathBuf, args: &[&str]) -> (bool, String, String) {
+    let out = std::process::Command::new(oah_bin())
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+/// Plant a ~/.claude.json in the real shapes Claude Code writes:
+/// a top-level stdio stub, a top-level server disabled in its
+/// source, and per-project stubs for two different projects.
+fn plant_claude_config_full(home: &PathBuf, proj_a: &PathBuf, proj_b: &PathBuf) {
+    let stub = stub_path().to_string_lossy().to_string();
+    let cfg = json!({
+        "mcpServers": {
+            "global-stub": {"type": "stdio", "command": stub, "args": [], "env": {}},
+            "off-stub": {"type": "stdio", "command": stub, "args": [], "disabled": true}
+        },
+        "projects": {
+            proj_a.to_string_lossy(): {
+                "mcpServers": {"proj-a-stub": {"command": stub, "args": []}}
+            },
+            proj_b.to_string_lossy(): {
+                "mcpServers": {"proj-b-stub": {"command": stub, "args": []}}
+            }
+        }
+    });
+    std::fs::write(home.join(".claude.json"), cfg.to_string()).unwrap();
+}
+
+#[test]
+fn run_auto_discovers_claude_servers_without_any_import() {
+    let (home, project) = tmp_pair();
+    let other = home.parent().unwrap().join("other-project");
+    std::fs::create_dir_all(&other).unwrap();
+    plant_claude_config_full(&home, &project, &other);
+
+    // Standing in `project`: the global stub and this project's
+    // stub are picked up automatically at run setup — no
+    // `oah discover --import`, no oah.toml at all.
+    let (ok, _stdout, stderr) = run_oah(&home, &project, &["run", "hello"]);
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("auto-discovered 'global-stub'"), "{stderr}");
+    assert!(stderr.contains("registered 3 tools from 'global-stub'"), "{stderr}");
+    assert!(stderr.contains("auto-discovered 'proj-a-stub'"), "{stderr}");
+    assert!(stderr.contains("registered 3 tools from 'proj-a-stub'"), "{stderr}");
+    // The other project's server is NOT picked up here…
+    assert!(!stderr.contains("proj-b-stub"), "{stderr}");
+    // …and the disabled server is never loaded, only reported.
+    assert!(!stderr.contains("registered 3 tools from 'off-stub'"), "{stderr}");
+    assert!(stderr.contains("'off-stub'"), "{stderr}");
+    assert!(stderr.contains("disabled"), "{stderr}");
+    // Pickup is in-memory only: no oah.toml was written.
+    assert!(!project.join("oah.toml").exists());
+
+    // Standing in the other project: its own stub applies, the
+    // first project's does not.
+    let (ok, _stdout, stderr) = run_oah(&home, &other, &["run", "hello"]);
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("registered 3 tools from 'proj-b-stub'"), "{stderr}");
+    assert!(!stderr.contains("proj-a-stub"), "{stderr}");
+    std::fs::remove_dir_all(home.parent().unwrap()).ok();
+}
+
+#[test]
+fn run_auto_discovery_opt_out_and_configured_wins() {
+    let (home, project) = tmp_pair();
+    let other = home.parent().unwrap().join("other-project");
+    std::fs::create_dir_all(&other).unwrap();
+    plant_claude_config_full(&home, &project, &other);
+
+    // Opt out: nothing is picked up.
+    std::fs::write(project.join("oah.toml"), "[mcp]\nauto_discover = false\n").unwrap();
+    let (ok, _stdout, stderr) = run_oah(&home, &project, &["run", "hello"]);
+    assert!(ok, "{stderr}");
+    assert!(!stderr.contains("auto-discovered"), "{stderr}");
+    assert!(!stderr.contains("registered 3 tools"), "{stderr}");
+
+    // Configured wins: a server defined in oah.toml under the
+    // same name as a discovered one loads once, from oah.toml,
+    // and is not also auto-discovered.
+    std::fs::write(
+        project.join("oah.toml"),
+        format!(
+            "[[mcp.servers]]\nname = \"global-stub\"\ncommand = \"{}\"\n",
+            stub_path().to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let (ok, _stdout, stderr) = run_oah(&home, &project, &["run", "hello"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stderr.matches("registered 3 tools from 'global-stub'").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("auto-discovered 'global-stub'"), "{stderr}");
+    std::fs::remove_dir_all(home.parent().unwrap()).ok();
+}
+
+#[test]
+fn import_never_leaks_another_projects_servers() {
+    let (home, project) = tmp_pair();
+    let other = home.parent().unwrap().join("other-project");
+    std::fs::create_dir_all(&other).unwrap();
+    plant_claude_config_full(&home, &project, &other);
+
+    let (ok, stdout, stderr) = run_oah(&home, &project, &["discover", "--import"]);
+    assert!(ok, "{stdout}\n{stderr}");
+    // The other project's server is reported skipped, with the
+    // reason, and is absent from this project's oah.toml.
+    assert!(stdout.contains("proj-b-stub"), "{stdout}");
+    assert!(stdout.contains("belongs to project"), "{stdout}");
+    let toml_text = std::fs::read_to_string(project.join("oah.toml")).unwrap();
+    assert!(toml_text.contains("proj-a-stub"), "{toml_text}");
+    assert!(toml_text.contains("global-stub"), "{toml_text}");
+    assert!(!toml_text.contains("proj-b-stub"), "{toml_text}");
+    // The disabled server is not imported either.
+    assert!(!toml_text.contains("off-stub"), "{toml_text}");
+    std::fs::remove_dir_all(home.parent().unwrap()).ok();
+}
+
+#[test]
+fn malformed_claude_config_warns_and_everything_continues() {
+    let (home, project) = tmp_pair();
+    std::fs::write(home.join(".claude.json"), "{ this is not json").unwrap();
+    let (ok, _stdout, stderr) = run_oah(&home, &project, &["discover"]);
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("not valid JSON"), "{stderr}");
+    // A run is not failed by the broken file either.
+    let (ok, _stdout, stderr) = run_oah(&home, &project, &["run", "hello"]);
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("not valid JSON"), "{stderr}");
+    std::fs::remove_dir_all(home.parent().unwrap()).ok();
+}
+
+#[test]
+fn init_template_documents_the_real_mcp_shape() {
+    let (home, project) = tmp_pair();
+    let (ok, _stdout, stderr) = run_oah(&home, &project, &["init"]);
+    assert!(ok, "{stderr}");
+    let text = std::fs::read_to_string(project.join("oah.toml")).unwrap();
+    assert!(text.contains("[[mcp.servers]]"), "{text}");
+    assert!(text.contains("auto_discover"), "{text}");
+    assert!(
+        !text.contains("# [mcp]\n# command"),
+        "the legacy [mcp] command/args shape must not be documented: {text}"
+    );
+    // And the generated file parses as a normal config.
+    let cfg: Config = toml::from_str(&text).unwrap();
+    assert!(cfg.mcp.servers.is_empty());
+    std::fs::remove_dir_all(home.parent().unwrap()).ok();
+}
+
 #[test]
 fn learn_cli_on_empty_store_is_honest() {
     let (home, _project) = tmp_pair();
