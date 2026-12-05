@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-05
 
 - **Lean runs: a smaller surface for strong models (opt-in).**
   Three independent features, all off by default, in
