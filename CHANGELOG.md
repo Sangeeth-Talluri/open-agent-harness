@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 — 2026-12-05
 
 - **MCP servers from other tools are picked up automatically.**
   At run/chat/loop/orchestrate setup, servers discovered from
