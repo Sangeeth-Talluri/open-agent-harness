@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+- **MCP servers from other tools are picked up automatically.**
+  At run/chat/loop/orchestrate setup, servers discovered from
+  Claude Code (`~/.claude.json` top-level and the current
+  project's entry, `./.mcp.json`), Cursor, Codex, and VS Code
+  configs are loaded in memory alongside `[[mcp.servers]]` — no
+  manual `oah discover --import` needed, and nothing is written
+  to `oah.toml`. Each pickup prints a stderr notice naming the
+  server and its source; a server that fails to connect reports
+  name + source + error and registers zero tools. A configured
+  server wins over a discovered one of the same name. Opt out
+  with `[mcp] auto_discover = false`. The §2 import safety rules
+  (secrets as `${VAR}` references only) apply unchanged.
+- **Discovery correctness fixes.** Servers a source marks
+  disabled (`"disabled": true`, Codex `enabled = false`, or a
+  Claude project's `disabledMcpServers`) are now skipped with a
+  warning instead of being imported and loaded. Per-project
+  servers in `~/.claude.json` are project-scoped:
+  `oah discover --import` no longer writes another project's
+  servers into this project's `oah.toml` (they are reported as
+  skipped, with their project named). HTTP headers oah cannot
+  carry (anything but `Authorization: Bearer ${VAR}`, including
+  literal token values) are reported by name instead of being
+  silently dropped.
+- **`oah init` template fixed.** The generated `oah.toml` now
+  documents the real `[[mcp.servers]]` shape; the old commented
+  `[mcp]` command/args block defined no server and failed
+  silently. A config file still carrying that legacy shape now
+  gets a loud startup warning naming the fix.
+
 ## 0.6.0 — 2026-12-04
 
 - **Human waits.** A bash step blocked on an out-of-band human

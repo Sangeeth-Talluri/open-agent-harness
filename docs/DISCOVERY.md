@@ -37,10 +37,59 @@ Codex's `bearer_token_env_var`, or an
 command nor a URL are skipped with a warning. Malformed files are
 skipped with a warning; a missing file is normal and silent.
 
+Entries a source marks disabled are skipped with a warning —
+`"disabled": true` in JSON configs, `enabled = false` in Codex,
+or a name in a Claude project's `disabledMcpServers` list. A
+server its owner turned off is never imported or loaded.
+
+oah's HTTP client carries no headers beyond the bearer token, so
+any other header a source config sets (and any literal, non-`${VAR}`
+`Authorization` value) is reported by name in the scan warnings —
+never silently dropped, and a literal token value is never
+copied anywhere.
+
+Per-project servers in `~/.claude.json` belong to their project:
+the scan *reports* every project's servers, but import and
+automatic pickup (below) only ever take the servers whose project
+matches the current directory (compared after canonicalisation,
+so symlinked spellings of the same directory match). One
+project's servers never land in another project's `oah.toml` or
+runs.
+
 `oah discover` scans these sources read-only. Separately, at
 every run/chat/loop/orchestrate start, the servers configured in
 oah's own `oah.toml` are also recorded as discoveries (source
 `oah-config`).
+
+### Automatic pickup at run start
+
+No manual step is needed for the servers above to work in oah.
+At every run/chat/loop/orchestrate setup, after the configured
+`[[mcp.servers]]` are loaded, the harness scans the same sources
+and loads — **in memory only** — every discovered server that
+applies to the current project and is not already configured
+under the same name (a configured server always wins). Each
+pickup prints a stderr notice:
+
+```
+[oah] mcp: auto-discovered 'filesystem' from Claude Code (~/.claude.json) — not in oah.toml
+[oah] mcp: `oah discover --import` makes auto-discovered servers permanent; [mcp] auto_discover = false in oah.toml turns auto-discovery off
+```
+
+Nothing is written to `oah.toml` by pickup: the source configs
+stay the source of truth, so removing a server from Claude Code
+removes it from oah at the next run. The env safety rules of §2
+apply exactly as for import — secret-looking values become
+`${VAR}` references, expanded from the process environment at
+spawn; references stay references. A discovered server that
+fails to connect is reported with its name, its source, and the
+error, and registers zero tools — the same fail-closed behaviour
+as a configured server. Scan warnings (malformed files, disabled
+servers, uncarriable headers) are printed at setup too.
+
+Opt out with `[mcp] auto_discover = false` in `oah.toml`.
+`oah discover --import` remains the explicit form: it appends
+the servers to `oah.toml` permanently, under the rules of §2.
 
 ### Skill roots
 
@@ -82,6 +131,10 @@ never fails a run.
   whose name is already configured — or already imported earlier
   in the same run from another source — is skipped (first source
   wins). Importing twice changes nothing the second time.
+- **Project-scoped.** Per-project servers from `~/.claude.json`
+  are imported only when standing in their own project; in any
+  other project they are reported as skipped, with the project
+  they belong to named. Disabled servers are never imported.
 - **Env values are classified per entry:**
   - A `${VAR}` reference in the source stays a reference,
     verbatim. It is never resolved or copied as a literal at
@@ -199,6 +252,13 @@ cannot trip the gate. A user who wants remembering gated can add
 - **Discovery is a point-in-time scan.** There is no file
   watching: a config changed mid-session is picked up at the
   next run setup or the next `oah discover`.
+- **HTTP headers beyond the bearer token are not carried.**
+  oah's `[[mcp.servers]]` shape has no general headers field, so
+  a source server that authenticates with a custom header (say
+  `X-Api-Key`) is discovered and reported — with the header named
+  in a warning — but connects without it and will likely fail
+  auth at the server. Servers that use
+  `Authorization: Bearer ${VAR}` are fully supported.
 - **Lessons match on exact keys** (check name, task id, gate
   pattern). Two tasks with different ids never confirm each
   other's lessons, and a renamed check starts a new lesson —

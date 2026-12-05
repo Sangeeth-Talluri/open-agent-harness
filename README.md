@@ -45,11 +45,14 @@ knowledge graph that records what was decided, built, and verified.
   another tool); the matcher now normalizes separators, and
   adversarial re-runs are all denied. The full record is in
   [docs/live-verification-2026-12-03.md](docs/live-verification-2026-12-03.md).
-- **Ecosystem discovery** — `oah discover` reads the MCP servers and
-  skills you already configured for other tools (Claude, GitHub
-  Copilot, Codex, Cursor config formats), imports them without ever
-  copying a secret value (env-var name references only), and loads
-  `AGENTS.md` as project instructions.
+- **Ecosystem discovery** — the MCP servers you already configured
+  for other tools (Claude, GitHub Copilot, Codex, Cursor config
+  formats) are picked up automatically at every run/chat start —
+  no manual step, nothing written to your config — and
+  `oah discover` reports them, with `--import` to make them
+  permanent in `oah.toml`. Secrets are never copied (env-var name
+  references only). Skills are discovered the same way, and
+  `AGENTS.md` loads as project instructions.
 - **Two-axis review** — orchestrate's review phase runs two separate
   fresh-context reviewers, Standards and Spec, reported side by side
   and never merged; the ship gate requires both.
@@ -351,6 +354,10 @@ each credential comes from (never the secret).
   optional `bearer_env` naming the env var that holds the token):
   discovered tools register through the same registry, so the
   human-only gate, budgets, and trace spans apply with no second path.
+  Servers configured for Claude Code, Cursor, Codex, or a project
+  `.mcp.json` are also picked up automatically at startup
+  (`[mcp] auto_discover = false` opts out; see
+  [docs/DISCOVERY.md](docs/DISCOVERY.md)).
   Discovery fails closed; a broken server warns and is skipped.
   No OAuth flow for MCP yet. `oah mcp serve` exposes the built-in
   tools over stdio. A browser is just another server — see
@@ -425,11 +432,12 @@ each credential comes from (never the secret).
   `oah graph check` verifies the paper's three invariants. A
   `remember` tool lets an agent store a fact deliberately, as a
   memory record and a graph node.
-- **Discovery + lessons** — `oah discover` inventories MCP servers
-  and skills from other tools' configs (Claude, Copilot, Codex,
-  Cursor) and records each discovery as a graph node; `--import`
-  appends new servers to `oah.toml` with secret-looking values
-  written as `${VAR}` name references only. The lessons loop
+- **Discovery + lessons** — MCP servers and skills from other
+  tools' configs (Claude, Copilot, Codex, Cursor) are picked up
+  automatically at run start and recorded as graph nodes;
+  `oah discover` inventories them and `--import` appends new
+  servers to `oah.toml` with secret-looking values written as
+  `${VAR}` name references only. The lessons loop
   captures candidate lessons deterministically from trace facts
   (check failed→fixed, critic block, gate denial, eval failure),
   promotes them only on confirming evidence from a later run, and
