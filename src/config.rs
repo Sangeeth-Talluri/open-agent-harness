@@ -80,6 +80,15 @@ pub struct Config {
 pub struct McpSection {
     #[serde(default)]
     pub servers: Vec<crate::tools::mcp::McpServerConfig>,
+    /// Automatic pickup of MCP servers other tools configured on
+    /// this machine (Claude Code, Cursor, Codex, project
+    /// `.mcp.json` — see `docs/DISCOVERY.md`): at run/chat setup,
+    /// discovered servers that apply to this project are loaded
+    /// in memory alongside `servers`, with a stderr notice each.
+    /// Default on; set `auto_discover = false` to opt out.
+    /// `oah discover --import` is the explicit, permanent form.
+    #[serde(default)]
+    pub auto_discover: Option<bool>,
 }
 
 /// Per-role models for `oah orchestrate` (`[orchestrator]`).
@@ -548,11 +557,34 @@ pub fn load() -> Result<Config> {
                 .with_context(|| format!("reading config {}", path.display()))?;
             let mut cfg: Config = toml::from_str(&text)
                 .with_context(|| format!("parsing config {}", path.display()))?;
+            warn_on_legacy_mcp_shape(&text, &path);
             cfg.loaded_from = Some(path);
             return Ok(cfg);
         }
     }
     Ok(Config::default())
+}
+
+/// The pre-`[[mcp.servers]]` config shape — a bare `[mcp]` table
+/// with `command` / `args` keys — is not a server definition the
+/// loader understands, and serde would otherwise ignore those
+/// keys silently (an `oah init` template once documented exactly
+/// that shape). Name it loudly instead: one stderr line, and the
+/// run continues with the servers that do parse.
+fn warn_on_legacy_mcp_shape(text: &str, path: &std::path::Path) {
+    let Ok(raw) = text.parse::<toml::Value>() else {
+        return;
+    };
+    let Some(mcp) = raw.get("mcp").and_then(|m| m.as_table()) else {
+        return;
+    };
+    if mcp.contains_key("command") || mcp.contains_key("args") {
+        eprintln!(
+            "[oah] config: {} has a legacy [mcp] command/args block, which defines no server — \
+             use [[mcp.servers]] entries (name + command, or name + url); see docs/DISCOVERY.md",
+            path.display()
+        );
+    }
 }
 
 impl Config {
@@ -620,6 +652,14 @@ impl Config {
 
     /// The `[code]` section as runtime settings (defaults:
     /// index enabled, 5000 files, 1 MiB per file, 8000-char map).
+    /// Whether MCP servers discovered from other tools' configs
+    /// are picked up automatically at run/chat setup (see
+    /// `docs/DISCOVERY.md`). Default on; `[mcp] auto_discover =
+    /// false` opts out.
+    pub fn mcp_auto_discover(&self) -> bool {
+        self.mcp.auto_discover.unwrap_or(true)
+    }
+
     pub fn code_settings(&self) -> crate::codeindex::CodeSettings {
         let mut s = crate::codeindex::CodeSettings::default();
         if let Some(c) = &self.code {
@@ -662,6 +702,21 @@ mod tests {
         let cfg: Config = toml::from_str("[loop]\nmax_cycles = 0\n").unwrap();
         let err = cfg.loop_max_cycles().unwrap_err().to_string();
         assert!(err.contains("max_cycles must be at least 1"), "{err}");
+    }
+
+    #[test]
+    fn mcp_auto_discover_defaults_on_and_opts_out() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.mcp_auto_discover());
+        let cfg: Config = toml::from_str("[mcp]\nauto_discover = false\n").unwrap();
+        assert!(!cfg.mcp_auto_discover());
+        // The flag coexists with [[mcp.servers]] entries.
+        let cfg: Config = toml::from_str(
+            "[mcp]\nauto_discover = false\n\n[[mcp.servers]]\nname = \"fs\"\ncommand = \"server-fs\"\n",
+        )
+        .unwrap();
+        assert!(!cfg.mcp_auto_discover());
+        assert_eq!(cfg.mcp.servers.len(), 1);
     }
 
     #[test]

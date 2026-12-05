@@ -36,7 +36,8 @@ use open_agent_harness::session::{self, SessionWriter};
 use open_agent_harness::skills::{SkillCatalog, SkillTool};
 use open_agent_harness::spec;
 use open_agent_harness::tools::{
-    mcp::McpClient, AllowGate, Approval, ApprovalGate, DenyGate, ToolRegistry,
+    mcp::{McpClient, McpServerConfig},
+    AllowGate, Approval, ApprovalGate, DenyGate, ToolRegistry,
 };
 use open_agent_harness::types::{Message, Usage};
 use open_agent_harness::ui;
@@ -1194,10 +1195,24 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     // docs/DISCOVERY.md.
     let mut discovery_records: Vec<discover::DiscoveryRecord> = Vec::new();
 
-    // MCP servers (design doc §5): discover each configured server
-    // and register its tools through the same registry — same gate,
-    // same budgets. Fail closed per server: a broken server registers
-    // zero tools and must not fail the whole run.
+    // MCP servers (design doc §5): connect each server and
+    // register its tools through the same registry — same gate,
+    // same budgets. Fail closed per server: a broken server
+    // registers zero tools and must not fail the whole run, and
+    // the failure line names the server AND where it came from.
+    //
+    // The server list is the configured `[[mcp.servers]]` plus —
+    // unless `[mcp] auto_discover = false` — the servers other
+    // tools already configured on this machine, picked up
+    // automatically in memory at setup (discover.rs;
+    // docs/DISCOVERY.md): the user's Claude Code / Cursor / Codex
+    // / project `.mcp.json` servers work in oah with no manual
+    // step. Nothing is written to oah.toml by pickup;
+    // `oah discover --import` is the explicit, permanent form.
+    // A configured server wins over a discovered one of the same
+    // name, and per-project Claude servers apply only to their
+    // own project.
+    let mut mcp_servers: Vec<(McpServerConfig, String)> = Vec::new();
     for srv in &cfg.mcp.servers {
         discovery_records.push(discover::DiscoveryRecord {
             kind: "mcp_server".to_string(),
@@ -1209,6 +1224,50 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
             ),
             imported: false,
         });
+        mcp_servers.push((srv.clone(), "oah.toml".to_string()));
+    }
+    if cfg.mcp_auto_discover() {
+        if let Some(home) = dirs::home_dir() {
+            let report = discover::scan(&home, &project_root);
+            for w in &report.warnings {
+                eprintln!("[oah] discover: {w}");
+            }
+            let mut picked_up = 0usize;
+            for found in report
+                .servers
+                .iter()
+                .filter(|s| s.applies_to(&project_root))
+            {
+                if mcp_servers.iter().any(|(c, _)| c.name == found.name) {
+                    continue;
+                }
+                discovery_records.push(discover::DiscoveryRecord {
+                    kind: "mcp_server".to_string(),
+                    source: found.source.clone(),
+                    name: found.name.clone(),
+                    detail: format!(
+                        "{} — {} (auto-discovered at setup)",
+                        found.source_label,
+                        if found.is_http() { "http" } else { "stdio" }
+                    ),
+                    imported: false,
+                });
+                eprintln!(
+                    "[oah] mcp: auto-discovered '{}' from {} — not in oah.toml",
+                    found.name, found.source_label
+                );
+                picked_up += 1;
+                mcp_servers.push((found.to_config(), found.source_label.clone()));
+            }
+            if picked_up > 0 {
+                eprintln!(
+                    "[oah] mcp: `oah discover --import` makes auto-discovered servers permanent; \
+                     [mcp] auto_discover = false in oah.toml turns auto-discovery off"
+                );
+            }
+        }
+    }
+    for (srv, origin) in &mcp_servers {
         match McpClient::spawn(srv.clone()).await {
             Ok(client) => match client.discover().await {
                 Ok(tools) => {
@@ -1219,12 +1278,12 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
                     eprintln!("[oah] mcp: registered {n} tools from '{}'", srv.name);
                 }
                 Err(e) => eprintln!(
-                    "[oah] mcp: server '{}' discovery failed, skipping: {e}",
+                    "[oah] mcp: server '{}' (from {origin}) discovery failed, skipping: {e}",
                     srv.name
                 ),
             },
             Err(e) => eprintln!(
-                "[oah] mcp: server '{}' unavailable, skipping: {e}",
+                "[oah] mcp: server '{}' (from {origin}) unavailable, skipping: {e}",
                 srv.name
             ),
         }
@@ -5083,11 +5142,23 @@ human_only = [
 # command = "./scripts/guard.sh"
 # timeout_secs = 5
 
-# One MCP server slot (commented out — no MCP server is picked yet;
-# see docs/ORCHESTRATOR.md, section "MCP (stub)").
-# [mcp]
+# MCP servers: connected at startup; their tools join the
+# built-ins through the same gate and budgets. One entry per
+# server — a stdio server (command + args) or an HTTP server
+# (url, plus bearer_env naming the env var that holds the token).
+# [[mcp.servers]]
+# name = "filesystem"
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed/dir"]
+#
+# Servers configured for other tools on this machine (Claude
+# Code, Cursor, Codex, this project's .mcp.json) are ALSO picked
+# up automatically at startup, in memory only — nothing is
+# written to this file. `oah discover` shows what is found;
+# `oah discover --import` appends them here permanently. To turn
+# the automatic pickup off:
+# [mcp]
+# auto_discover = false
 "#;
 
 fn cmd_init() -> Result<()> {
@@ -6093,10 +6164,38 @@ fn cmd_discover(import: bool) -> Result<i32> {
     }
 
     if import {
-        let outcomes = discover::import_servers(&cwd, &report.servers)?;
+        // Per-project Claude servers belong to their own project:
+        // importing another project's servers here would leak
+        // them into this project's oah.toml and its runs. They
+        // are reported as skipped, never silently dropped.
+        let (applicable, foreign): (Vec<&discover::DiscoveredServer>, Vec<&discover::DiscoveredServer>) =
+            report.servers.iter().partition(|s| s.applies_to(&cwd));
+        let applicable: Vec<discover::DiscoveredServer> =
+            applicable.into_iter().cloned().collect();
+        let outcomes = discover::import_servers(&cwd, &applicable)?;
         section("\nImport into ./oah.toml:", "import into ./oah.toml");
-        if outcomes.is_empty() {
+        if outcomes.is_empty() && foreign.is_empty() {
             println!("  (nothing found to import)");
+        }
+        for s in &foreign {
+            let proj = s
+                .project
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if rich {
+                println!(
+                    "  {} {} {}",
+                    u.chip("skipped", ui::Role::Dim),
+                    s.name,
+                    dim(&format!("[{}]", s.source_label))
+                );
+            } else {
+                println!("  {} — skipped [{}]", s.name, s.source_label);
+            }
+            println!(
+                "      belongs to project {proj} — run `oah discover --import` there to import it"
+            );
         }
         let mut imported_records = Vec::new();
         for o in &outcomes {
