@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.7.2 — 2026-12-09
+
+A retrieval release: earlier tool output stops being
+write-only. Auto runs (and opted-in run/chat sessions) index
+every tool result beside the session and give the model a
+`search_outputs` tool to pull an earlier output back instead
+of re-running the command that produced it, and the harness
+issues that v0.7.1 taught auto runs to record get their own
+cross-run view, `oah issues`. Verified live against a real
+provider (Gemini) the same day. No gate, sandbox, scope, or
+cap behaviour changed.
+
+- **Tool-output index (`src/toolindex.rs`).** When attached,
+  the agent loop appends every tool result to
+  `<session>.toolindex.jsonl` (the store is capped per record
+  and recording is best-effort — an index write never fails a
+  run) and offers `search_outputs`: keyword search over the
+  run's own earlier outputs — tool names, inputs and output
+  text — returning bounded excerpts, newest first among
+  equals. The search tool's own results are not indexed. On
+  for `oah auto` by default (off with `--no-tool-index` or
+  `[context] tool_index = false`); opt-in for run/chat with
+  `[context] tool_index = true` or `--tool-index`. Subagents
+  and team members do not inherit the parent session's index.
+  Full outputs still enter context exactly as before — this
+  is the retrieval half of the tool-output-index pilot, not
+  output compression (see docs/GUARDRAILS.md).
+- **`oah issues`.** A read-only view over the harness issues
+  recorded by recent auto runs: it scans the sessions
+  directory for `<session>.auto.json` state files and lists
+  every recorded issue grouped by session, newest first —
+  kind, track, round, and the one-line detail — so an
+  environment that keeps breaking unattended runs is one
+  command, not a folder of state files. `--limit` bounds how
+  many sessions are shown (default 10); torn state files are
+  skipped, never fatal.
+
 ## 0.7.1 — 2026-12-09
 
 A maintenance release from a prompt-and-memory audit: the

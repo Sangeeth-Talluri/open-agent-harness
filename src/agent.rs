@@ -135,6 +135,13 @@ pub struct AgentConfig {
     /// a resumed session finds its notes. Subagents never inherit
     /// it. Default `None` (no scratchpad).
     pub scratchpad: Option<PathBuf>,
+    /// The session tool-output index file (see `toolindex.rs`):
+    /// when set, the loop appends every tool result to the index
+    /// and offers the `search_outputs` tool so the model can find
+    /// earlier outputs instead of re-running commands. The path
+    /// is derived from the session file by the caller. Subagents
+    /// never inherit it. Default `None` (no index).
+    pub tool_index: Option<PathBuf>,
     /// Plan mode: explore read-only and produce a plan; every
     /// non-read-only tool call is refused by the loop itself (not
     /// merely unoffered), and the system prompt asks for a plan.
@@ -191,6 +198,7 @@ impl Default for AgentConfig {
             prompt_profile: crate::lean::PromptProfile::Standard,
             bash_only: false,
             scratchpad: None,
+            tool_index: None,
             plan_mode: false,
             spec: None,
             require_spec: false,
@@ -590,6 +598,12 @@ impl Agent {
         if self.config.scratchpad.is_some() {
             defs.push(crate::scratchpad::scratchpad_tool_def());
         }
+        // The tool-output index search tool (toolindex.rs):
+        // offered when an index is attached to this session, on
+        // the same terms as the scratchpad tool.
+        if self.config.tool_index.is_some() {
+            defs.push(crate::toolindex::tool_index_tool_def());
+        }
         // Phase tool policy (orchestrator slice): when an allowlist
         // is set, the model is only offered the allowed tools — a
         // planner never sees `write`, so it cannot waste a step on
@@ -749,6 +763,9 @@ impl Agent {
         builder.trace.meta["bash_only"] = json!(self.config.bash_only);
         if self.config.scratchpad.is_some() {
             builder.trace.meta["scratchpad"] = json!(true);
+        }
+        if self.config.tool_index.is_some() {
+            builder.trace.meta["tool_index"] = json!(true);
         }
         let mut total_usage = Usage::default();
         let mut total_cost: Option<f64> = Some(0.0);
@@ -1247,6 +1264,20 @@ impl Agent {
                         out.is_error,
                         None,
                     )
+                } else if name == crate::toolindex::TOOL_INDEX_TOOL_NAME
+                    && self.config.tool_index.is_some()
+                {
+                    // The tool-output index (toolindex.rs):
+                    // executed by the loop, like the scratchpad,
+                    // because the store belongs to the session,
+                    // not the workspace registry. Its own results
+                    // are not indexed (see the recording below).
+                    let out = self.exec_tool_index_tool(input);
+                    (
+                        crate::tools::cap_result(&out.content, self.tools.result_max_chars),
+                        out.is_error,
+                        None,
+                    )
                 } else {
                     let out = self.tools.execute(&self.tool_ctx, name, input).await;
                     // Human waits: a registry result that is
@@ -1302,6 +1333,18 @@ impl Agent {
                     &mut warnings,
                 );
                 events.tool_result(name, is_error);
+                // Tool-output index (toolindex.rs): every result
+                // is appended as it lands, so a later step can
+                // search it instead of re-running the command.
+                // The search tool's own results are not indexed —
+                // they quote the index, and indexing them would
+                // feed the store its own excerpts. Recording is
+                // best-effort and never fails the run.
+                if let Some(index_path) = &self.config.tool_index {
+                    if name != crate::toolindex::TOOL_INDEX_TOOL_NAME {
+                        crate::toolindex::record(index_path, name, input, &output, is_error);
+                    }
+                }
                 if is_error {
                     step_had_error = true;
                     let sig = format!("{}:{}", name, output.lines().next().unwrap_or(""));
@@ -1918,6 +1961,9 @@ impl Agent {
         // subagent neither reads nor writes its parent's notes
         // (anything it needs is in its task text).
         child_config.scratchpad = None;
+        // Same for the tool-output index: the child's outputs
+        // belong to the child's own session, not the parent's.
+        child_config.tool_index = None;
         child_config.max_steps = self.config.subagent_max_steps;
         child_config.context_cap_tokens = self.config.subagent_context_cap_tokens;
         child_config.enable_subagents = self.depth + 1 < self.config.max_subagent_depth;
@@ -2336,6 +2382,7 @@ impl Agent {
         // wholesale. The session scratchpad is the lead's too.
         cfg.prompt_profile = crate::lean::PromptProfile::Standard;
         cfg.scratchpad = None;
+        cfg.tool_index = None;
         // Worktree isolation: the member's file tools and bash
         // root in its own worktree when it has one, and its
         // system prompt says which branch it owns. Its own `task`
@@ -2816,6 +2863,14 @@ impl Agent {
             return ToolOutput::err("scratchpad is not enabled for this session");
         };
         crate::scratchpad::execute(path, input)
+    }
+
+    /// Execute a `search_outputs` tool call (see `toolindex.rs`).
+    pub fn exec_tool_index_tool(&self, input: &Value) -> ToolOutput {
+        let Some(path) = &self.config.tool_index else {
+            return ToolOutput::err("the tool-output index is not enabled for this session");
+        };
+        crate::toolindex::execute(path, input)
     }
 
     pub fn exec_context_tool(&self, input: &Value) -> ToolOutput {
@@ -5016,6 +5071,84 @@ mod tests {
         let agent2 = agent_with(vec![], config);
         let prompt = agent2.system_prompt().expect("resumed prompt");
         assert!(prompt.contains("PAD-MARKER"), "{prompt}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn tool_index_records_outputs_and_search_finds_them() {
+        // Step 1 runs a command whose output must land in the
+        // index; step 2 searches the index for it and the model
+        // must receive the excerpt as the search result; the
+        // search's own result must NOT be indexed.
+        let dir = std::env::temp_dir().join(format!("oah-tidx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("s.jsonl.toolindex.jsonl");
+        let mut config = AgentConfig::default();
+        config.tool_index = Some(idx.clone());
+
+        let provider = Arc::new(FakeProvider::new(vec![
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "bash".into(),
+                    input: json!({"argv": ["echo", "INDEX-MARKER-42"]}),
+                }],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "search_outputs".into(),
+                    input: json!({"query": "INDEX-MARKER"}),
+                }],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+            ScriptStep {
+                text: Some("done".into()),
+                tool_calls: vec![],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+        ]));
+        let tools = Arc::new(ToolRegistry::new(Arc::new(AllowGate)));
+        let mut agent = Agent::new(provider.clone(), "fake-1", tools, config);
+        agent.tool_ctx.cwd = dir.clone();
+        assert!(
+            agent
+                .offered_tool_names()
+                .iter()
+                .any(|n| n == "search_outputs"),
+            "the search tool is offered when an index is attached"
+        );
+        let out = agent
+            .run(
+                "tidx1",
+                vec![Message::user_text("start")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        // Exactly one record: the bash output. The search result
+        // itself is not indexed.
+        let records = crate::toolindex::load(&idx);
+        assert_eq!(records.len(), 1, "records: {records:?}");
+        assert_eq!(records[0].tool, "bash");
+        assert!(records[0].output.contains("INDEX-MARKER-42"));
+        // The model saw the search excerpt in the third request.
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let third = serde_json::to_string(&calls[2].messages).unwrap();
+        assert!(
+            third.contains("matching tool output") && third.contains("INDEX-MARKER-42"),
+            "the search result must reach the model: {third}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

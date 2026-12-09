@@ -950,6 +950,110 @@ pub fn render_summary(state: &AutoState, session_path: &Path) -> String {
     out
 }
 
+// ------------------------------------------------------- issues view
+
+/// One past auto run's recorded harness issues, with the
+/// session they belong to — the row type of the `oah issues`
+/// view ([`collect_harness_issues`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionIssues {
+    /// The session file the state sits beside.
+    pub session: PathBuf,
+    /// The run's task text.
+    pub task: String,
+    pub issues: Vec<HarnessIssue>,
+}
+
+/// Scan a sessions directory for auto-run state files
+/// (`<session>.auto.json`) and collect the ones that recorded
+/// harness issues, newest state file first, at most `limit`
+/// sessions. Unreadable or torn state files are skipped — this
+/// is a read-only view over whatever past runs left behind, and
+/// one corrupt file must not hide the rest.
+pub fn collect_harness_issues(dir: &Path, limit: usize) -> Vec<SessionIssues> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().ends_with(".auto.json"))
+                .unwrap_or(false)
+        })
+        .filter_map(|p| {
+            let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((modified, p))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::new();
+    for (_, state_path) in files {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(state) = AutoState::load(&state_path) else {
+            continue;
+        };
+        if state.harness_issues.is_empty() {
+            continue;
+        }
+        // The session file is the state path with the `.auto.json`
+        // suffix stripped (state_path_for appends it to the name).
+        let session = PathBuf::from(
+            state_path
+                .to_string_lossy()
+                .strip_suffix(".auto.json")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| state_path.to_string_lossy().to_string()),
+        );
+        out.push(SessionIssues {
+            session,
+            task: state.task.clone(),
+            issues: state.harness_issues.clone(),
+        });
+    }
+    out
+}
+
+/// Render the `oah issues` view: every recorded harness issue
+/// grouped by session, newest first — kind, session, one-line
+/// detail (plus track and round when known).
+pub fn render_harness_issues(sessions: &[SessionIssues]) -> String {
+    if sessions.is_empty() {
+        return "no harness issues recorded in recent auto runs\n".to_string();
+    }
+    let total: usize = sessions.iter().map(|s| s.issues.len()).sum();
+    let mut out = format!(
+        "{} harness issue(s) across {} auto run(s), newest first:\n",
+        total,
+        sessions.len()
+    );
+    for s in sessions {
+        out.push_str(&format!(
+            "\n{}\n  task: {}\n",
+            s.session.display(),
+            s.task
+        ));
+        for issue in &s.issues {
+            let track = issue
+                .track
+                .as_ref()
+                .map(|t| format!(" [track {t}]"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  [{}] round {} — {}{}\n",
+                issue.kind.label(),
+                issue.round,
+                issue.detail,
+                track
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1250,6 +1354,50 @@ mod tests {
         s.save(&path).unwrap();
         let loaded = AutoState::load(&path).unwrap();
         assert_eq!(loaded.harness_issues.len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn issues_view_collects_only_runs_with_issues() {
+        let dir = std::env::temp_dir().join(format!("oah-issues-view-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A clean run: no issues, must not appear.
+        let clean = state_with(vec![track("a", &[])]);
+        clean
+            .save(&AutoState::state_path_for(&dir.join("clean.jsonl")))
+            .unwrap();
+
+        // A run with an issue.
+        let mut hit = state_with(vec![track("b", &[])]);
+        hit.record_harness_issue(
+            HarnessIssueKind::DeadCredential,
+            Some("b"),
+            "provider returned http 401",
+        );
+        hit.save(&AutoState::state_path_for(&dir.join("hit.jsonl")))
+            .unwrap();
+
+        // A torn state file: skipped, not fatal.
+        std::fs::write(dir.join("torn.jsonl.auto.json"), "{not json").unwrap();
+        // An unrelated file: ignored.
+        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+
+        let found = collect_harness_issues(&dir, 10);
+        assert_eq!(found.len(), 1, "found: {found:?}");
+        assert_eq!(found[0].session, dir.join("hit.jsonl"));
+        assert_eq!(found[0].issues.len(), 1);
+        assert_eq!(found[0].issues[0].kind, HarnessIssueKind::DeadCredential);
+
+        let text = render_harness_issues(&found);
+        assert!(text.contains("dead credential"), "{text}");
+        assert!(text.contains("hit.jsonl"), "{text}");
+        assert!(text.contains("provider returned http 401"), "{text}");
+        assert!(text.contains("[track b]"), "{text}");
+
+        // The limit binds, and an empty scan renders the plain line.
+        assert!(collect_harness_issues(&dir, 0).is_empty());
+        assert!(render_harness_issues(&[]).contains("no harness issues"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

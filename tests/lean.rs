@@ -94,10 +94,12 @@ fn config_resolves_lean_and_bash_only() {
     });
     cfg.context = Some(ContextSection {
         scratchpad: Some(true),
+        tool_index: Some(true),
     });
     assert_eq!(cfg.prompt_profile().unwrap(), PromptProfile::Lean);
     assert!(cfg.bash_only().unwrap());
     assert!(cfg.scratchpad_enabled());
+    assert!(cfg.tool_index_enabled());
 }
 
 #[test]

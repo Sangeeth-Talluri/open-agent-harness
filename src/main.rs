@@ -170,6 +170,16 @@ enum Command {
         #[command(subcommand)]
         action: Option<SessionsAction>,
     },
+    /// List the harness issues recorded by recent `oah auto`
+    /// runs (missing files, dead credentials, silent tool
+    /// failures, unreachable MCP servers): the environment
+    /// problems unattended runs hit, gathered from their saved
+    /// state. Read-only; no model calls.
+    Issues {
+        /// How many recent auto runs to include (newest first).
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
     /// File checkpoints: list them, or rewind a session's files
     /// (and, in chat, its conversation) to a checkpoint taken
     /// before a run/turn's edits. Only changes made through the
@@ -587,6 +597,13 @@ struct RunArgs {
     /// `[context] scratchpad = true`. (run/chat)
     #[arg(long)]
     scratchpad: bool,
+    /// Tool-output index: index every tool result beside the
+    /// session and offer the `search_outputs` tool, so the agent
+    /// can find earlier outputs instead of re-running commands.
+    /// Same as `[context] tool_index = true`. (run/chat; `oah
+    /// auto` attaches its index by default)
+    #[arg(long)]
+    tool_index: bool,
 }
 
 /// Arguments for `oah orchestrate`.
@@ -1076,6 +1093,14 @@ struct Setup {
     /// path is derived from the session file, which only cmd_run
     /// knows; cmd_run attaches it to the agent there.
     scratchpad_enabled: bool,
+    /// Tool-output index (`[context] tool_index` / `--tool-index`,
+    /// see toolindex.rs): same travel pattern as the scratchpad
+    /// for run/chat. Auto mode instead sets `tool_index_path`
+    /// directly (it knows its session path up front and attaches
+    /// the index by default), and `make_agent` / `phase_agent`
+    /// copy the path into every agent they build.
+    tool_index_enabled: bool,
+    tool_index_path: Option<PathBuf>,
 }
 
 async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
@@ -1781,6 +1806,8 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         sandbox,
         checkpoints_enabled: cfg.checkpoints.unwrap_or(true) && !args.no_checkpoints,
         scratchpad_enabled: cfg.scratchpad_enabled() || args.scratchpad,
+        tool_index_enabled: cfg.tool_index_enabled() || args.tool_index,
+        tool_index_path: None,
     })
 }
 
@@ -1819,6 +1846,10 @@ fn make_agent(setup: &Setup, args: &RunArgs) -> Agent {
         setup.registry.clone(),
         setup.agent_config.clone(),
     );
+    // Tool-output index (toolindex.rs): callers that know the
+    // session path (auto mode) stash it on the setup; every agent
+    // built from the setup attaches the same index.
+    agent.config.tool_index = setup.tool_index_path.clone();
     if let Some(cwd) = &args.cwd {
         agent.tool_ctx.cwd = cwd.clone();
     }
@@ -2485,6 +2516,7 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
             script: args.script.clone(),
             single_model: args.single_model,
             approve_all: args.approve_all,
+            no_tool_index: false,
         })
         .await;
     }
@@ -2520,6 +2552,17 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
             path.display()
         );
         agent.config.scratchpad = Some(path);
+    }
+    // Tool-output index (toolindex.rs): same derivation — the
+    // store lives beside the session file, so a resumed session
+    // reattaches to the same index.
+    if setup.tool_index_enabled {
+        let path = open_agent_harness::toolindex::path_for_session(&session_path);
+        eprintln!(
+            "[oah] tool index: {} — tool results are indexed as they land; the agent searches them with search_outputs",
+            path.display()
+        );
+        agent.config.tool_index = Some(path);
     }
     let mut writer = SessionWriter::create(&session_path)?;
     // Agent teams ([team] enabled = true): the team belongs to
@@ -2844,6 +2887,7 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
                     script: args.script.clone(),
                     single_model: args.single_model,
                     approve_all: args.approve_all,
+                    no_tool_index: false,
                 };
                 match cmd_auto(auto_args).await {
                     Ok(code) => {
@@ -3312,6 +3356,11 @@ struct AutoArgs {
     /// Approve human-only actions without asking (dangerous; off by default).
     #[arg(long)]
     approve_all: bool,
+    /// Do not attach the tool-output index for this run (auto
+    /// mode attaches it by default; `[context] tool_index =
+    /// false` in oah.toml does the same).
+    #[arg(long)]
+    no_tool_index: bool,
 }
 
 /// A copy of `setup` whose agent budgets are the given ones —
@@ -3340,6 +3389,8 @@ fn setup_with_budgets(setup: &Setup, token_budget: Option<u64>, cost_budget: Opt
         sandbox: setup.sandbox.clone(),
         checkpoints_enabled: setup.checkpoints_enabled,
         scratchpad_enabled: setup.scratchpad_enabled,
+        tool_index_enabled: setup.tool_index_enabled,
+        tool_index_path: setup.tool_index_path.clone(),
     }
 }
 
@@ -3526,6 +3577,7 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         lean: false,
         bash_only: false,
         scratchpad: false,
+        tool_index: false,
     };
     let setup = setup(&run_args, false).await?;
     let mut budget = LoopBudget::new(
@@ -3804,6 +3856,7 @@ fn auto_run_args(args: &AutoArgs) -> RunArgs {
         lean: false,
         bash_only: false,
         scratchpad: false,
+        tool_index: false,
     }
 }
 
@@ -4216,10 +4269,21 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
 
     // Shared setup (provider, budgets, gates, registry).
     let run_args = auto_run_args(&args);
-    let setup = setup(&run_args, false).await?;
+    let mut setup = setup(&run_args, false).await?;
     let cfg = open_agent_harness::config::load()?;
 
-    // Caps: flags > [auto] config > defaults; the token/cost
+    // Tool-output index (toolindex.rs): auto mode attaches it by
+    // default — long unattended runs are exactly where earlier
+    // outputs scroll out of context. Off only by the explicit
+    // word: `--no-tool-index` or `[context] tool_index = false`.
+    if !args.no_tool_index && cfg.tool_index_setting() != Some(false) {
+        let path = open_agent_harness::toolindex::path_for_session(&session_path);
+        eprintln!(
+            "[oah] auto: tool index: {} — tool results are indexed as they land; agents search them with search_outputs",
+            path.display()
+        );
+        setup.tool_index_path = Some(path);
+    }
     // budgets are the run's budgets (flags/config via setup).
     let cfg_auto = cfg.auto_caps()?;
     let mut caps = AutoCaps {
@@ -5223,6 +5287,7 @@ fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
         lean: false,
         bash_only: false,
         scratchpad: false,
+        tool_index: false,
     }
 }
 
@@ -5274,6 +5339,17 @@ fn phase_agent(
             .map(|s| s.to_string())
             .collect(),
     );
+    // Tool-output index (toolindex.rs): when the caller attached
+    // an index to the setup (auto mode), the phase agent records
+    // into it and may search it — the search tool is read-only
+    // (it reads the session's own store), so it joins every
+    // phase's list here rather than in the shared phase policy.
+    cfg.tool_index = setup.tool_index_path.clone();
+    if cfg.tool_index.is_some() {
+        if let Some(list) = &mut cfg.tool_allowlist {
+            list.push(open_agent_harness::toolindex::TOOL_INDEX_TOOL_NAME.to_string());
+        }
+    }
     let mut agent = Agent::new(provider, model, registry, cfg);
     if let Some(cwd) = &args.cwd {
         agent.tool_ctx.cwd = cwd.clone();
@@ -6795,6 +6871,12 @@ human_only = [
 # scratchpad = true     # a working-context file beside the
 #                       # session file, kept by the agent itself
 #                       # and re-sent every step; --scratchpad too
+# tool_index = true     # index every tool result beside the
+#                       # session and offer search_outputs, so the
+#                       # agent can find earlier outputs instead
+#                       # of re-running commands; --tool-index too.
+#                       # (`oah auto` attaches it by default; set
+#                       # false here to keep auto runs unindexed.)
 
 # Loop defaults for `oah loop` (run-check-act cycles): the most
 # cycles a loop may run before stopping. The --max-cycles flag
@@ -9520,6 +9602,19 @@ fn cmd_sessions_list() -> Result<i32> {
     Ok(0)
 }
 
+/// `oah issues`: the read-only view over the harness issues
+/// past auto runs recorded in their state files (see
+/// autonomous.rs `collect_harness_issues`).
+fn cmd_issues(limit: usize) -> Result<i32> {
+    let dir = session::sessions_dir()?;
+    let found = open_agent_harness::autonomous::collect_harness_issues(&dir, limit);
+    print!(
+        "{}",
+        open_agent_harness::autonomous::render_harness_issues(&found)
+    );
+    Ok(0)
+}
+
 async fn cmd_sessions(action: Option<SessionsAction>) -> Result<i32> {
     match action.unwrap_or(SessionsAction::List) {
         SessionsAction::List => cmd_sessions_list(),
@@ -9557,6 +9652,7 @@ async fn cmd_sessions(action: Option<SessionsAction>) -> Result<i32> {
                 lean: false,
                 bash_only: false,
                 scratchpad: false,
+                tool_index: false,
             };
             cmd_run(args, true).await
         }
@@ -10104,6 +10200,7 @@ async fn cmd_diagnose(
         lean: false,
         bash_only: false,
         scratchpad: false,
+        tool_index: false,
     };
     let setup = setup(&run_args, false).await?;
     let agent = make_agent(&setup, &run_args);
@@ -10517,6 +10614,7 @@ async fn cmd_verify(
             lean: false,
             bash_only: false,
             scratchpad: false,
+            tool_index: false,
         };
         let setup = setup(&run_args, false).await?;
         let report = run_two_axis_review(
@@ -10606,6 +10704,7 @@ async fn main() {
         Command::Code { action } => cmd_code(action),
         Command::Artifacts { action } => cmd_artifacts(action),
         Command::Sessions { action } => cmd_sessions(action).await,
+        Command::Issues { limit } => cmd_issues(limit),
         Command::Rewind {
             session,
             list,

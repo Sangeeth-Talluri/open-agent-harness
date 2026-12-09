@@ -72,16 +72,22 @@ see `AutoCaps::model_note`). The lean prompt profile
 (`docs/LEAN.md`) is the standing example of the stripped shape,
 and its test suite pins both its size and its wording rules.
 
-## Considered and not adopted
+## Considered, then adopted in a narrower shape
 
 **A queryable index for tool output.** An alternative to
-returning full tool output in context: run tool work aside,
-store the full output in a local index, and hand the model
-only the slice it asks for. Plausible, and related to how oah
-already tails oversized outputs — but bytes saved are not
-billed cost: aggressive output compression has been measured
-elsewhere to cut output tokens while *raising* billed cost.
-Status: **not adopted.** The pilot gate, if it is ever run:
-measure billed cost per successful task on oah's own tasks
-before and after, and adopt only if it falls. Until that
-measurement exists, this stays a note, not a feature.
+returning full tool output in context: store the full output
+in a local index and let the model pull back the slice it
+needs later. The aggressive form — running tool work aside
+and compressing what enters context — stays **not adopted**:
+bytes saved are not billed cost, and output compression has
+been measured elsewhere to cut output tokens while *raising*
+billed cost. What v0.7.2 adopts is the plain retrieval half
+(`src/toolindex.rs`): every tool result is appended to a
+JSONL index beside the session, full outputs still enter
+context exactly as before, and a `search_outputs` tool lets
+the model find an earlier output instead of re-running the
+command that produced it. It is opt-in for run/chat
+(`[context] tool_index`, `--tool-index`) and on by default
+in `oah auto` (off with `--no-tool-index`). The billed-cost
+question above is still the one that decides whether the
+compression half is ever revisited.

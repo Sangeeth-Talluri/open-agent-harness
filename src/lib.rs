@@ -119,6 +119,7 @@ pub mod stats;
 pub mod surgical;
 pub mod team;
 pub mod tools;
+pub mod toolindex;
 pub mod trace;
 pub mod types;
 pub mod ui;

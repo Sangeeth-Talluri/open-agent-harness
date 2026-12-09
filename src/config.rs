@@ -290,11 +290,15 @@ pub struct ToolsSection {
 /// ```toml
 /// [context]
 /// scratchpad = true   # default false
+/// tool_index = true   # default false for run/chat; `oah auto`
+///                     # attaches its index unless this is false
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContextSection {
     #[serde(default)]
     pub scratchpad: Option<bool>,
+    #[serde(default)]
+    pub tool_index: Option<bool>,
 }
 
 impl Config {
@@ -341,6 +345,23 @@ impl Config {
             .as_ref()
             .and_then(|c| c.scratchpad)
             .unwrap_or(false)
+    }
+
+    /// Whether `[context] tool_index` is on (default off). This
+    /// is the run/chat resolution; `oah auto` inverts the
+    /// default (on unless explicitly false) at its own call site.
+    pub fn tool_index_enabled(&self) -> bool {
+        self.context
+            .as_ref()
+            .and_then(|c| c.tool_index)
+            .unwrap_or(false)
+    }
+
+    /// The raw `[context] tool_index` value, for callers whose
+    /// default differs from run/chat's (auto mode: `None` and
+    /// `Some(true)` both mean on, only `Some(false)` is off).
+    pub fn tool_index_setting(&self) -> Option<bool> {
+        self.context.as_ref().and_then(|c| c.tool_index)
     }
 }
 

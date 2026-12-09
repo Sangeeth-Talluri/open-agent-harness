@@ -171,6 +171,24 @@ worker retrying into the same broken environment records the
 problem once. Interactive sign-in blocks are not duplicated
 here: they already surface as the run's human ask.
 
+Across runs, `oah issues` gathers them: it scans the sessions
+directory for auto state files and lists every recorded issue
+grouped by session, newest first — kind, track, round and the
+one-line detail — so "the environment keeps breaking at night"
+is one command, not a folder of state files. Read-only.
+
+## Tool-output index
+
+Auto runs attach the session tool-output index by default
+(`src/toolindex.rs`): every tool result the run's agents
+produce is appended to `<session>.toolindex.jsonl`, and the
+agents get a `search_outputs` tool to find an earlier output
+by keyword instead of re-running the command that made it.
+Long unattended runs are where outputs scroll out of context
+first, so the index is on here unless `--no-tool-index` (or
+`[context] tool_index = false`) says otherwise. run/chat
+attach the same index only when asked (`--tool-index`).
+
 ## State and resume
 
 The run's state lives beside its session file as
