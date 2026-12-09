@@ -66,7 +66,7 @@ pub fn diagnose_prompt(symptom: &str, check_cmd: &str, tag: &str, red_output: &s
          H2: ...\n\
          (3 to 5 hypotheses, each falsifiable.)\n\n\
          PHASE 3 — INSTRUMENT. Test the hypotheses one variable at a time. Every debug \
-         print/log you add MUST carry the tag [{tag}] so it can be removed mechanically. \
+         print/log you add carries the tag [{tag}] so it can be removed mechanically. \
          Never add untagged debugging.\n\n\
          PHASE 4 — FIX. Fix the root cause the evidence supports, and add a regression \
          test at a correct seam (a test that exercises the real behaviour through a public \

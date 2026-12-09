@@ -181,6 +181,33 @@ pub struct ParsedSkill {
     pub disable_model_invocation: bool,
 }
 
+/// The largest frontmatter a skill file should carry, in
+/// bytes. Past this size some agent harnesses refuse to load
+/// the skill at all — silently, the skill just never appears.
+/// oah still loads it, but discovery warns loudly (see
+/// [`SkillCatalog::discover_all`]) so the file gets trimmed
+/// instead of vanishing somewhere else.
+pub const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+
+/// The byte length of a `SKILL.md` text's frontmatter block —
+/// from the start of the file through the closing `---` line.
+/// `None` when the text has no complete frontmatter block.
+pub fn frontmatter_len(text: &str) -> Option<usize> {
+    let mut lines = text.lines();
+    let first = lines.next()?;
+    if first.trim() != "---" {
+        return None;
+    }
+    let mut offset = first.len() + 1; // + '\n'
+    for line in lines {
+        offset += line.len() + 1;
+        if line.trim() == "---" {
+            return Some(offset);
+        }
+    }
+    None
+}
+
 /// Parse one `SKILL.md`'s text into (name, description, body).
 /// `Err` carries the reason the file is malformed.
 pub fn parse_skill_md(text: &str) -> Result<(String, String, String), String> {
@@ -302,6 +329,15 @@ impl SkillCatalog {
                 match parse_skill_md_full(&text) {
                     Ok(parsed) => {
                         let name = parsed.name.clone();
+                        if let Some(fm) = frontmatter_len(&text) {
+                            if fm > MAX_FRONTMATTER_BYTES {
+                                catalog.warnings.push(format!(
+                                    "skill '{name}' at {} has oversized frontmatter ({fm} bytes; the common cap is {} bytes): some harnesses refuse to load skills past the cap, silently — trim the frontmatter (move detail into the body)",
+                                    md.display(),
+                                    MAX_FRONTMATTER_BYTES
+                                ));
+                            }
+                        }
                         if let Some(existing) = catalog.skills.iter().find(|s| s.name == name) {
                             catalog.warnings.push(format!(
                                 "skill '{name}' at {} is shadowed by the one at {} ({} wins), skipped",
@@ -571,6 +607,42 @@ mod tests {
         assert!(parse_skill_md("---\nname: x\n---\nbody").is_err(), "no description");
         assert!(parse_skill_md("---\nname: x\ndescription: y\n").is_err(), "unclosed");
         assert!(parse_skill_md("---\nname: bad name\ndescription: y\n---\nb").is_err(), "bad name");
+    }
+
+    #[test]
+    fn frontmatter_len_measures_through_the_closing_marker() {
+        let text = skill_md("x", "y", "body");
+        let fm = frontmatter_len(&text).unwrap();
+        assert_eq!(&text[..fm], "---\nname: x\ndescription: y\n---\n");
+        assert_eq!(frontmatter_len("no frontmatter\n"), None);
+        assert_eq!(frontmatter_len("---\nname: x\n"), None, "unclosed");
+    }
+
+    #[test]
+    fn oversized_frontmatter_warns_loudly_but_still_loads() {
+        let base = tmp();
+        let project = base.join("proj");
+        // A valid skill whose frontmatter carries a huge extra
+        // key, past the 64 KB cap other harnesses enforce.
+        let padding = "x".repeat(MAX_FRONTMATTER_BYTES);
+        let text = format!(
+            "---\nname: bulky\ndescription: has a huge frontmatter\nnotes: {padding}\n---\n\nBody.\n"
+        );
+        write_skill(&project, "skills", "bulky", &text);
+        write_skill(&project, "skills", "slim", &skill_md("slim", "normal", "S"));
+
+        let catalog = SkillCatalog::discover(&project, None);
+        // oah still loads the skill — the warning is the point,
+        // not a silent disappearance.
+        assert!(catalog.get("bulky").is_some());
+        let hits: Vec<&String> = catalog
+            .warnings
+            .iter()
+            .filter(|w| w.contains("oversized frontmatter"))
+            .collect();
+        assert_eq!(hits.len(), 1, "{:?}", catalog.warnings);
+        assert!(hits[0].contains("bulky"), "{}", hits[0]);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

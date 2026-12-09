@@ -89,6 +89,30 @@ mod tests {
     }
 
     #[test]
+    fn lean_prompt_has_no_boosters_or_verification_rituals() {
+        // Shouted boosters (IMPORTANT / MUST / CRITICAL) and
+        // "double-check your work"-style rituals are prompt
+        // anti-patterns: they cost tokens without changing
+        // behaviour on current models. The mechanical gates
+        // (checks, budgets, the approval gate) live in the
+        // harness, not in prompt wording — this test keeps the
+        // wording out.
+        for booster in ["IMPORTANT", "MUST", "CRITICAL"] {
+            assert!(
+                !LEAN_PROMPT.split_whitespace().any(|w| w == booster),
+                "lean prompt contains the booster {booster}: {LEAN_PROMPT}"
+            );
+        }
+        let lower = LEAN_PROMPT.to_ascii_lowercase();
+        assert!(!lower.contains("double-check"), "{LEAN_PROMPT}");
+        assert!(!lower.contains("double check"), "{LEAN_PROMPT}");
+        // The real limits are stated plainly instead, so the
+        // model can plan inside them.
+        assert!(lower.contains("budgets"), "{LEAN_PROMPT}");
+        assert!(lower.contains("approval gate"), "{LEAN_PROMPT}");
+    }
+
+    #[test]
     fn bash_only_surface_is_exactly_the_shell() {
         assert_eq!(BASH_ONLY_TOOLS, &["bash"]);
     }

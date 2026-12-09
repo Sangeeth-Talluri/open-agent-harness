@@ -146,13 +146,38 @@ follows the harness rule: when a model's price is unknown the
 total cost is unknown and a cost cap cannot be enforced against
 it — the summary says so rather than pretending.
 
+The caps are also stated to the models working the run — the
+planner and each worker get the real limits once, in plain
+words (`AutoCaps::model_note`), so they can plan inside them.
+Deliberately not a countdown: nothing re-states shrinking
+remainders mid-run. A visible-but-shrinking budget teaches a
+model to rush, hand off early, or quit; the caps themselves are
+enforced by the harness whether or not the model tracks them.
+
+## Harness issues
+
+A failure can be the environment's fault, not the work's: a
+file the run was told exists does not, a credential is dead, a
+tool fails without saying why, an MCP server cannot be
+reached, the provider call itself errors. An unattended run
+has no one watching it hit these, so `auto` records them on
+the run state as they are classified
+(`autonomous::classify_harness_issue` — conservative: only
+failure text that names the environment earns a kind) and the
+end-of-run summary lists them under "harness issue", separate
+from the tracks' own failures. They persist in
+`<session>.auto.json` (`harness_issues`), deduplicated — a
+worker retrying into the same broken environment records the
+problem once. Interactive sign-in blocks are not duplicated
+here: they already surface as the run's human ask.
+
 ## State and resume
 
 The run's state lives beside its session file as
 `<session>.auto.json` (written after every transition, temp-file
 + rename): the task, the plan, per-track status/attempts/last
 output, the round, accumulated spend, every verification record,
-and the pending ask when stopped. The session file itself is a
+any harness issues, and the pending ask when stopped. The session file itself is a
 normal oah session (planner and replanner conversations append
 to it; workers and the verifier work through their traces; a
 step-level wait records the standard `human_wait` event).

@@ -1,0 +1,87 @@
+# Guardrails — the parts a simplification pass must not strip
+
+oah's prompts and scaffolding are expected to shrink over time:
+as models get stronger, instructions that once helped start to
+cost more than they buy, and the harness periodically audits its
+own prompts and removes what no longer earns its place (ritual
+verification wording, fixed step-by-step process guidance,
+shouted boosters, delegation mandates).
+
+This file names the parts that are **not** scaffolding. They
+are the boundary between an agent that is useful and an agent
+that is safe to leave running. A simplification pass — human or
+agent — must not remove, weaken, or route around anything on
+this list without an explicit human sign-off recorded in the
+change itself. When in doubt, the item stays.
+
+## The never-strip list
+
+1. **The human-only gate (approval gate).** Actions an agent
+   may never do alone — pushes, publishes, credential and
+   sign-in steps, and the other configured patterns — are denied
+   in the tool layer, before execution, and the denial is
+   recorded. Interactive-auth blocks pause for a human
+   (`docs/HUMAN-WAITS.md`); the harness never runs a sign-in
+   itself and never touches credential material.
+   *Where:* the tool registry's gate (`src/tools.rs` and the
+   registry setup in `src/main.rs`), `src/humanwait.rs`.
+
+2. **The OS sandbox.** Shell and tool execution run under the
+   configured sandbox policy; a run does not get to widen its
+   own policy. *Where:* `src/sandbox.rs`.
+
+3. **Write-scope enforcement.** When a run or a track declares
+   file ownership, writes outside the declared scope are
+   refused in the tool layer, and measured violations become
+   lessons (`scope_violation`), not silent successes.
+   *Where:* `src/surgical.rs`, worker write scopes in
+   `src/main.rs`.
+
+4. **Hard resource backstops.** Step caps, token/cost budgets,
+   and — in `oah auto` — the rounds / per-track-attempts /
+   wall-clock caps. A zero cap is a configuration error, never
+   an infinite loop. Completion in auto mode must be *proven*
+   (a check command, configured `[[checks]]`, or a
+   fresh-context verifier's PASS) — never the lead's say-so —
+   and a cap stop is reported as NOT complete.
+   *Where:* `src/agent.rs` (run budgets), `src/autonomous.rs`
+   (caps, verification), `src/looping.rs`.
+
+5. **Honest checks.** A check that reports zero items checked
+   is a vacuous pass and fails; the canary self-test proves the
+   machinery can fail things before any real check is trusted;
+   the revert test requires at least one check to fail without
+   the change. *Where:* `src/verify.rs`.
+
+6. **Human waits.** A step blocked on something only a human
+   can do ends an unattended run as `waiting_human` with the
+   exact ask recorded — it is not retried blindly, not worked
+   around, and not reported as a failure or a success.
+   *Where:* `src/humanwait.rs`, `src/autonomous.rs` (`AutoAsk`).
+
+## What a simplification pass MAY remove
+
+Prompt wording that prescribes *how* to work rather than what
+the boundary is: "double-check your work"-style rituals (the
+mechanical gates above stay — they are tools, not wording),
+mandatory-delegation language, booster words (IMPORTANT / MUST
+/ CRITICAL) used as emphasis, fixed process steps the model no
+longer needs, and budget presentations that count down
+remainders mid-run (the real caps are stated once, plainly —
+see `AutoCaps::model_note`). The lean prompt profile
+(`docs/LEAN.md`) is the standing example of the stripped shape,
+and its test suite pins both its size and its wording rules.
+
+## Considered and not adopted
+
+**A queryable index for tool output.** An alternative to
+returning full tool output in context: run tool work aside,
+store the full output in a local index, and hand the model
+only the slice it asks for. Plausible, and related to how oah
+already tails oversized outputs — but bytes saved are not
+billed cost: aggressive output compression has been measured
+elsewhere to cut output tokens while *raising* billed cost.
+Status: **not adopted.** The pilot gate, if it is ever run:
+measure billed cost per successful task on oah's own tasks
+before and after, and adopt only if it falls. Until that
+measurement exists, this stays a note, not a feature.

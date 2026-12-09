@@ -443,7 +443,7 @@ impl crate::tools::Tool for RememberTool {
     fn def(&self) -> crate::types::ToolDef {
         crate::types::ToolDef {
             name: REMEMBER_TOOL_NAME.to_string(),
-            description: "Store one durable fact in long-term memory so future sessions can recall it (e.g. a project convention, a decision and its reason, a user preference). Use it sparingly, for facts that will matter again — not for transient run details.".to_string(),
+            description: "Store one durable fact in long-term memory so future sessions can recall it (e.g. a project convention, a decision and its reason, a standing user preference). Use it sparingly, for facts that will matter again — not for transient run details, and not for an instruction given for the current run only: a one-off task order is a decision for that run, not a standing preference, and storing it as one would steer future runs wrongly.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -697,6 +697,22 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("remembered"), "{}", out.content);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn remember_tool_states_the_decision_not_preference_rule() {
+        use crate::tools::Tool;
+        let dir = std::env::temp_dir().join(format!("oah-remember-{}", uuid::Uuid::new_v4()));
+        let tool = RememberTool::new(dir.join("memory.jsonl"), dir.join("graph"));
+        let description = tool.def().description;
+        // The hygiene rule rides in the tool's own description:
+        // a one-off task order is a decision for that run, never
+        // a standing preference to store.
+        assert!(
+            description.contains("one-off task order is a decision for that run"),
+            "{description}"
+        );
+        assert!(description.contains("standing user preference"), "{description}");
     }
 
     #[test]

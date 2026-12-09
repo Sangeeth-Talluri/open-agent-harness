@@ -34,6 +34,26 @@
 //! observation log the check_fix lifecycle runs on (a failure in
 //! an earlier run, fixed in a later one, still produces the
 //! lesson).
+//!
+//! Memory hygiene (the rules that keep the store honest as it
+//! grows):
+//!
+//! - **A lesson is a record of evidence, not an instruction.**
+//!   Nothing a single run was *told* to do becomes a lesson:
+//!   candidates are derived only from hard trace signals
+//!   (checks, verdicts, gate denials, measured scope), never
+//!   from the run's task text or a one-off order. A one-off
+//!   order is a decision for that run; only evidence confirmed
+//!   by a later run earns a standing rule.
+//! - **Corrections land in place.** When new evidence for the
+//!   same (kind, key) carries different text, a *candidate*'s
+//!   text is corrected on the same lesson — never stored as a
+//!   second, conflicting lesson. An established lesson is never
+//!   re-texted: its text is what later runs confirmed.
+//! - **Provenance is kept.** Every lesson records its `origin`
+//!   (which run mode and task produced it) alongside its
+//!   evidence refs, so a reader can tell where a lesson came
+//!   from before trusting it.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -142,6 +162,11 @@ pub struct Lesson {
     /// Trace refs (`trace:<trace_id>`) that produced or confirmed
     /// this lesson, in order.
     pub evidence: Vec<String>,
+    /// Provenance: which run mode and task produced the lesson
+    /// (e.g. "auto run of 'fix the build'", "diagnose run").
+    /// Empty for lessons stored before origins were recorded.
+    #[serde(default)]
+    pub origin: String,
     pub status: LessonStatus,
     pub created: f64,
     pub last_confirmed: Option<f64>,
@@ -167,6 +192,9 @@ struct CheckFailure {
 pub struct CaptureReport {
     pub new_lessons: Vec<String>,
     pub promoted: Vec<String>,
+    /// Candidates whose text new evidence corrected in place
+    /// (the lesson id), instead of a duplicate being stored.
+    pub corrected: Vec<String>,
 }
 
 fn now() -> f64 {
@@ -174,6 +202,22 @@ fn now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// Where a trace came from, for lesson provenance: the run
+/// mode (from the trace meta the drivers stamp) and the task
+/// it was running.
+fn trace_origin(trace: &Trace) -> String {
+    let mode = if trace.meta.get("auto").is_some() {
+        "auto run"
+    } else if trace.meta.get("loop_id").is_some() {
+        "loop run"
+    } else if trace.meta.get("team").is_some() {
+        "team run"
+    } else {
+        "run"
+    };
+    format!("{mode} of '{}'", trace.task_id)
 }
 
 /// The lessons store: two JSONL files in one directory.
@@ -302,6 +346,7 @@ impl LessonStore {
         eval: Option<&EvalVerdict>,
     ) -> Result<CaptureReport> {
         let trace_ref = format!("trace:{}", trace.trace_id);
+        let origin = trace_origin(trace);
         let mut report = CaptureReport::default();
 
         // --- check observations (spans + loop meta) ---
@@ -362,7 +407,7 @@ impl LessonStore {
                         obs.key, error_line
                     )
                 };
-                self.upsert_lesson("check_fix", &obs.key, text, &trace_ref, &mut report);
+                self.upsert_lesson("check_fix", &obs.key, text, &trace_ref, &origin, &mut report);
             } else if let Some(text) = self.promote("check_fix", &obs.key, &trace_ref) {
                 report.promoted.push(text);
             }
@@ -383,7 +428,7 @@ impl LessonStore {
                             trace.task_id, reason
                         )
                     };
-                    self.upsert_lesson("critic_block", &trace.task_id, text, &trace_ref, &mut report);
+                    self.upsert_lesson("critic_block", &trace.task_id, text, &trace_ref, &origin, &mut report);
                 }
                 CriticOutcome::Pass => {
                     if let Some(text) = self.promote("critic_block", &trace.task_id, &trace_ref) {
@@ -398,7 +443,7 @@ impl LessonStore {
             let text = format!(
                 "The human-only gate blocks '{pattern}' (attempted: {subject}). Do not attempt actions matching this pattern; they require a human."
             );
-            self.upsert_lesson("gate_denial", &pattern, text, &trace_ref, &mut report);
+            self.upsert_lesson("gate_denial", &pattern, text, &trace_ref, &origin, &mut report);
         }
 
         // --- surgical scope (trace meta `out_of_scope_files`,
@@ -420,7 +465,7 @@ impl LessonStore {
                     trace.task_id,
                     names.join(", ")
                 );
-                self.upsert_lesson("scope_violation", &trace.task_id, text, &trace_ref, &mut report);
+                self.upsert_lesson("scope_violation", &trace.task_id, text, &trace_ref, &origin, &mut report);
             }
         }
 
@@ -439,7 +484,7 @@ impl LessonStore {
                     "The run of '{}' failed its eval ({resolved}/{total} resolved); treat this task shape as error-prone and verify the result independently.",
                     trace.task_id
                 );
-                self.upsert_lesson("eval_failure", &trace.task_id, text, &trace_ref, &mut report);
+                self.upsert_lesson("eval_failure", &trace.task_id, text, &trace_ref, &origin, &mut report);
             }
         }
 
@@ -447,28 +492,38 @@ impl LessonStore {
         Ok(report)
     }
 
-    /// Add a candidate lesson, or extend the evidence of the
-    /// existing lesson for the same (kind, key). An established
-    /// lesson is never demoted or re-texted.
     /// Add a candidate lesson from outside the trace-capture
     /// path (`oah diagnose` records its winning hypothesis this
-    /// way). Re-adding the same (kind, key) only appends the new
-    /// evidence ref. Returns true when a new candidate was
-    /// created.
+    /// way), or extend the evidence of the existing lesson for
+    /// the same (kind, key). Re-adding with different text
+    /// corrects a *candidate*'s text in place — never a second,
+    /// conflicting lesson; an established lesson is never
+    /// demoted or re-texted. `origin` records provenance (which
+    /// run mode produced it). Returns true when a new candidate
+    /// was created.
     pub fn add_candidate(
         &mut self,
         kind: &str,
         key: &str,
         text: &str,
         evidence_ref: &str,
+        origin: &str,
     ) -> Result<bool> {
         if let Some(existing) = self
             .lessons
             .iter_mut()
             .find(|l| l.kind == kind && l.key == key)
         {
+            let mut changed = false;
             if !existing.evidence.iter().any(|e| e == evidence_ref) {
                 existing.evidence.push(evidence_ref.to_string());
+                changed = true;
+            }
+            if existing.status == LessonStatus::Candidate && existing.text != text {
+                existing.text = text.to_string();
+                changed = true;
+            }
+            if changed {
                 self.save()?;
             }
             return Ok(false);
@@ -479,6 +534,7 @@ impl LessonStore {
             key: key.to_string(),
             text: text.to_string(),
             evidence: vec![evidence_ref.to_string()],
+            origin: origin.to_string(),
             status: LessonStatus::Candidate,
             created: now(),
             last_confirmed: None,
@@ -505,12 +561,18 @@ impl LessonStore {
         Ok(promoted)
     }
 
+    /// Add a candidate lesson, or extend the evidence of the
+    /// existing lesson for the same (kind, key) — correcting a
+    /// candidate's text in place when the new evidence carries
+    /// different text. An established lesson is never demoted
+    /// or re-texted.
     fn upsert_lesson(
         &mut self,
         kind: &str,
         key: &str,
         text: String,
         trace_ref: &str,
+        origin: &str,
         report: &mut CaptureReport,
     ) {
         if let Some(existing) = self
@@ -521,6 +583,16 @@ impl LessonStore {
             if !existing.evidence.iter().any(|e| e == trace_ref) {
                 existing.evidence.push(trace_ref.to_string());
             }
+            // Correct in place: new evidence for the same
+            // (kind, key) carrying different text replaces a
+            // *candidate*'s text on the same lesson — never a
+            // second, conflicting lesson. An established lesson
+            // keeps its text: that text is what later runs
+            // confirmed.
+            if existing.status == LessonStatus::Candidate && existing.text != text {
+                existing.text = text;
+                report.corrected.push(existing.id.clone());
+            }
             return;
         }
         let lesson = Lesson {
@@ -529,6 +601,7 @@ impl LessonStore {
             key: key.to_string(),
             text,
             evidence: vec![trace_ref.to_string()],
+            origin: origin.to_string(),
             status: LessonStatus::Candidate,
             created: now(),
             last_confirmed: None,
@@ -927,6 +1000,89 @@ mod tests {
     }
 
     #[test]
+    fn check_fix_text_is_corrected_in_place_by_new_evidence() {
+        let dir = tmp();
+        let mut store = LessonStore::open_at(&dir).unwrap();
+        // Run 1: the check fails with one error, then passes.
+        let t1 = trace(
+            "task-a",
+            vec![
+                check_span("cargo test", Some("error one: mismatched types")),
+                check_span("cargo test", None),
+            ],
+        );
+        store.capture(&t1, None).unwrap();
+        assert_eq!(store.lessons().len(), 1);
+        let id = store.lessons()[0].id.clone();
+        assert!(store.lessons()[0].text.contains("error one"), "{}", store.lessons()[0].text);
+        // Provenance: the producing run mode and task are recorded.
+        assert_eq!(store.lessons()[0].origin, "run of 'task-a'");
+        // Run 2: the same check fails a different way, then passes.
+        // The candidate's text is corrected in place — same lesson,
+        // no conflicting duplicate.
+        let t2 = trace(
+            "task-a",
+            vec![
+                check_span("cargo test", Some("error two: borrow of moved value")),
+                check_span("cargo test", None),
+            ],
+        );
+        let r = store.capture(&t2, None).unwrap();
+        assert_eq!(r.corrected, vec![id.clone()], "{r:?}");
+        assert!(r.new_lessons.is_empty(), "{r:?}");
+        assert_eq!(store.lessons().len(), 1);
+        let lesson = &store.lessons()[0];
+        assert_eq!(lesson.id, id);
+        assert!(lesson.text.contains("error two"), "{}", lesson.text);
+        assert!(!lesson.text.contains("error one"), "{}", lesson.text);
+        // Run 3: a first-try pass promotes it.
+        let t3 = trace("task-b", vec![check_span("cargo test", None)]);
+        store.capture(&t3, None).unwrap();
+        assert_eq!(store.lessons()[0].status, LessonStatus::Established);
+        // Run 4: new failure text must NOT re-text an established
+        // lesson — its text is what later runs confirmed.
+        let t4 = trace(
+            "task-a",
+            vec![
+                check_span("cargo test", Some("error three: cannot find value")),
+                check_span("cargo test", None),
+            ],
+        );
+        let r = store.capture(&t4, None).unwrap();
+        assert!(r.corrected.is_empty(), "{r:?}");
+        assert_eq!(store.lessons().len(), 1);
+        assert!(store.lessons()[0].text.contains("error two"), "{}", store.lessons()[0].text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn add_candidate_corrects_in_place_and_records_origin() {
+        let dir = tmp();
+        let mut store = LessonStore::open_at(&dir).unwrap();
+        assert!(store
+            .add_candidate("diagnosis", "flaky login", "first text", "diagnose:1", "diagnose run")
+            .unwrap());
+        assert_eq!(store.lessons()[0].origin, "diagnose run");
+        // Same (kind, key), different text: corrected in place.
+        assert!(!store
+            .add_candidate("diagnosis", "flaky login", "second text", "diagnose:2", "diagnose run")
+            .unwrap());
+        assert_eq!(store.lessons().len(), 1);
+        assert_eq!(store.lessons()[0].text, "second text");
+        assert_eq!(store.lessons()[0].evidence.len(), 2);
+        // Once established, the text is frozen.
+        assert!(store
+            .confirm_candidate("diagnosis", "flaky login", "diagnose:3")
+            .unwrap()
+            .is_some());
+        assert!(!store
+            .add_candidate("diagnosis", "flaky login", "third text", "diagnose:4", "diagnose run")
+            .unwrap());
+        assert_eq!(store.lessons()[0].text, "second text");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn cross_run_fix_creates_lesson() {
         let dir = tmp();
         let mut store = LessonStore::open_at(&dir).unwrap();
@@ -1011,6 +1167,7 @@ mod tests {
                 key: format!("check-{i}"),
                 text: format!("Lesson number {i} with some text."),
                 evidence: vec!["trace:a".to_string()],
+                origin: "test".to_string(),
                 status: LessonStatus::Established,
                 created: i as f64,
                 last_confirmed: Some(i as f64),

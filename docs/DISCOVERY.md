@@ -177,8 +177,23 @@ graph failure warns and never fails a run.
 Lessons live in `lessons.jsonl` in the oah data dir (next to
 sessions and `memory.jsonl`), with a companion observation log,
 `check_failures.jsonl`. A lesson is
-`{id, kind, key, text, evidence: [trace refs], status, created,
-last_confirmed}`.
+`{id, kind, key, text, evidence: [trace refs], origin, status,
+created, last_confirmed}`.
+
+**Memory hygiene.** Three rules keep the store honest as it
+grows. (1) A lesson is a record of evidence, not an
+instruction: candidates derive only from the hard signals
+below, never from a run's task text — a one-off order is a
+decision for that run, and only later confirmation earns a
+standing rule. (2) Corrections land in place: new evidence for
+the same (kind, key) carrying different text corrects a
+*candidate*'s text on the same lesson, never a second
+conflicting one; an established lesson's text is never
+rewritten. (3) Provenance is kept: `origin` names the run mode
+and task that produced the lesson, and `oah learn` shows it.
+The `remember` tool carries the matching rule for memory
+facts: a one-off task order is not a standing preference and
+must not be stored as one.
 
 **Capture is deterministic.** At run end, hard signals already in
 the trace are extracted by rule — never summarised by a model:

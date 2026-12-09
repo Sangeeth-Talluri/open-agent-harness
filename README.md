@@ -189,6 +189,7 @@ Details: [docs/ARTIFACTS.md](docs/ARTIFACTS.md).
 | [docs/LEAN.md](docs/LEAN.md) | Lean runs: the lean prompt profile, bash-only mode, and the self-kept session scratchpad |
 | [docs/AUTH.md](docs/AUTH.md) | Provider auth: API keys, OAuth flows, AWS chain, ADC |
 | [docs/GAPS.md](docs/GAPS.md) | The field's missing safety practices, mapped to the features that close them |
+| [docs/GUARDRAILS.md](docs/GUARDRAILS.md) | The never-strip list: the boundary controls a prompt/scaffolding simplification pass must not remove, and what it may |
 | [docs/LANDSCAPE.md](docs/LANDSCAPE.md) | The survey of harnesses and factories behind the design |
 | [docs/live-verification-2026-12-03.md](docs/live-verification-2026-12-03.md) | The 24-item live feature-verification matrix, including the bugs it found |
 | [docs/code-smells.md](docs/code-smells.md) | The smell baseline the Standards review axis judges against |

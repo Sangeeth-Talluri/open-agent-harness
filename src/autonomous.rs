@@ -95,6 +95,20 @@ impl AutoCaps {
             self.max_rounds, self.max_track_attempts, tokens, cost, wall
         )
     }
+
+    /// The caps as stated to the models working the run
+    /// (planner, workers): the real limits, once, in plain
+    /// words, so a model can plan inside them. Deliberately NOT
+    /// a countdown — nothing re-states shrinking remainders
+    /// mid-run; a visible-but-shrinking budget teaches a model
+    /// to rush, hand off early, or quit. The caps are enforced
+    /// by the harness whether or not the model tracks them.
+    pub fn model_note(&self) -> String {
+        format!(
+            "Run limits (hard stops, enforced by the harness; plan inside them): {}",
+            self.describe()
+        )
+    }
 }
 
 // ----------------------------------------------------------------- state
@@ -285,6 +299,114 @@ pub struct VerifyRecord {
     pub summary: String,
 }
 
+// ------------------------------------------------------- harness issues
+
+/// The kinds of problem that are wrong with the *harness or its
+/// environment*, not with the work itself: a file the run was
+/// told exists does not, a credential is dead, a tool fails
+/// without saying why, an MCP server cannot be reached. An
+/// unattended run has no one watching it hit these, so they are
+/// recorded on the state ([`AutoState::harness_issues`]) and
+/// rendered in the summary — the operator's evidence that a
+/// stop was the environment, not the task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessIssueKind {
+    MissingFile,
+    DeadCredential,
+    ToolFailure,
+    McpUnreachable,
+    ProviderError,
+    Other,
+}
+
+impl HarnessIssueKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            HarnessIssueKind::MissingFile => "missing file",
+            HarnessIssueKind::DeadCredential => "dead credential",
+            HarnessIssueKind::ToolFailure => "tool failure",
+            HarnessIssueKind::McpUnreachable => "MCP server unreachable",
+            HarnessIssueKind::ProviderError => "provider error",
+            HarnessIssueKind::Other => "harness problem",
+        }
+    }
+}
+
+/// One recorded harness/environment problem.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarnessIssue {
+    pub kind: HarnessIssueKind,
+    /// The track that hit it, when known.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// The round in which it was recorded.
+    pub round: usize,
+    /// What happened, in one line (tail-capped).
+    pub detail: String,
+}
+
+/// Best-effort classification of a failure text as a
+/// harness/environment problem. Deliberately conservative: a
+/// plain task failure (a check that failed, work that did not
+/// meet its criteria) classifies as `None` — only text that
+/// names the environment earns a kind. Heuristic by nature; the
+/// recorded detail keeps the original words, so a wrong label
+/// never hides what actually happened.
+pub fn classify_harness_issue(text: &str) -> Option<HarnessIssueKind> {
+    let t = text.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| t.contains(n));
+    if t.contains("mcp")
+        && has(&[
+            "connect",
+            "unreachable",
+            "refused",
+            "timed out",
+            "timeout",
+            "failed to start",
+            "no such server",
+            "not reachable",
+        ])
+    {
+        return Some(HarnessIssueKind::McpUnreachable);
+    }
+    if has(&[
+        "no such file or directory",
+        "file not found",
+        "cannot find the file",
+        "path does not exist",
+    ]) {
+        return Some(HarnessIssueKind::MissingFile);
+    }
+    if has(&[
+        "invalid api key",
+        "api key is invalid",
+        "authentication failed",
+        "unauthenticated",
+        "not logged in",
+        "no credentials",
+        "credentials were not found",
+        "credential",
+        "expired token",
+        "token has expired",
+        "http 401",
+        "status: 401",
+    ]) {
+        return Some(HarnessIssueKind::DeadCredential);
+    }
+    if has(&[
+        "tool call failed",
+        "tool returned an error",
+        "tool failed",
+        "tool timed out",
+        "returned no output",
+        "empty tool result",
+    ]) {
+        return Some(HarnessIssueKind::ToolFailure);
+    }
+    None
+}
+
 /// The persisted state of one autonomous run, written beside its
 /// session file as `<session>.auto.json` after every transition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,6 +439,12 @@ pub struct AutoState {
     /// Planner assumptions, surfaced (never blocking in auto).
     #[serde(default)]
     pub assumptions: Vec<String>,
+    /// Harness/environment problems the run hit (missing
+    /// files, dead credentials, unreachable MCP servers, …),
+    /// recorded as they were classified — see
+    /// [`classify_harness_issue`].
+    #[serde(default)]
+    pub harness_issues: Vec<HarnessIssue>,
 }
 
 impl AutoState {
@@ -335,6 +463,7 @@ impl AutoState {
             spent_cost: Some(0.0),
             verifications: Vec::new(),
             assumptions: Vec::new(),
+            harness_issues: Vec::new(),
         }
     }
 
@@ -416,6 +545,36 @@ impl AutoState {
             (Some(acc), Some(c)) => Some(acc + c),
             _ => None,
         };
+    }
+
+    /// Record a harness/environment problem, deduplicated on
+    /// (kind, track, detail): a worker retrying into the same
+    /// broken environment records it once, however many
+    /// attempts hit it.
+    pub fn record_harness_issue(
+        &mut self,
+        kind: HarnessIssueKind,
+        track: Option<&str>,
+        detail: &str,
+    ) {
+        let detail = crate::looping::tail(detail.trim(), 300).replace('\n', " ");
+        if detail.is_empty() {
+            return;
+        }
+        let track = track.map(|s| s.to_string());
+        if self
+            .harness_issues
+            .iter()
+            .any(|i| i.kind == kind && i.track == track && i.detail == detail)
+        {
+            return;
+        }
+        self.harness_issues.push(HarnessIssue {
+            kind,
+            track,
+            round: self.round,
+            detail,
+        });
     }
 
     fn done_set(&self) -> HashSet<String> {
@@ -741,6 +900,19 @@ pub fn render_summary(state: &AutoState, session_path: &Path) -> String {
             v.summary
         ));
     }
+    for issue in &state.harness_issues {
+        let track = issue
+            .track
+            .as_ref()
+            .map(|t| format!(" [track {t}]"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "[oah]   harness issue ({}): {}{}\n",
+            issue.kind.label(),
+            issue.detail,
+            track
+        ));
+    }
     for ts in &done {
         let note = ts
             .note
@@ -1009,5 +1181,75 @@ mod tests {
         let text = render_summary(&s, Path::new("/tmp/sess.jsonl"));
         assert!(text.contains("WAITING ON A HUMAN"), "{text}");
         assert!(text.contains("oah auto --resume /tmp/sess.jsonl"), "{text}");
+    }
+
+    #[test]
+    fn caps_model_note_states_real_limits_once() {
+        let note = AutoCaps::default().model_note();
+        assert!(note.contains("rounds ≤ 8"), "{note}");
+        assert!(note.contains("3600s wall clock"), "{note}");
+        // One statement of the limits, not a countdown.
+        assert!(!note.contains("remaining"), "{note}");
+    }
+
+    #[test]
+    fn classifier_names_the_environment_not_the_work() {
+        use HarnessIssueKind as K;
+        assert_eq!(
+            classify_harness_issue("mcp server 'docs' failed to connect: connection refused"),
+            Some(K::McpUnreachable)
+        );
+        assert_eq!(
+            classify_harness_issue("read failed: No such file or directory (os error 2)"),
+            Some(K::MissingFile)
+        );
+        assert_eq!(
+            classify_harness_issue("provider returned http 401: invalid api key"),
+            Some(K::DeadCredential)
+        );
+        assert_eq!(
+            classify_harness_issue("the bash tool timed out twice"),
+            Some(K::ToolFailure)
+        );
+        // A plain task failure is not a harness problem.
+        assert_eq!(
+            classify_harness_issue("check 'tests' failed: 3 assertions did not hold"),
+            None
+        );
+        assert_eq!(classify_harness_issue("the worker ran out of steps"), None);
+    }
+
+    #[test]
+    fn harness_issues_dedupe_and_reach_the_summary() {
+        let mut s = state_with(vec![track("a", &[])]);
+        s.record_harness_issue(
+            HarnessIssueKind::MissingFile,
+            Some("a"),
+            "read failed: No such file or directory",
+        );
+        // The same problem hit by a retry records once.
+        s.record_harness_issue(
+            HarnessIssueKind::MissingFile,
+            Some("a"),
+            "read failed: No such file or directory",
+        );
+        s.record_harness_issue(
+            HarnessIssueKind::DeadCredential,
+            Some("a"),
+            "provider returned http 401",
+        );
+        assert_eq!(s.harness_issues.len(), 2);
+        assert_eq!(s.harness_issues[0].round, 1);
+        let text = render_summary(&s, Path::new("/tmp/sess.jsonl"));
+        assert!(text.contains("harness issue (missing file)"), "{text}");
+        assert!(text.contains("[track a]"), "{text}");
+        // And they persist with the state.
+        let dir = std::env::temp_dir().join(format!("oah-auto-issues-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = AutoState::state_path_for(&dir.join("sess.jsonl"));
+        s.save(&path).unwrap();
+        let loaded = AutoState::load(&path).unwrap();
+        assert_eq!(loaded.harness_issues.len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

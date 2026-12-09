@@ -3769,7 +3769,8 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
 // ---------------- auto (autonomous mode) ----------------
 
 use open_agent_harness::autonomous::{
-    AutoAsk, AutoCaps, AutoState, AutoStatus, NextStep, TrackStatus, VerifyRecord,
+    classify_harness_issue, AutoAsk, AutoCaps, AutoState, AutoStatus, HarnessIssueKind, NextStep,
+    TrackStatus, VerifyRecord,
 };
 
 /// Build the `RunArgs` the shared `setup()` needs from auto flags.
@@ -3841,6 +3842,7 @@ fn auto_block_from_trace(trace: &Trace) -> Option<HumanBlock> {
 fn auto_worker_prompt(
     state: &AutoState,
     track: &open_agent_harness::orchestrator::Track,
+    caps: &AutoCaps,
 ) -> String {
     let owned = if track.owned_files.is_empty() {
         "(none declared)".to_string()
@@ -3851,6 +3853,7 @@ fn auto_worker_prompt(
         "You are a worker agent implementing one track of a larger task. An autonomous harness is driving the whole task: it will keep spawning workers until the task is verified complete, so finish your track fully and report honestly — do not declare the overall task done, that judgement belongs to the verifier.\n\nOVERALL TASK:\n{}\n\nYOUR TRACK: {}\n{}\nOwned files: {}\nDone criteria: {}\n\nImplement only your track. When finished, summarize what you did and how the done criteria are met.",
         state.task, track.name, track.task, owned, track.done_criteria
     );
+    prompt.push_str(&format!("\n\n{}", caps.model_note()));
     if let Some(ts) = state.track(&track.name) {
         if ts.attempts > 0 {
             prompt.push_str(&format!(
@@ -4470,8 +4473,9 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
             roles.planner.model.clone(),
         );
         let plan_prompt = format!(
-            "Plan this task for an autonomous run.\n\nTASK:\n{}\n\nThe harness will execute your plan with parallel worker subagents, retry failures with changed approaches, and verify the result against evidence — no human will answer questions mid-run, so decide ordinary questions yourself and record them as assumptions.\n\nEnd your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\", \"blocked_by\": [\"names of tracks that must finish first\"], \"human_only\": false}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers. Only declare blocked_by for true dependencies; a track that is itself a human-only procedure (a credential step, a physical action, an approval only a person can give) gets \"human_only\": true. Also end your reply with a fenced ```json block of the form {{\"assumptions\": [\"what you assumed rather than verified\"]}} — do NOT return open questions; an unanswered question stalls the run, an assumption can be corrected later.",
-            state.task
+            "Plan this task for an autonomous run.\n\nTASK:\n{}\n\nThe harness will execute your plan with parallel worker subagents, retry failures with changed approaches, and verify the result against evidence — no human will answer questions mid-run, so decide ordinary questions yourself and record them as assumptions.\n\nEnd your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\", \"blocked_by\": [\"names of tracks that must finish first\"], \"human_only\": false}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers. Only declare blocked_by for true dependencies; a track that is itself a human-only procedure (a credential step, a physical action, an approval only a person can give) gets \"human_only\": true. Also end your reply with a fenced ```json block of the form {{\"assumptions\": [\"what you assumed rather than verified\"]}} — do NOT return open questions; an unanswered question stalls the run, an assumption can be corrected later.\n\n{}",
+            state.task,
+            caps.model_note()
         );
         let mut plan_outcome = None;
         for attempt in 1..=2 {
@@ -4717,7 +4721,7 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
                     .find(|t| &t.name == name)
                     .cloned()
                     .expect("ready track exists in the plan");
-                let prompt = auto_worker_prompt(&state, &track);
+                let prompt = auto_worker_prompt(&state, &track, &caps);
                 let c = coordinator.clone();
                 handles.push((
                     name.clone(),
@@ -4781,6 +4785,14 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
                                         &o.text,
                                         caps.max_track_attempts,
                                     );
+                                    // A wait with no recorded block is
+                                    // itself a harness problem: the
+                                    // operator cannot act on it.
+                                    state.record_harness_issue(
+                                        HarnessIssueKind::Other,
+                                        Some(&name),
+                                        "worker stopped waiting_human without a recorded block",
+                                    );
                                     eprintln!(
                                         "[oah] auto: worker '{name}': stopped waiting_human without a recorded block — counted as a failed attempt{}",
                                         if exhausted { " (attempts exhausted)" } else { "" }
@@ -4827,6 +4839,19 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
                                         &o.text,
                                     );
                                 } else {
+                                    // A failure that names the
+                                    // environment (missing file, dead
+                                    // credential, unreachable MCP
+                                    // server, failing tool) is recorded
+                                    // as a harness issue, so the summary
+                                    // separates it from the work failing.
+                                    if let Some(kind) = classify_harness_issue(&format!(
+                                        "{} {}",
+                                        o.stop.as_str(),
+                                        o.text
+                                    )) {
+                                        state.record_harness_issue(kind, Some(&name), &o.text);
+                                    }
                                     let exhausted = state.fail_track(
                                         &name,
                                         o.stop.as_str(),
@@ -4849,6 +4874,14 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
                         }
                     }
                     Err(e) => {
+                        // The delegated run itself failed (provider /
+                        // transport): an environment problem by
+                        // construction — classify it if the words
+                        // name a sharper kind, else record it as a
+                        // provider error.
+                        let kind = classify_harness_issue(&e)
+                            .unwrap_or(HarnessIssueKind::ProviderError);
+                        state.record_harness_issue(kind, Some(&name), &e);
                         let exhausted =
                             state.fail_track(&name, "provider_error", &e, caps.max_track_attempts);
                         eprintln!(
@@ -8119,6 +8152,9 @@ fn cmd_learn(
             l.evidence.join(", "),
             l.created
         );
+        if !l.origin.is_empty() {
+            println!("      origin: {}", l.origin);
+        }
         if let Some(c) = l.last_confirmed {
             println!("      last confirmed: {c:.0}");
         }
@@ -8172,6 +8208,9 @@ fn cmd_learn(
                 l.key,
                 l.evidence.join(", ")
             );
+            if !l.origin.is_empty() {
+                meta.push_str(&format!(" · origin {}", l.origin));
+            }
             if let Some(c) = l.last_confirmed {
                 meta.push_str(&format!(" · last confirmed {c:.0}"));
             }
@@ -10140,6 +10179,7 @@ async fn cmd_diagnose(
                             &key,
                             &lesson_text,
                             &format!("diagnose:{}", outcome.trace.trace_id),
+                            "diagnose run",
                         );
                         println!("  lesson: winning hypothesis recorded as a candidate");
                     }

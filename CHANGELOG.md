@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.7.1 — 2026-12-09
+
+A maintenance release from a prompt-and-memory audit: the
+built-in prompts say less and mean it, unattended runs report
+environment problems as their own class of failure, and the
+lessons store corrects itself instead of accumulating
+contradictions. No gate, sandbox, scope, or cap behaviour
+changed.
+
+- **Unhobbled prompts.** The audit removed the last booster
+  wording from the built-in prompts and pinned the lean
+  prompt's wording rules with a test: no IMPORTANT / MUST /
+  CRITICAL boosters, no "double-check your work"-style
+  rituals. The mechanical verification machinery (check
+  commands, `[[checks]]`, the fresh-context verifier) is
+  untouched — it is tooling, not wording. Auto mode now also
+  states the real caps to the planner and to each worker once,
+  in plain words (`AutoCaps::model_note`), so plans are made
+  inside the limits; deliberately not a countdown — remainders
+  are never re-stated mid-run.
+- **Harness issues in `oah auto`.** When a delegated run fails
+  in a way that names the environment — a missing file, a dead
+  credential, a tool failing, an MCP server unreachable, or
+  the provider call itself erroring — the run records a
+  structured harness issue on its state (`harness_issues`,
+  deduplicated, persisted in `<session>.auto.json`), and the
+  end-of-run summary lists them separately from the work's own
+  failures. A `waiting_human` stop with no recorded block is
+  recorded too: the operator gets a nameable problem instead
+  of a silent stall.
+- **Lessons memory hygiene.** Candidates are corrected in
+  place: new evidence for the same (kind, key) carrying
+  different text replaces a candidate's text on the same
+  lesson (and is reported by the capture report) instead of
+  storing a conflicting duplicate; an established lesson's
+  text is never rewritten. Every lesson now carries
+  provenance (`origin` — the run mode and task that produced
+  it; older stores load with an empty origin), shown by
+  `oah learn`. The `remember` tool's description states the
+  matching rule for memory facts: a one-off task order is a
+  decision for that run, not a standing preference, and must
+  not be stored as one. (Lesson capture already derived
+  candidates only from hard trace signals, never from task
+  text; the rules are now written down in the lessons module
+  docs and `docs/DISCOVERY.md`.)
+- **Skill loading.** Discovery warns loudly when a skill
+  file's frontmatter exceeds 64 KB
+  (`skills::MAX_FRONTMATTER_BYTES`) — the size past which
+  some harnesses refuse to load a skill at all, silently. oah
+  still loads the skill; the warning names the skill, the
+  path, and the size, so the file gets trimmed instead of
+  vanishing somewhere else.
+- **Docs.** New `docs/GUARDRAILS.md`: the never-strip list
+  for future simplification passes (the human-only gate, the
+  OS sandbox, write-scope enforcement, caps +
+  proof-of-completion, honest checks, human waits), what a
+  pass may remove, and one considered-and-not-adopted idea —
+  a queryable tool-output index — with the gate it would have
+  to pass: billed cost per successful task must fall,
+  measured before and after. `docs/AUTONOMOUS.md` documents
+  the caps note and the harness-issues list.
+
+Tests: 527 passing (518 at 0.7.0), 1 ignored — including new
+coverage for the caps note, the harness-issue classifier,
+dedupe, summary rendering and persistence, candidate
+correction in place on both the capture and diagnose paths,
+lesson provenance, the frontmatter size warning, the
+remember-tool rule, and the lean prompt's wording rules.
+
 ## 0.7.0 — 2026-12-05
 
 - **Lean runs: a smaller surface for strong models (opt-in).**
