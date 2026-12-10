@@ -6,7 +6,9 @@
 
 <p align="center">
   <strong>The agent harness that learns.</strong><br>
-  Memory · Lessons · Outcome-fed routing.
+  Memory · Lessons · Outcome-fed routing.<br>
+  <em>A Rust AI coding-agent harness with memory and lessons that only stick
+  after a later run confirms them — by Sangeeth Talluri.</em>
 </p>
 
 <p align="center">
