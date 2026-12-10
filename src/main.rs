@@ -552,7 +552,9 @@ struct RunArgs {
     single_model: bool,
     /// OS sandbox for shell commands: 'off' (default) or
     /// 'workspace' (bubblewrap/Seatbelt, workspace writable, rest
-    /// read-only, network off unless [sandbox] network = true).
+    /// read-only, network off unless [sandbox] network = true,
+    /// saved credential locations under $HOME hidden unless
+    /// [sandbox] credentials = "visible").
     /// Overrides `[sandbox] mode` in oah.toml.
     #[arg(long)]
     sandbox: Option<String>,
@@ -1238,6 +1240,7 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
                     open_agent_harness::sandbox::SandboxPolicy::workspace(
                         section.network.unwrap_or(false),
                         section.writable.clone(),
+                        section.credential_visibility()?,
                     )
                 }
             }

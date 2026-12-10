@@ -209,6 +209,10 @@ impl VerifySection {
 /// mode = "workspace"   # 'off' (default) or 'workspace'
 /// network = false      # allow network inside the sandbox
 /// writable = []        # extra writable roots beyond cwd + /tmp
+/// credentials = "hidden"  # 'hidden' (default) or 'visible':
+///                      # whether saved credential locations under
+///                      # $HOME (.ssh, .aws, ...) are visible to
+///                      # sandboxed commands
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SandboxSection {
@@ -218,6 +222,8 @@ pub struct SandboxSection {
     pub network: Option<bool>,
     #[serde(default)]
     pub writable: Vec<PathBuf>,
+    #[serde(default)]
+    pub credentials: Option<String>,
 }
 
 /// Built-in code index (`[code]`). See docs/CODE-INDEX.md.
@@ -241,10 +247,24 @@ pub struct CodeSection {
 }
 
 impl SandboxSection {
+    /// The configured credential visibility. An unknown value is
+    /// a hard error, like an unknown mode — never a silent
+    /// fallback in either direction.
+    pub fn credential_visibility(&self) -> Result<crate::sandbox::CredentialVisibility> {
+        match &self.credentials {
+            None => Ok(crate::sandbox::CredentialVisibility::Hidden),
+            Some(c) => crate::sandbox::CredentialVisibility::parse(c),
+        }
+    }
+
     /// Resolve the configured policy. An unknown mode is a hard
     /// error, never a silent 'off' — a user who asked for a
     /// sandbox must learn that they mistyped it, not run bare.
     pub fn policy(&self) -> Result<crate::sandbox::SandboxPolicy> {
+        // Parse credentials first so a mistyped value errors even
+        // when no mode is set, instead of lying dormant until the
+        // day the sandbox is switched on.
+        let credentials = self.credential_visibility()?;
         let mode = match &self.mode {
             None => return Ok(crate::sandbox::SandboxPolicy::off()),
             Some(m) => crate::sandbox::SandboxMode::parse(m)?,
@@ -255,6 +275,7 @@ impl SandboxSection {
                 crate::sandbox::SandboxPolicy::workspace(
                     self.network.unwrap_or(false),
                     self.writable.clone(),
+                    credentials,
                 )
             }
         })
@@ -856,6 +877,31 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sandbox_credentials_defaults_hidden_and_rejects_unknown() {
+        use crate::sandbox::CredentialVisibility;
+        // Default: hidden, with no config at all and with a bare
+        // workspace section.
+        let cfg: Config = toml::from_str("[sandbox]\nmode = \"workspace\"\n").unwrap();
+        let section = cfg.sandbox.unwrap();
+        assert_eq!(
+            section.credential_visibility().unwrap(),
+            CredentialVisibility::Hidden
+        );
+        assert_eq!(section.policy().unwrap().credentials, CredentialVisibility::Hidden);
+        // Explicit opt-out.
+        let cfg: Config =
+            toml::from_str("[sandbox]\nmode = \"workspace\"\ncredentials = \"visible\"\n")
+                .unwrap();
+        let section = cfg.sandbox.unwrap();
+        assert_eq!(section.policy().unwrap().credentials, CredentialVisibility::Visible);
+        // Unknown value: hard error, never a silent fallback —
+        // even when no mode is set yet.
+        let cfg: Config = toml::from_str("[sandbox]\ncredentials = \"hidde\"\n").unwrap();
+        let err = cfg.sandbox.unwrap().policy().unwrap_err();
+        assert!(err.to_string().contains("unknown sandbox credentials"), "{err}");
+    }
+
     use super::*;
 
     #[test]

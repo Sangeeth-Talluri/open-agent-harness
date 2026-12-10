@@ -512,6 +512,14 @@ each credential comes from (never the secret).
   bubblewrap (Linux) or a Seatbelt profile (macOS): the
   filesystem is read-only except the workspace, `/tmp`, and
   configured extra roots, and the network is off unless enabled.
+  Saved credential locations under `$HOME` (`.ssh`, `.aws`,
+  `.gnupg`, `.azure`, `.kube`, `.docker`, `.config/gh`,
+  `.config/gcloud`, `.netrc`, `.git-credentials`) are hidden
+  from sandboxed commands by default, so a command that only
+  needs the workspace cannot read your saved logins; set
+  `[sandbox] credentials = "visible"` to opt out. A credential
+  location that contains the workspace itself is left alone —
+  you pointed the sandbox there on purpose.
   It composes with the gate rather than replacing it — gated
   commands are still gated first — and it fails closed: a
   requested sandbox with no backend refuses the command instead
@@ -667,6 +675,8 @@ escalate_after_failures = 2     # switch after 2 provider errors in a row
 mode = "workspace"   # shell commands: workspace writable, rest read-only
 network = false      # no network inside the sandbox unless enabled
 # writable = ["/extra/root"]
+# credentials = "hidden"  # default; "visible" lets sandboxed commands
+                          # read saved logins under $HOME (.ssh, .aws, ...)
 
 [[hooks]]
 event = "pre_tool"

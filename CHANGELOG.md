@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.3 — 2026-12-10
+
+A sandbox-hardening release: sandboxed shell commands can no
+longer read the user's saved logins by default.
+
+- **Sandbox hides saved credential locations.** In workspace
+  mode, the credential locations under `$HOME` — `.ssh`,
+  `.aws`, `.gnupg`, `.azure`, `.kube`, `.docker`,
+  `.config/gh`, `.config/gcloud`, `.netrc`, and
+  `.git-credentials` — are hidden from sandboxed `bash`
+  commands. On Linux, bubblewrap overlays them after every
+  other bind (empty tmpfs over directories, `/dev/null` over
+  files); on macOS, the Seatbelt profile denies read and
+  write on them after the general allows. A location that
+  contains the working directory or a configured writable
+  root is left alone — the user pointed the sandbox there on
+  purpose. `[sandbox] credentials = "visible"` opts out for
+  workflows that genuinely need a saved login inside the
+  sandbox; an unknown value is a hard config error, like an
+  unknown mode. The setup banner states the credential state
+  (`credentials hidden` / `credentials visible`).
+
 ## 0.7.2 — 2026-12-09
 
 A retrieval release: earlier tool output stops being

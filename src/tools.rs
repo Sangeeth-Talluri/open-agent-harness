@@ -1145,7 +1145,11 @@ mod tests {
         // Real-backend smoke test (bubblewrap on Linux): a write
         // inside the workspace succeeds; a write to $HOME — outside
         // the workspace and /tmp — must fail and leave nothing.
-        let policy = crate::sandbox::SandboxPolicy::workspace(false, Vec::new());
+        let policy = crate::sandbox::SandboxPolicy::workspace(
+            false,
+            Vec::new(),
+            crate::sandbox::CredentialVisibility::Hidden,
+        );
         if policy.backend_name().is_none() {
             return; // no backend on this machine: fail-closed is unit-tested
         }
@@ -1174,7 +1178,11 @@ mod tests {
             // safe but untestable here. Retry with network allowed
             // so the write-isolation assertions still run; the
             // network-off argv is unit-tested in sandbox.rs.
-            ctx.sandbox = crate::sandbox::SandboxPolicy::workspace(true, Vec::new());
+            ctx.sandbox = crate::sandbox::SandboxPolicy::workspace(
+                true,
+                Vec::new(),
+                crate::sandbox::CredentialVisibility::Hidden,
+            );
             inside = reg
                 .execute(
                     &ctx,

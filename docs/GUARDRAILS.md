@@ -28,7 +28,14 @@ change itself. When in doubt, the item stays.
 
 2. **The OS sandbox.** Shell and tool execution run under the
    configured sandbox policy; a run does not get to widen its
-   own policy. *Where:* `src/sandbox.rs`.
+   own policy. In workspace mode, saved credential locations
+   under `$HOME` (`.ssh`, `.aws`, `.gnupg`, `.azure`, `.kube`,
+   `.docker`, `.config/gh`, `.config/gcloud`, `.netrc`,
+   `.git-credentials`) are hidden from sandboxed commands by
+   default; only the user's explicit
+   `[sandbox] credentials = "visible"` opt-out — never the
+   model, never a simplification pass — makes them readable
+   again. *Where:* `src/sandbox.rs`.
 
 3. **Write-scope enforcement.** When a run or a track declares
    file ownership, writes outside the declared scope are
