@@ -1976,14 +1976,7 @@ fn print_outcome(
         &outcome.trace.model,
     );
     if cache.read_tokens > 0 {
-        eprintln!(
-            "[oah] cache: {} tokens read from cache{}",
-            cache.read_tokens,
-            cache
-                .estimated_saved_usd
-                .map(|s| format!(" (saved ${s:.4})"))
-                .unwrap_or_default()
-        );
+        eprintln!("[oah] cache: {}", cache.summary_line());
     }
     for w in &outcome.warnings {
         eprintln!("[oah] warning: {w}");
@@ -2070,11 +2063,15 @@ fn print_outcome_styled(
         rows.push((
             "cache".to_string(),
             format!(
-                "{} tokens read{}",
+                "{} tokens read ({}{})",
                 ui::human_tokens(cache.read_tokens),
                 cache
+                    .hit_pct
+                    .map(|p| format!("{p:.0}% hit"))
+                    .unwrap_or_else(|| "hit rate unknown".to_string()),
+                cache
                     .estimated_saved_usd
-                    .map(|s| format!(" (saved {})", ui::human_cost(Some(s))))
+                    .map(|s| format!(", saved {}", ui::human_cost(Some(s))))
                     .unwrap_or_default()
             ),
         ));
@@ -4816,7 +4813,12 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
                         span.children = o.trace.spans.clone();
                         span.meta = json!({ "stop": o.stop.as_str(), "steps": o.steps });
                         if o.stop != open_agent_harness::agent::AgentStop::Completed {
-                            span.error = Some(format!("worker stopped: {}", o.stop.as_str()));
+                            span.error = Some(match o.stop.detail() {
+                                Some(d) => {
+                                    format!("worker stopped: {} — {d}", o.stop.as_str())
+                                }
+                                None => format!("worker stopped: {}", o.stop.as_str()),
+                            });
                         }
                         wave_span.children.push(span);
                         use open_agent_harness::agent::AgentStop as S;
@@ -4906,31 +4908,84 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
                                         &o.text,
                                     );
                                 } else {
+                                    // The stop's own detail (the
+                                    // provider's error text, the
+                                    // breaker trip reason) is the
+                                    // evidence — a bare label like
+                                    // "provider_error" tells the
+                                    // operator nothing, and an empty
+                                    // worker text must not swallow it.
+                                    // (Live dogfood 2026-12-10: three
+                                    // quota deaths recorded no detail
+                                    // anywhere in the auto state.)
+                                    let detail = o.stop.detail().unwrap_or("").trim();
+                                    let failure_text = if detail.is_empty() {
+                                        o.text.clone()
+                                    } else if o.text.trim().is_empty() {
+                                        detail.to_string()
+                                    } else {
+                                        format!("{detail}\n{}", o.text)
+                                    };
                                     // A failure that names the
                                     // environment (missing file, dead
                                     // credential, unreachable MCP
-                                    // server, failing tool) is recorded
-                                    // as a harness issue, so the summary
+                                    // server, failing tool, provider
+                                    // quota/outage) is recorded as a
+                                    // harness issue, so the summary
                                     // separates it from the work failing.
                                     if let Some(kind) = classify_harness_issue(&format!(
                                         "{} {}",
                                         o.stop.as_str(),
-                                        o.text
+                                        failure_text
                                     )) {
-                                        state.record_harness_issue(kind, Some(&name), &o.text);
+                                        state.record_harness_issue(
+                                            kind,
+                                            Some(&name),
+                                            &failure_text,
+                                        );
                                     }
-                                    let exhausted = state.fail_track(
-                                        &name,
-                                        o.stop.as_str(),
-                                        &o.text,
-                                        caps.max_track_attempts,
-                                    );
+                                    // A quota stop cannot be retried
+                                    // away inside this run — escalate
+                                    // to the human now instead of
+                                    // burning the remaining attempts
+                                    // (and their exploration tokens)
+                                    // against the same wall.
+                                    let quota =
+                                        open_agent_harness::autonomous::is_quota_stop(
+                                            &failure_text,
+                                        );
+                                    let exhausted = if quota {
+                                        state.exhaust_track(
+                                            &name,
+                                            o.stop.as_str(),
+                                            &failure_text,
+                                        );
+                                        true
+                                    } else {
+                                        state.fail_track(
+                                            &name,
+                                            o.stop.as_str(),
+                                            &failure_text,
+                                            caps.max_track_attempts,
+                                        )
+                                    };
                                     eprintln!(
-                                        "[oah] auto: worker '{name}': {} (attempt {}/{}){}",
+                                        "[oah] auto: worker '{name}': {} (attempt {}/{}){}{}",
                                         o.stop.as_str(),
                                         state.track(&name).map(|t| t.attempts).unwrap_or(0),
                                         caps.max_track_attempts,
-                                        if exhausted {
+                                        if detail.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(
+                                                " — {}",
+                                                open_agent_harness::looping::tail(detail, 300)
+                                                    .replace('\n', " ")
+                                            )
+                                        },
+                                        if quota {
+                                            " — provider quota exhausted; not retrying, escalating to a human"
+                                        } else if exhausted {
                                             " — attempts exhausted, escalating"
                                         } else {
                                             " — will retry with a changed approach"
@@ -4950,7 +5005,17 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
                             .unwrap_or(HarnessIssueKind::ProviderError);
                         state.record_harness_issue(kind, Some(&name), &e);
                         let exhausted =
-                            state.fail_track(&name, "provider_error", &e, caps.max_track_attempts);
+                            if open_agent_harness::autonomous::is_quota_stop(&e) {
+                                state.exhaust_track(&name, "provider_error", &e);
+                                true
+                            } else {
+                                state.fail_track(
+                                    &name,
+                                    "provider_error",
+                                    &e,
+                                    caps.max_track_attempts,
+                                )
+                            };
                         eprintln!(
                             "[oah] auto: worker '{name}': FAILED — {e}{}",
                             if exhausted {
@@ -7506,9 +7571,22 @@ fn record_run_in_graph_and_memory(trace: &Trace, session_path: &std::path::Path)
     ));
     let violations = graph.verify_invariants();
     if !violations.is_empty() {
-        eprintln!("[oah] graph invariants:");
-        for v in &violations {
+        // Cap the dump: most violations are pre-existing graph
+        // debt from older runs, and printing all of them after
+        // every run buries the run's own outcome. The full list
+        // stays one explicit command away (`oah graph check`).
+        eprintln!(
+            "[oah] graph invariants: {} violation(s) in the accumulated graph",
+            violations.len()
+        );
+        for v in violations.iter().take(3) {
             eprintln!("  VIOLATION: {v}");
+        }
+        if violations.len() > 3 {
+            eprintln!(
+                "  … and {} more — run `oah graph check` for the full list",
+                violations.len() - 3
+            );
         }
     }
 }

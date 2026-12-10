@@ -917,6 +917,26 @@ impl Agent {
                     break;
                 }
             }
+            // Thinking level follows the task class (the recorded
+            // decision's, or a fresh classification in manual
+            // mode) and escalates to xhigh only after a recorded
+            // model switch. Models that do not take the field
+            // never see it (spec::thinking_level_for_model).
+            let task_class = model_decisions
+                .first()
+                .map(|d| d.task_class)
+                .unwrap_or_else(|| {
+                    crate::router::classify(
+                        &task_text,
+                        crate::types::estimate_tokens(&messages),
+                    )
+                    .class
+                });
+            let thinking_level = crate::spec::thinking_level_for_model(
+                &active_model,
+                crate::router::thinking_level_for(task_class, model_switched.is_some()),
+            )
+            .map(|s| s.to_string());
             let req = ChatRequest {
                 model: active_model.clone(),
                 system: self.system_prompt(),
@@ -924,6 +944,7 @@ impl Agent {
                 tools: self.tool_defs(),
                 max_tokens: self.config.max_tokens,
                 temperature: None,
+                thinking_level,
             };
             let started = std::time::Instant::now();
             let resp = if self.config.stream && active_provider.supports_streaming() {
@@ -3098,6 +3119,8 @@ pub async fn model_compact_messages(
         tools: vec![],
         max_tokens: summary_max_tokens,
         temperature: None,
+        // Summarizing is quick-class work: think little.
+        thinking_level: Some("low".to_string()),
     };
     let started = std::time::Instant::now();
     let resp = provider.chat(&req).await?;

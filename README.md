@@ -97,6 +97,14 @@ knowledge graph that records what was decided, built, and verified.
   or a configured cap (rounds / attempts / budget / wall
   clock), which ends the run NOT complete and says which cap.
   See [docs/AUTONOMOUS.md](docs/AUTONOMOUS.md).
+- **Gemini 4 ready, with real cost metering** — the catalogue
+  and pricing table carry the Gemini 4 family (Hydrogen, Neon,
+  Carbon) and current Flash tiers at published list prices, so
+  run costs are metered, not "unknown". Thinking level follows
+  the task class — quick work thinks `low`, code and reasoning
+  think `high`, `xhigh` only on escalation — instead of silently
+  inheriting a model's expensive default, and run summaries
+  report the prompt-cache hit rate beside the dollars saved.
 - **Lean runs (opt-in)** — for models strong enough to need
   less scaffolding: a lean prompt profile (`--lean`) that
   replaces the assembled system prompt with one ~200-word
@@ -112,10 +120,16 @@ knowledge graph that records what was decided, built, and verified.
 # Install (macOS / Linux, one line)
 curl -fsSL https://raw.githubusercontent.com/Sangeeth-Talluri/open-agent-harness/main/install.sh | sh
 
-# Connect a provider (OAuth or API key; any one is enough)
+# Zero-cost first run: Gemini 4 Hydrogen has a free tier.
+# Get a key from Google AI Studio, then:
+export GEMINI_API_KEY=<your key>
+oah run --provider gemini --model gemini-4-hydrogen \
+  "Find the TODO comments in src/ and summarise them by file"
+
+# Or connect any other provider (OAuth or API key; any one is enough)
 oah auth login anthropic        # or gemini, openai-codex, ...
 
-# First run
+# First run on your configured provider
 oah run "Find the TODO comments in src/ and summarise them by file"
 
 # See the interface without running anything
@@ -124,6 +138,17 @@ oah ui preview
 
 No credential handy? `oah init` writes a config with a built-in
 scripted demo provider, so a fresh clone runs end to end with no key.
+
+**Which Gemini model?** `gemini-4-hydrogen` is the free-tier
+everyday model and the zero-cost way in. For serious coding-agent
+work, `gemini-4-neon` is the recommended step up; reserve
+`gemini-4-carbon` for the hardest long-horizon tasks.
+`gemini-3.5-flash-lite` stays the cheap tier for judges, routers,
+and verifiers. One honest warning: on Google's free tier, your
+prompts and outputs may be used to improve Google's products —
+use a paid tier (or another provider) for anything sensitive.
+Thinking level is set from the task class automatically, so a
+quick task never silently pays for `high` thinking.
 
 ## What it looks like
 

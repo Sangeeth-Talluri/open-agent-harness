@@ -114,6 +114,12 @@ pub struct ChatRequest {
     pub tools: Vec<ToolDef>,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
+    /// Requested thinking level ("low"/"medium"/"high"/"xhigh")
+    /// for models that take one. Providers that do not support
+    /// the field ignore it; the Gemini adapter additionally
+    /// clamps/omits per model (see
+    /// `spec::thinking_level_for_model`).
+    pub thinking_level: Option<String>,
 }
 
 impl ChatRequest {
@@ -125,6 +131,7 @@ impl ChatRequest {
             tools: Vec::new(),
             max_tokens: 4096,
             temperature: None,
+            thinking_level: None,
         }
     }
 }

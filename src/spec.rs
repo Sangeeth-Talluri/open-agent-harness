@@ -88,9 +88,11 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         api_key_envs: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         family: "google",
         models: &[
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
         ],
         oauth: true,
     },
@@ -198,7 +200,7 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         models: &[
             "anthropic/claude-sonnet-4.5",
             "openai/gpt-5",
-            "google/gemini-2.5-pro",
+            "google/gemini-4-neon",
         ],
         oauth: false,
     },
@@ -354,6 +356,11 @@ pub fn model_caps(provider: &str, model: &str) -> Option<ModelCaps> {
         (Frontier, Some(400_000))
     } else if m.contains("gpt-4.1") {
         (Strong, Some(1_000_000))
+    } else if m.contains("gemini-4-carbon") || m.contains("gemini-4-neon") {
+        // Gemini 4 frontier tiers; unified 1,048,576-token window.
+        (Frontier, Some(1_048_576))
+    } else if m.contains("gemini-4-hydrogen") {
+        (Standard, Some(1_048_576))
     } else if m.contains("gemini") && m.contains("flash-lite") {
         (Fast, Some(1_000_000))
     } else if m.contains("gemini") && m.contains("flash") {
@@ -401,6 +408,35 @@ pub fn model_caps(provider: &str, model: &str) -> Option<ModelCaps> {
     Some(ModelCaps { tier, context_window })
 }
 
+/// The thinking level to actually send for a model, given the
+/// level the router asked for — or `None` when the model does not
+/// take a thinking level and the field must be omitted.
+///
+/// Only the Gemini 4 family is catalogued as supporting it
+/// (verified 2026-12-10): Hydrogen and Neon accept
+/// low/medium/high/xhigh (Hydrogen defaults to `high` when the
+/// field is absent — the expensive silent default this exists to
+/// override); Carbon caps at `high`, so `xhigh` clamps down.
+/// Anything else returns `None` rather than guessing at an API
+/// field the catalogue cannot vouch for.
+pub fn thinking_level_for_model(model: &str, requested: &str) -> Option<&'static str> {
+    let m = model.to_ascii_lowercase();
+    let level = match requested {
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        _ => return None,
+    };
+    if m.contains("gemini-4-hydrogen") || m.contains("gemini-4-neon") {
+        Some(level)
+    } else if m.contains("gemini-4-carbon") {
+        Some(if level == "xhigh" { "high" } else { level })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +473,12 @@ mod tests {
         assert_eq!(caps("google", "gemini-2.5-pro"), Some((Frontier, Some(1_000_000))));
         assert_eq!(caps("google", "gemini-2.5-flash"), Some((Standard, Some(1_000_000))));
         assert_eq!(caps("google", "gemini-2.5-flash-lite"), Some((Fast, Some(1_000_000))));
+        // Gemini 4 family (Nov 2026) + current Flash tiers.
+        assert_eq!(caps("gemini", "gemini-4-carbon"), Some((Frontier, Some(1_048_576))));
+        assert_eq!(caps("gemini", "gemini-4-neon"), Some((Frontier, Some(1_048_576))));
+        assert_eq!(caps("gemini", "gemini-4-hydrogen"), Some((Standard, Some(1_048_576))));
+        assert_eq!(caps("gemini", "gemini-3.8-flash"), Some((Standard, Some(1_000_000))));
+        assert_eq!(caps("gemini", "gemini-3.5-flash-lite"), Some((Fast, Some(1_000_000))));
         assert_eq!(caps("xai", "grok-3-mini"), Some((Fast, Some(131_072))));
         assert_eq!(caps("deepseek", "deepseek-reasoner"), Some((Strong, Some(128_000))));
         // Router-style and Bedrock-style ids normalize to the model.
@@ -450,5 +492,18 @@ mod tests {
         // Models outside the catalogue: no invented metadata.
         assert_eq!(model_caps("custom", "muse-spark-1.3"), None);
         assert_eq!(model_caps("fake", "fake-1"), None);
+    }
+
+    #[test]
+    fn thinking_level_only_for_gemini_4_with_carbon_clamp() {
+        assert_eq!(thinking_level_for_model("gemini-4-hydrogen", "low"), Some("low"));
+        assert_eq!(thinking_level_for_model("gemini-4-neon", "xhigh"), Some("xhigh"));
+        // Carbon caps at high.
+        assert_eq!(thinking_level_for_model("gemini-4-carbon", "xhigh"), Some("high"));
+        assert_eq!(thinking_level_for_model("gemini-4-carbon", "medium"), Some("medium"));
+        // Not catalogued as supporting it: omit the field.
+        assert_eq!(thinking_level_for_model("gemini-3.5-flash-lite", "low"), None);
+        assert_eq!(thinking_level_for_model("claude-sonnet-4-5", "low"), None);
+        assert_eq!(thinking_level_for_model("gemini-4-neon", "turbo"), None);
     }
 }

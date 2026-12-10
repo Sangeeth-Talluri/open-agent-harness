@@ -712,6 +712,13 @@ pub struct CacheReport {
     pub read_tokens: u64,
     pub write_tokens: u64,
     pub estimated_saved_usd: Option<f64>,
+    /// Share of prompt tokens served from cache, 0–100. `None`
+    /// when no prompt tokens were recorded (nothing to divide).
+    /// The denominator follows each API's accounting: Gemini and
+    /// OpenAI-style counts already include cache reads inside
+    /// `input_tokens`; Anthropic-style counts exclude them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_pct: Option<f64>,
 }
 
 impl CacheReport {
@@ -720,11 +727,41 @@ impl CacheReport {
             let cache_read = price.cache_read_per_m.unwrap_or(price.input_per_m);
             (usage.cache_read_tokens as f64) * (price.input_per_m - cache_read) / 1_000_000.0
         });
+        let cache_included_in_input = matches!(
+            provider,
+            "openai" | "openai-codex" | "azure" | "gemini" | "google"
+        );
+        let prompt_tokens = if cache_included_in_input {
+            usage.input_tokens
+        } else {
+            usage.input_tokens + usage.cache_read_tokens
+        };
+        let hit_pct = if prompt_tokens > 0 {
+            Some(usage.cache_read_tokens as f64 * 100.0 / prompt_tokens as f64)
+        } else {
+            None
+        };
         CacheReport {
             read_tokens: usage.cache_read_tokens,
             write_tokens: usage.cache_write_tokens,
             estimated_saved_usd: saved,
+            hit_pct,
         }
+    }
+
+    /// One-line rendering for run summaries, e.g.
+    /// `"800k tokens read from cache (80% hit, saved $0.2160)"`.
+    /// The saved figure is omitted when the price is unknown.
+    pub fn summary_line(&self) -> String {
+        let hit = self
+            .hit_pct
+            .map(|p| format!("{p:.0}% hit"))
+            .unwrap_or_else(|| "hit rate unknown".to_string());
+        let saved = self
+            .estimated_saved_usd
+            .map(|s| format!(", saved ${s:.4}"))
+            .unwrap_or_default();
+        format!("{} tokens read from cache ({hit}{saved})", self.read_tokens)
     }
 }
 
@@ -1143,6 +1180,28 @@ mod tests {
         assert_eq!(r.read_tokens, 1_000_000);
         assert_eq!(r.write_tokens, 50_000);
         assert!((r.estimated_saved_usd.unwrap() - 2.70).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_hit_pct_uses_each_apis_denominator() {
+        // Gemini/OpenAI: cache reads are inside input_tokens, so
+        // 800k of 1M prompt tokens from cache = 80% hit.
+        let mut u = Usage::default();
+        u.input_tokens = 1_000_000;
+        u.cache_read_tokens = 800_000;
+        let r = CacheReport::from_usage("gemini", "gemini-3.5-flash-lite", &u);
+        assert!((r.hit_pct.unwrap() - 80.0).abs() < 1e-9);
+        assert!(r.summary_line().contains("80% hit"), "{}", r.summary_line());
+        // Anthropic: cache reads sit outside input_tokens, so the
+        // prompt total is input + reads: 1M / (2M + 1M) = 33%.
+        let mut u = Usage::default();
+        u.input_tokens = 2_000_000;
+        u.cache_read_tokens = 1_000_000;
+        let r = CacheReport::from_usage("anthropic", "claude-sonnet-4-5", &u);
+        assert!((r.hit_pct.unwrap() - 100.0 / 3.0).abs() < 1e-9);
+        // No prompt tokens: no invented percentage.
+        let r = CacheReport::from_usage("gemini", "gemini-4-hydrogen", &Usage::default());
+        assert_eq!(r.hit_pct, None);
     }
 
     #[test]

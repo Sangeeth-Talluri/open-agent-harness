@@ -1,5 +1,66 @@
 # Changelog
 
+## 0.7.4 — 2026-12-10
+
+A Gemini 4 adoption release, plus the fixes a live dogfood run
+exposed the same day. The dogfood — `oah auto` building a real
+analysis tool over 21 days of scan digests on
+`gemini-3.5-flash-lite` — planned well and then hit the
+provider's quota limit in the worker wave; completion was NOT
+proven and is not claimed. What it proved instead: cost
+reporting now prices flash-lite correctly, and a quota death
+was recorded nowhere an operator could see. Both are fixed
+below. No gate, sandbox, scope, or cap behaviour changed.
+
+- **Gemini 4 catalogue + pricing** (`src/spec.rs`,
+  `src/pricing.rs`). The provider catalogue lists the Gemini 4
+  family (Hydrogen, Neon, Carbon), Gemini 3.8 Flash, and
+  3.5 Flash-Lite with capability tiers and the unified
+  1,048,576-token window; the pricing table carries their
+  published list prices including implicit-cache rates, so
+  Gemini runs report real dollars instead of "unknown" — the
+  model live-tested on 2026-12-09 previously matched no price
+  prefix at all. Gemini 3.8 Flash's intro price is dated in
+  code (it doubles 2027-01-01). The deprecated Argon tier is
+  deliberately absent. Cache reads are no longer double-billed
+  on APIs that report them inside the prompt token count
+  (Gemini/OpenAI-style).
+- **Thinking-level control wired to the router**
+  (`src/router.rs`, `src/spec.rs`, `src/providers/gemini.rs`).
+  Thinking tokens bill at the output rate and at least one
+  Gemini 4 tier defaults to `high` when the field is absent, so
+  the level is now always chosen from the task class — quick
+  `low`, general/long-context `medium`, code/reasoning `high`,
+  `xhigh` only after a recorded model-switch escalation —
+  clamped to each model's cap (Carbon tops out at `high`) and
+  omitted entirely for models not catalogued as supporting it.
+  `oah route` dry runs show the level per candidate.
+- **Cache-hit reporting** (`src/economics.rs`). Run summaries
+  now show the prompt-cache hit percentage beside tokens read
+  and dollars saved, with the denominator following each API's
+  accounting.
+- **Provider-error detail is no longer swallowed**
+  (`src/main.rs`, `src/autonomous.rs`). A worker stopping on a
+  provider error now records the provider's own error text in
+  the auto log, the track's last output, the trace span, and
+  the harness-issues list — the classifier learned quota/
+  rate-limit/outage wording, which previously matched nothing,
+  so three quota deaths left an empty record and a bare
+  `provider_error` label. A quota stop now also escalates to
+  the human immediately instead of burning the remaining
+  attempts (and their exploration tokens) against a wall that
+  only time or billing can move.
+- **Graph-invariant output capped.** The accumulated graph's
+  pre-existing violations no longer dump in full after every
+  run; the summary shows the count and the first three, with
+  `oah graph check` for the full list.
+- **README** leads the quick start with the free-tier
+  `gemini-4-hydrogen` zero-cost first run, recommends Neon for
+  coding-agent work and Carbon only for the hardest
+  long-horizon tasks, keeps 3.5 Flash-Lite as the cheap
+  judge/router tier, and warns that free-tier content may be
+  used to improve Google's products.
+
 ## 0.7.3 — 2026-12-10
 
 A sandbox-hardening release: sandboxed shell commands can no

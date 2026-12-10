@@ -88,6 +88,25 @@ impl TaskClass {
     }
 }
 
+/// The thinking level a task class asks for on models that take
+/// one (see `spec::thinking_level_for_model`). Thinking tokens
+/// bill at the output rate and can dominate a call's cost, and at
+/// least one current family defaults to `high` when the field is
+/// absent — so the level is always chosen, never inherited:
+/// mechanical work thinks little, code and reasoning think hard,
+/// and `xhigh` is reserved for explicit escalation (a run that
+/// already switched models after provider errors).
+pub fn thinking_level_for(class: TaskClass, escalated: bool) -> &'static str {
+    if escalated {
+        return "xhigh";
+    }
+    match class {
+        TaskClass::Quick => "low",
+        TaskClass::General | TaskClass::LongContext => "medium",
+        TaskClass::Code | TaskClass::Reasoning => "high",
+    }
+}
+
 /// A classification plus the signals that produced it, kept so the
 /// decision record can show its working.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +297,11 @@ pub struct CandidateScore {
     /// Estimated task cost at the decision's assumed token counts.
     pub est_cost_usd: Option<f64>,
     pub context_window: Option<u64>,
+    /// The thinking level this candidate would run at for the
+    /// class, when the model takes one (Gemini 4 family). `None`
+    /// = the field is omitted for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     /// Whether the candidate survived the class/budget filters.
     pub eligible: bool,
     /// Why it was filtered out, when it was.
@@ -307,6 +331,9 @@ impl CandidateScore {
             None => "window unknown".to_string(),
         };
         let mut line = format!("{}/{} — {fit} · {price} · {window}", self.provider, self.model);
+        if let Some(level) = &self.thinking_level {
+            line.push_str(&format!(" · thinking {level}"));
+        }
         if let Some(o) = &self.outcome {
             line.push_str(&format!(" · history: {}", o.note));
             if o.unreliable {
@@ -446,6 +473,11 @@ pub fn score_candidate(
         output_per_m,
         est_cost_usd,
         context_window: caps.and_then(|c| c.context_window),
+        thinking_level: spec::thinking_level_for_model(
+            &cand.model,
+            thinking_level_for(class, false),
+        )
+        .map(|s| s.to_string()),
         eligible: true,
         note,
         outcome: None,
@@ -1331,5 +1363,30 @@ mod tests {
     #[test]
     fn empty_pool_decides_nothing() {
         assert!(decide("anything", 10, &[], None).is_none());
+    }
+
+    #[test]
+    fn thinking_level_follows_task_class() {
+        assert_eq!(thinking_level_for(TaskClass::Quick, false), "low");
+        assert_eq!(thinking_level_for(TaskClass::General, false), "medium");
+        assert_eq!(thinking_level_for(TaskClass::LongContext, false), "medium");
+        assert_eq!(thinking_level_for(TaskClass::Code, false), "high");
+        assert_eq!(thinking_level_for(TaskClass::Reasoning, false), "high");
+        // xhigh only on explicit escalation, whatever the class.
+        assert_eq!(thinking_level_for(TaskClass::Quick, true), "xhigh");
+        assert_eq!(thinking_level_for(TaskClass::Code, true), "xhigh");
+    }
+
+    #[test]
+    fn dry_run_line_shows_thinking_level_for_gemini_4() {
+        let pool = &[cand("gemini", "gemini-4-hydrogen"), cand("gemini", "gemini-3.5-flash-lite")];
+        let d = decide("Summarize this paragraph in one sentence", 100, pool, None).unwrap();
+        let hydrogen = d.candidates.iter().find(|c| c.model == "gemini-4-hydrogen").unwrap();
+        assert_eq!(hydrogen.thinking_level.as_deref(), Some("low"));
+        assert!(hydrogen.summary_line().contains("thinking low"), "{}", hydrogen.summary_line());
+        // Models that do not take the field show nothing.
+        let lite = d.candidates.iter().find(|c| c.model == "gemini-3.5-flash-lite").unwrap();
+        assert_eq!(lite.thinking_level, None);
+        assert!(!lite.summary_line().contains("thinking"), "{}", lite.summary_line());
     }
 }

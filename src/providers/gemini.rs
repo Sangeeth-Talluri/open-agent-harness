@@ -169,6 +169,19 @@ pub fn to_wire(req: &ChatRequest) -> Value {
     if let Some(t) = req.temperature {
         body["generationConfig"]["temperature"] = json!(t);
     }
+    // Thinking level (Gemini 4 family): sent only when the model
+    // is catalogued as supporting it, clamped to the model's cap.
+    // Omitting it on Hydrogen would silently inherit its `high`
+    // default — thinking tokens bill at the output rate, so the
+    // level is a cost decision the harness makes explicitly.
+    if let Some(requested) = &req.thinking_level {
+        if let Some(level) =
+            crate::spec::thinking_level_for_model(&req.model, requested)
+        {
+            body["generationConfig"]["thinkingConfig"] =
+                json!({"thinkingLevel": level});
+        }
+    }
     if !req.tools.is_empty() {
         body["tools"] = json!([{
             "functionDeclarations": req.tools.iter().map(|t| json!({
@@ -336,5 +349,38 @@ mod tests {
         assert_eq!(out["properties"]["note"]["nullable"], true);
         assert_eq!(out["properties"]["path"]["type"], "string");
         assert_eq!(out["required"][0], "path");
+    }
+
+    #[test]
+    fn thinking_level_lands_in_generation_config() {
+        let mut req = ChatRequest::new(
+            "gemini-4-hydrogen",
+            vec![Message::user_text("summarize this")],
+        );
+        req.thinking_level = Some("low".to_string());
+        let body = to_wire(&req);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "low"
+        );
+        // Carbon clamps xhigh to its high cap.
+        req.model = "gemini-4-carbon".to_string();
+        req.thinking_level = Some("xhigh".to_string());
+        let body = to_wire(&req);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+        // Models not catalogued for the field never receive it,
+        // even when a level was requested.
+        req.model = "gemini-3.5-flash-lite".to_string();
+        req.thinking_level = Some("low".to_string());
+        let body = to_wire(&req);
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
+        // And no level requested = no field (provider default).
+        req.model = "gemini-4-hydrogen".to_string();
+        req.thinking_level = None;
+        let body = to_wire(&req);
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
     }
 }

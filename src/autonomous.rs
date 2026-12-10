@@ -404,7 +404,41 @@ pub fn classify_harness_issue(text: &str) -> Option<HarnessIssueKind> {
     ]) {
         return Some(HarnessIssueKind::ToolFailure);
     }
+    // Provider-side failures: quota/rate-limit stops and provider
+    // outages are environment, not work. (Live dogfood 2026-12-10:
+    // a worker died three times on a 429 quota stop and the run
+    // recorded no harness issue at all, because the bare
+    // "provider_error" label matched nothing here.)
+    if has(&[
+        "provider_error",
+        "provider error",
+        "resource_exhausted",
+        "quota",
+        "rate limit",
+        "rate-limit",
+        "http 429",
+        "status: 429",
+        "429 too many",
+        "service unavailable",
+        "provider unavailable",
+        "overloaded",
+    ]) {
+        return Some(HarnessIssueKind::ProviderError);
+    }
     None
+}
+
+/// True when a failure text is a provider quota stop — the one
+/// provider failure an immediate retry cannot fix. Deliberately
+/// narrower than [`classify_harness_issue`]'s provider-error
+/// kind: a transient outage may clear between waves, an
+/// exhausted quota will not.
+pub fn is_quota_stop(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("resource_exhausted")
+        || t.contains("exceeded your current quota")
+        || t.contains("quota exceeded")
+        || t.contains("quota_exceeded")
 }
 
 /// The persisted state of one autonomous run, written beside its
@@ -650,6 +684,21 @@ impl AutoState {
             ts.last_output = cap_output(output);
             ts.note = note;
             ts.ask = None;
+        }
+    }
+
+    /// Exhaust a track immediately, whatever its attempt count:
+    /// for failures retrying cannot fix inside this run — a
+    /// provider quota stop is the canonical case (the quota does
+    /// not reset because a worker asked again seconds later, and
+    /// each retry re-burns the exploration tokens). The human
+    /// decides at resume, with the detail recorded.
+    pub fn exhaust_track(&mut self, name: &str, stop_label: &str, output: &str) {
+        if let Some(ts) = self.track_mut(name) {
+            ts.attempts += 1;
+            ts.last_stop = Some(stop_label.to_string());
+            ts.last_output = cap_output(output);
+            ts.status = TrackStatus::Exhausted;
         }
     }
 
@@ -1315,12 +1364,33 @@ mod tests {
             classify_harness_issue("the bash tool timed out twice"),
             Some(K::ToolFailure)
         );
+        // Quota/provider stops are environment, not work — the
+        // bare stop label alone must classify, and so must the
+        // provider's own words.
+        assert_eq!(classify_harness_issue("provider_error"), Some(K::ProviderError));
+        assert_eq!(
+            classify_harness_issue(
+                "Gemini API error 429 RESOURCE_EXHAUSTED: quota exceeded for this model"
+            ),
+            Some(K::ProviderError)
+        );
         // A plain task failure is not a harness problem.
         assert_eq!(
             classify_harness_issue("check 'tests' failed: 3 assertions did not hold"),
             None
         );
         assert_eq!(classify_harness_issue("the worker ran out of steps"), None);
+    }
+
+    #[test]
+    fn quota_stop_is_narrower_than_provider_error() {
+        assert!(is_quota_stop(
+            "Gemini API returned 429 Too Many Requests: RESOURCE_EXHAUSTED — You exceeded your current quota"
+        ));
+        assert!(is_quota_stop("quota exceeded for this model"));
+        // A transient outage may clear between waves: retryable.
+        assert!(!is_quota_stop("provider unavailable: 503 high demand"));
+        assert!(!is_quota_stop("rate limit: slow down"));
     }
 
     #[test]
