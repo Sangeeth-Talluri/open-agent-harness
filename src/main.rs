@@ -3160,12 +3160,19 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
         // the grade; this event span (with any hook output) sits
         // next to it in the trace. The eval never grades either
         // span: both are appended after grading.
-        let eval_payload = json!({
+        let mut eval_payload = json!({
             "passed": verdict.passed,
             "resolved": verdict.resolved,
             "total": verdict.total,
             "dollars_per_resolved": verdict.dollars_per_resolved,
         });
+        // Same model context every loop event carries, from the
+        // trace's own record of what ran.
+        open_agent_harness::hooks::enrich_with_model_context(
+            &mut eval_payload,
+            outcome.trace.meta["provider"].as_str().unwrap_or(""),
+            &outcome.trace.model.clone(),
+        );
         let eval_event = setup.hooks.fire("eval_finished", &eval_payload);
         for w in &eval_event.warnings {
             eprintln!("[oah] warning: {w}");

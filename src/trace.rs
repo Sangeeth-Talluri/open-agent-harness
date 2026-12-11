@@ -34,6 +34,27 @@ pub struct Span {
     pub meta: Value,
 }
 
+/// Per-request metering for an `llm` span's `meta`: which provider
+/// and model actually served this one request (a run can switch
+/// models mid-flight, so the trace-level model is not enough),
+/// the canonical model name for summing cost across providers,
+/// the catalogued context window (null when unknown — never
+/// guessed), and this request's own cost. `cost_usd` is null and
+/// `cost_unknown` true when the price is unknown: null means
+/// "unknown", never "free" (the span's numeric `cost_usd` field
+/// keeps the export format's 0.0-for-unknown convention).
+pub fn request_meta(provider: &str, model: &str, cost_usd: Option<f64>) -> Value {
+    let window = crate::spec::model_caps(provider, model).and_then(|c| c.context_window);
+    serde_json::json!({
+        "provider": provider,
+        "model": model,
+        "canonical_model": crate::spec::canonical_model_name(model),
+        "context_window_size": window,
+        "cost_usd": cost_usd,
+        "cost_unknown": cost_usd.is_none(),
+    })
+}
+
 impl Span {
     pub fn new(kind: &str, name: &str) -> Self {
         Span {
@@ -153,5 +174,21 @@ mod tests {
         }
         assert_eq!(v["meta"]["cost_unknown"], json!(true));
         assert_eq!(trace.total_tokens(), 15);
+    }
+
+    #[test]
+    fn request_meta_meters_one_request_honestly() {
+        let known = request_meta("bedrock", "anthropic.claude-sonnet-4-5-20250929", Some(0.012));
+        assert_eq!(known["provider"], "bedrock");
+        assert_eq!(known["canonical_model"], "claude-sonnet-4-5");
+        assert_eq!(known["context_window_size"], 200_000);
+        assert_eq!(known["cost_usd"], json!(0.012));
+        assert_eq!(known["cost_unknown"], json!(false));
+        // Unknown price and uncatalogued window stay null — a
+        // metering record must never invent either number.
+        let unknown = request_meta("ollama", "some-local-model", None);
+        assert!(unknown["cost_usd"].is_null());
+        assert_eq!(unknown["cost_unknown"], json!(true));
+        assert!(unknown["context_window_size"].is_null());
     }
 }

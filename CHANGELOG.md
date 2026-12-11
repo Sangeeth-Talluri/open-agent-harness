@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.7.6 — 2026-12-11
+
+Per-request metering, model-aware hooks, and approval provenance
+written down as a guardrail. A run can switch models mid-flight,
+so run-level records were not enough: every model request and
+every lifecycle event now names the model that was actually
+running. No gate, sandbox, scope, or cap behaviour changed, and
+no model path changed — this is recording, not routing.
+
+- **Canonical model name** (`src/spec.rs`):
+  `canonical_model_name` gives one spelling for the same model
+  across providers — router paths (`anthropic/claude-sonnet-4-5`),
+  vendor prefixes (`anthropic.claude-sonnet-4-5`), dated
+  snapshots (`-20250929`), free-route suffixes (`:free`), and
+  versioned deployment suffixes (`-v1:0`) all resolve to
+  `claude-sonnet-4-5`. Deliberately narrow: it strips wrappers,
+  never invents equivalence (`4.5` and `4-5` stay distinct), so
+  cost summed by canonical model is never a wrong merge.
+- **Per-request metering in the trace** (`src/trace.rs`,
+  `src/agent.rs`): every `llm` span's `meta` now records the
+  provider and model that served that one request, the canonical
+  model, the catalogued context-window size (null when unknown —
+  never guessed), and the request's own cost (`cost_usd` null +
+  `cost_unknown: true` when unpriced; null means unknown, never
+  free). Provider-error spans meter too, and the critic span now
+  carries its cost in the span field as well as the meta.
+- **Hooks receive the model context** (`src/hooks.rs`,
+  `src/agent.rs`, `src/main.rs`): every lifecycle-event payload —
+  `pre_tool`, `post_tool`, `run_started`, `run_finished`, and the
+  rest, including `eval_finished` — carries `provider`, `model`,
+  `canonical_model`, and `context_window_size` for the model
+  active at that event, so a hook policy can act on the model
+  and its context, not just the tool name. Payload fields an
+  event sets itself are never overwritten.
+- **Approval provenance is a named guardrail**
+  (`docs/GUARDRAILS.md` item 6): approval authority lives only
+  where a human wrote it. Hooks exist only as `[[hooks]]` in the
+  user's own config — a skill, agent definition, or prompt the
+  model can write cannot define one — and a hook can only deny
+  (the `pre_tool` exit-2 denial), never approve; exit 0 or an
+  "approve" on stdout grants nothing. Sandboxed execution is
+  checked like any other execution, never auto-approved for
+  having been sandboxed. Pinned by a deny-only hook test.
+
 ## 0.7.5 — 2026-12-10
 
 Free-tier providers, wired in honestly. Several providers now

@@ -482,10 +482,15 @@ each credential comes from (never the secret).
   `model_switched`, `skill_loaded`, `human_wait`), each recorded as a trace span
   so evals can grade them. `[[hooks]]` entries in `oah.toml` run a
   shell command per event with the event JSON on stdin; stdout is
-  captured into the span. A failing or slow hook warns and never
-  crashes the run — except a `pre_tool` hook exiting with code 2,
-  which denies that tool call (the model sees the denial, the run
-  continues).
+  captured into the span. Every payload names the running model
+  (`provider`, `model`, `canonical_model`, `context_window_size`
+  — null when no honest window is catalogued), so a hook policy
+  can act on the model and its context, not just the tool. A
+  failing or slow hook warns and never crashes the run — except
+  a `pre_tool` hook exiting with code 2, which denies that tool
+  call (the model sees the denial, the run continues). Hooks can
+  only deny, never approve: they exist only in your own config,
+  never in a skill or agent definition the model can write.
 - **Auto-evals** — `oah run --eval` grades the run's own trace with
   `oae replay` and exits 2 when the eval fails. When OpenAgentEval is
   not installed the verdict is an honest skip, never a fake grade.
@@ -777,7 +782,7 @@ min_checked = 1
 ## Development
 
 ```bash
-cargo test            # 419 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
+cargo test            # 557 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
 cargo run --example demo
 ```
 

@@ -336,6 +336,66 @@ pub fn model_family(provider: &str, model: &str) -> String {
     }
 }
 
+/// One spelling for the same model across providers, for metering
+/// and aggregation: the same model reaches the harness under many
+/// ids — a router path (`anthropic/claude-sonnet-4-5`), a vendor
+/// prefix (`anthropic.claude-sonnet-4-5`), a dated snapshot
+/// (`claude-sonnet-4-5-20250929`), a free-route suffix
+/// (`...:free`), a versioned deployment suffix (`...-v1:0`).
+/// This strips exactly those wrappers and lowercases, so
+/// per-request cost can be summed by model instead of by spelling.
+///
+/// Deliberately narrow: it never invents equivalence beyond
+/// spelling. `claude-sonnet-4.5` and `claude-sonnet-4-5` stay
+/// distinct, and an unrecognised id passes through lowercased —
+/// a wrong merge would corrupt the cost record it feeds.
+pub fn canonical_model_name(model: &str) -> String {
+    let mut m = model.trim().to_ascii_lowercase();
+    // Router-style ids carry the vendor in the path; the model is
+    // the final segment.
+    if let Some(idx) = m.rfind('/') {
+        m = m[idx + 1..].to_string();
+    }
+    for prefix in ["anthropic.", "meta.", "mistral."] {
+        if let Some(rest) = m.strip_prefix(prefix) {
+            m = rest.to_string();
+            break;
+        }
+    }
+    if let Some(rest) = m.strip_suffix(":free") {
+        m = rest.to_string();
+    }
+    // Versioned deployment suffix: `-v<digits>:<digits>`.
+    if let Some(idx) = m.rfind("-v") {
+        let tail = &m[idx + 2..];
+        if let Some((v, rev)) = tail.split_once(':') {
+            if !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !rev.is_empty()
+                && rev.bytes().all(|b| b.is_ascii_digit())
+            {
+                m.truncate(idx);
+            }
+        }
+    }
+    // Dated snapshot suffixes: `-YYYYMMDD` and `-YYYY-MM-DD`.
+    let bytes = m.as_bytes();
+    let digits = |s: &[u8]| s.iter().all(|b| b.is_ascii_digit());
+    if m.len() > 9 && bytes[m.len() - 9] == b'-' && digits(&bytes[m.len() - 8..]) {
+        m.truncate(m.len() - 9);
+    } else if m.len() > 11
+        && bytes[m.len() - 11] == b'-'
+        && bytes[m.len() - 6] == b'-'
+        && bytes[m.len() - 3] == b'-'
+        && digits(&bytes[m.len() - 10..m.len() - 6])
+        && digits(&bytes[m.len() - 5..m.len() - 3])
+        && digits(&bytes[m.len() - 2..])
+    {
+        m.truncate(m.len() - 11);
+    }
+    m
+}
+
 /// Capability tier of a model, used ONLY by the model router
 /// (`router.rs`) to judge class fit. Ordered weakest → strongest so
 /// `rank()` and derived comparisons agree.
@@ -546,6 +606,31 @@ mod tests {
         assert_eq!(model_family("openrouter", "google/gemma-4-31b-it:free"), "google");
         assert_eq!(model_family("anthropic", "claude-sonnet-4-5"), "anthropic");
         assert_eq!(model_family("openai", "gpt-5"), "openai");
+    }
+
+    #[test]
+    fn canonical_model_name_unifies_spellings_not_models() {
+        // Same model, many provider spellings -> one name.
+        for spelling in [
+            "claude-sonnet-4-5",
+            "anthropic/claude-sonnet-4-5",
+            "anthropic.claude-sonnet-4-5",
+            "Claude-Sonnet-4-5-20250929",
+            "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        ] {
+            assert_eq!(canonical_model_name(spelling), "claude-sonnet-4-5", "{spelling}");
+        }
+        assert_eq!(
+            canonical_model_name("nvidia/nemotron-3-ultra-550b-a55b:free"),
+            "nemotron-3-ultra-550b-a55b"
+        );
+        assert_eq!(canonical_model_name("gpt-5-2025-08-07"), "gpt-5");
+        // No invented equivalence: dotted and dashed versions stay
+        // distinct, unknown ids pass through, a trailing number
+        // that is part of the name is not a date.
+        assert_eq!(canonical_model_name("claude-sonnet-4.5"), "claude-sonnet-4.5");
+        assert_eq!(canonical_model_name("some-local-model"), "some-local-model");
+        assert_eq!(canonical_model_name("llama-3.1-8b"), "llama-3.1-8b");
     }
 
     #[test]

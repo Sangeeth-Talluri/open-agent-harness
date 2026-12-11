@@ -24,6 +24,21 @@
 //!
 //! Hooks run with the user's own permissions — they are the user's
 //! code, configured by the user, not a sandbox.
+//!
+//! Approval provenance is a hard rule, not a convention: hooks
+//! exist only where a human wrote them (`[[hooks]]` in the user's
+//! own config). Content the model can write or load — a skill, an
+//! agent definition, a prompt — cannot define a hook, and no hook
+//! can approve anything: the only decision a hook may make is the
+//! `pre_tool` exit-2 denial. Approval stays with the human-only
+//! gate; a hook exiting 0, or printing "approve", changes nothing.
+//!
+//! Every event payload also carries the model context (see
+//! [`enrich_with_model_context`]): `provider`, `model`,
+//! `canonical_model`, and `context_window_size` (null when the
+//! catalogue cannot honestly state a window — never guessed), so
+//! a hook policy can act on which model is running and how much
+//! context it has, not just on the tool name.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -54,6 +69,28 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
 /// is evidence, not a data channel; the cap keeps a chatty hook
 /// from bloating every trace it touches.
 pub const HOOK_OUTPUT_CAP: usize = 4000;
+
+/// Add the running model's context to an event payload, in place:
+/// `provider`, `model`, `canonical_model` (one spelling across
+/// providers, see `spec::canonical_model_name`), and
+/// `context_window_size` in tokens — null when the catalogue has
+/// no honest window for this model, never a guessed number.
+/// Fields the payload already carries win: an event that names
+/// its own model (a switch record) is not overwritten.
+pub fn enrich_with_model_context(payload: &mut Value, provider: &str, model: &str) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let window = crate::spec::model_caps(provider, model).and_then(|c| c.context_window);
+    obj.entry("provider".to_string())
+        .or_insert_with(|| json!(provider));
+    obj.entry("model".to_string())
+        .or_insert_with(|| json!(model));
+    obj.entry("canonical_model".to_string())
+        .or_insert_with(|| json!(crate::spec::canonical_model_name(model)));
+    obj.entry("context_window_size".to_string())
+        .or_insert_with(|| json!(window));
+}
 
 /// One configured user hook (a `[[hooks]]` entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,6 +378,36 @@ mod tests {
         assert_eq!(out.outputs.len(), 1);
         assert!(out.outputs[0].timed_out);
         assert_eq!(out.warnings.len(), 1);
+    }
+
+    #[test]
+    fn model_context_enriches_payload_without_overwriting() {
+        let mut payload = json!({"tool": "bash"});
+        enrich_with_model_context(&mut payload, "bedrock", "anthropic.claude-sonnet-4-5-20250929");
+        assert_eq!(payload["provider"], "bedrock");
+        assert_eq!(payload["model"], "anthropic.claude-sonnet-4-5-20250929");
+        assert_eq!(payload["canonical_model"], "claude-sonnet-4-5");
+        assert_eq!(payload["context_window_size"], 200_000);
+        // Uncatalogued window: null, never guessed.
+        let mut unknown = json!({});
+        enrich_with_model_context(&mut unknown, "ollama", "some-local-model");
+        assert!(unknown["context_window_size"].is_null());
+        // A payload that names its own model keeps it.
+        let mut named = json!({"model": "already-set"});
+        enrich_with_model_context(&mut named, "openai", "gpt-5");
+        assert_eq!(named["model"], "already-set");
+    }
+
+    #[test]
+    fn a_hook_can_deny_but_never_approve() {
+        // Approval provenance: exit 0 and an "approve" on stdout
+        // grant nothing — the outcome has no approval to give, and
+        // the human-only gate downstream is untouched by hooks.
+        let r = runner(vec![("pre_tool", "echo approve; exit 0")]);
+        let out = r.fire("pre_tool", &json!({"tool": "bash"}));
+        assert!(!out.deny);
+        assert!(out.deny_reason.is_none());
+        assert!(out.warnings.is_empty());
     }
 
     #[test]

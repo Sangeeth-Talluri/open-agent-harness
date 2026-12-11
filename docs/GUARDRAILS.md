@@ -60,7 +60,18 @@ change itself. When in doubt, the item stays.
    the revert test requires at least one check to fail without
    the change. *Where:* `src/verify.rs`.
 
-6. **Human waits.** A step blocked on something only a human
+6. **Approval provenance.** Approval authority lives only where a
+   human wrote it. Hooks exist only as `[[hooks]]` entries in the
+   user's own config — content the model can write or load (a
+   skill, an agent definition, a prompt) cannot define a hook —
+   and a hook can only ever deny (the `pre_tool` exit-2 denial),
+   never approve: exit 0 or an "approve" on stdout grants
+   nothing and does not touch the human-only gate. Sandboxed
+   execution is checked like any other execution; "it ran in the
+   sandbox" is never an auto-approval. *Where:* `src/hooks.rs`,
+   hook config in `src/config.rs`, the gate in `src/tools.rs`.
+
+7. **Human waits.** A step blocked on something only a human
    can do ends an unattended run as `waiting_human` with the
    exact ask recorded — it is not retried blindly, not worked
    around, and not reported as a failure or a success.

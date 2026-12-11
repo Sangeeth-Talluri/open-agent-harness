@@ -877,10 +877,12 @@ impl Agent {
             json!({
                 "task": task_text,
                 "provider": start_provider.id(),
-                "model": start_model,
+                "model": start_model.clone(),
                 "depth": self.depth,
             }),
             &mut warnings,
+            start_provider.id(),
+            &start_model,
         );
         // Set once the run crosses 80% of a known cost budget.
         let mut budget_warned = false;
@@ -963,6 +965,13 @@ impl Agent {
                     let mut span = Span::new("llm", "chat");
                     span.error = Some(e.to_string());
                     span.latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    // The request still metered: which model was
+                    // asked, cost unknown (never $0-as-free).
+                    span.meta = crate::trace::request_meta(
+                        active_provider.id(),
+                        &active_model,
+                        None,
+                    );
                     builder.push(span);
                     // Model routing: while routing is active
                     // (threshold set + fallback configured + not
@@ -1007,6 +1016,8 @@ impl Agent {
                             "model_switched",
                             switch.to_json(),
                             &mut warnings,
+                            fb_provider.id(),
+                            &fb_model,
                         );
                         active_provider = fb_provider;
                         active_model = fb_model;
@@ -1053,6 +1064,8 @@ impl Agent {
                                 "fraction": spent / budget,
                             }),
                             &mut warnings,
+                            active_provider.id(),
+                            &active_model,
                         );
                     }
                 }
@@ -1062,6 +1075,11 @@ impl Agent {
             llm_span.tokens_out = resp.usage.output_tokens;
             llm_span.cost_usd = resp.cost_usd.unwrap_or(0.0);
             llm_span.latency_ms = latency;
+            llm_span.meta = crate::trace::request_meta(
+                active_provider.id(),
+                &active_model,
+                resp.cost_usd,
+            );
             llm_span.outputs = json!({"text": resp.message.text()});
             builder.push(llm_span);
 
@@ -1154,6 +1172,8 @@ impl Agent {
                     "pre_tool",
                     json!({"tool": name, "input": input}),
                     &mut warnings,
+                    active_provider.id(),
+                    &active_model,
                 );
                 let (output, is_error, child_trace) = if pre.deny {
                     (
@@ -1317,6 +1337,8 @@ impl Agent {
                             &mut warnings,
                             &mut wait_stop,
                             &mut human_wait_block,
+                            active_provider.id(),
+                            &active_model,
                         )
                         .await;
                     (content, is_error, None)
@@ -1341,6 +1363,8 @@ impl Agent {
                         "skill_loaded",
                         json!({"name": input.get("name").cloned().unwrap_or(Value::Null)}),
                         &mut warnings,
+                        active_provider.id(),
+                        &active_model,
                     );
                 }
                 self.emit_event(
@@ -1352,6 +1376,8 @@ impl Agent {
                         "output": output.chars().take(500).collect::<String>(),
                     }),
                     &mut warnings,
+                    active_provider.id(),
+                    &active_model,
                 );
                 events.tool_result(name, is_error);
                 // Tool-output index (toolindex.rs): every result
@@ -1464,6 +1490,8 @@ impl Agent {
                         "context_tokens": context_tokens,
                     }),
                     &mut warnings,
+                    active_provider.id(),
+                    &active_model,
                 );
                 // Compaction strategy: extractive by default. In
                 // model mode the run's own model writes the summary
@@ -1558,6 +1586,8 @@ impl Agent {
                     "spent_vs_budget": ledger.spent_vs_budget(self.config.cost_budget_usd),
                 }),
                 &mut warnings,
+                active_provider.id(),
+                &active_model,
             );
             if let Some(budget) = self.config.cost_budget_usd {
                 if let Some(event) = limit_reached(task_id, &ledger, budget) {
@@ -1591,6 +1621,12 @@ impl Agent {
                         let mut span = Span::new("llm", "critic");
                         span.tokens_in = usage.input_tokens;
                         span.tokens_out = usage.output_tokens;
+                        span.cost_usd = cost.unwrap_or(0.0);
+                        span.meta = crate::trace::request_meta(
+                            critic.provider.id(),
+                            &critic.model,
+                            cost,
+                        );
                         span.outputs = json!(review);
                         builder.push(span);
                         let blocked_verdict =
@@ -1628,6 +1664,8 @@ impl Agent {
                                         "model_switched",
                                         switch.to_json(),
                                         &mut warnings,
+                                        active_provider.id(),
+                                        &active_model,
                                     );
                                     model_switched = Some(switch);
                                 }
@@ -1676,6 +1714,8 @@ impl Agent {
                 "tokens": total_usage.total(),
             }),
             &mut warnings,
+            active_provider.id(),
+            &active_model,
         );
         let cost_unknown = total_cost.is_none();
         let trace = builder.finish(
@@ -1709,13 +1749,19 @@ impl Agent {
     /// other step. Hook warnings join the run's warnings. The hook
     /// outcome is returned so `pre_tool` can deny a tool call.
     /// Events are recorded even when no hooks are configured.
+    /// `provider`/`model` name the model active for this event
+    /// (a run can switch mid-flight); they land in the payload as
+    /// model context for hooks and evals alike.
     fn emit_event(
         &self,
         builder: &mut TraceBuilder,
         kind: &str,
-        payload: Value,
+        mut payload: Value,
         warnings: &mut Vec<String>,
+        provider: &str,
+        model: &str,
     ) -> crate::hooks::HookOutcome {
+        crate::hooks::enrich_with_model_context(&mut payload, provider, model);
         let outcome = self.hooks.fire(kind, &payload);
         warnings.extend(outcome.warnings.iter().cloned());
         let mut span = Span::new("other", kind);
@@ -1772,6 +1818,8 @@ impl Agent {
         warnings: &mut Vec<String>,
         wait_stop: &mut Option<AgentStop>,
         wait_block: &mut Option<HumanBlock>,
+        provider: &str,
+        model: &str,
     ) -> (String, bool) {
         if name != "bash" || !out.is_error || wait_stop.is_some() {
             return (out.content, out.is_error);
@@ -1796,6 +1844,8 @@ impl Agent {
                 "reason": block.reason,
             }),
             warnings,
+            provider,
+            model,
         );
         events.notice(&format!(
             "waiting on a human: {} (blocked: {})",
@@ -1841,6 +1891,8 @@ impl Agent {
                                         "attempt": attempt,
                                     }),
                                     warnings,
+                                    provider,
+                                    model,
                                 );
                                 *wait_block = Some(block2.clone());
                                 *wait_stop =
@@ -1867,6 +1919,8 @@ impl Agent {
                                     "attempt": attempt,
                                 }),
                                 warnings,
+                                provider,
+                                model,
                             );
                             events.notice(&format!(
                                 "waiting on a human: still blocked — {}",
@@ -3574,6 +3628,20 @@ mod tests {
             .iter()
             .filter(|s| s.name == "pre_tool" || s.name == "run_started")
             .all(|s| s.kind == "other"));
+        // Every event payload carries the model context hooks act
+        // on, and every llm span meters its own request.
+        for span in out.trace.spans.iter().filter(|s| s.kind == "other") {
+            assert!(span.inputs.get("model").is_some(), "{} lacks model", span.name);
+            assert!(span.inputs.get("canonical_model").is_some(), "{}", span.name);
+            assert!(span.inputs.get("context_window_size").is_some(), "{}", span.name);
+        }
+        let llm: Vec<_> = out.trace.spans.iter().filter(|s| s.kind == "llm").collect();
+        assert_eq!(llm.len(), 2);
+        for span in llm {
+            assert_eq!(span.meta["cost_usd"], json!(0.001));
+            assert_eq!(span.meta["cost_unknown"], json!(false));
+            assert!(span.meta.get("canonical_model").is_some());
+        }
     }
 
     #[tokio::test]
