@@ -8,11 +8,12 @@ code-index tools, subagent/team tools and whatever MCP servers
 brought. That assembly earns its keep with most models.
 
 A frontier model often does better with less decided for it.
-Three opt-in features shrink the surface — independently, and
+Four opt-in features shrink the surface — independently, and
 composably. All are off by default; with none of them set,
 behaviour is exactly what it was. The code lives in
 `src/lean.rs` (profile + prompt), `src/scratchpad.rs` (the
-scratchpad) and the wiring in `src/agent.rs` / `src/main.rs`.
+scratchpad), `src/selfcontext.rs` (model-managed context) and
+the wiring in `src/agent.rs` / `src/main.rs`.
 
 ## The lean prompt profile
 
@@ -117,6 +118,69 @@ Bounds and edges:
 - Subagents and team members do not get the pad — it belongs to
   the top-level session. A parent that wants a child to know
   something puts it in the child's task text.
+
+## Model-managed context
+
+```toml
+[context]
+self_manage = true    # or: oah run --self-manage "…"
+```
+
+Threshold compaction decides for the model: when the context
+crosses a fixed fraction of the cap, older messages are replaced
+by a summary whether or not they were still useful, and until
+that moment stale output rides along at full price. A strong
+model can do better when it can see the meter and choose what
+goes. With `self_manage` on, the loop:
+
+- appends a one-line **meter** to the system prompt at every
+  step — estimated context tokens against the cap (with the
+  percentage), the step number, cost so far (or "cost unknown"
+  for an unpriced model — never $0), and how many tool-result
+  entries are prunable right now and how many chars they hold.
+  The meter is runtime data appended after the prompt, lean or
+  standard; neither prompt's text changes.
+- offers a **`prune_context`** tool. `list` enumerates the
+  prunable entries (message index, kind, chars, short preview);
+  `drop` takes indices plus an optional note and replaces those
+  tool-result contents in place with a short marker —
+  `[pruned by model: <note>]` — preserving the tool-result
+  structure, ids and error flags, and reports how many entries
+  were pruned, how many chars were freed, and the new estimated
+  context size. Invalid, protected, duplicate and
+  already-pruned indices are reported back, never silently
+  ignored, and dropping twice is a no-op the second time.
+
+Only tool-result contents are prunable — they are the bulk of a
+long run's context and the part that goes stale (a superseded
+file dump, an old test log). The first message and the most
+recent messages (the same `keep_recent_messages` window
+compaction keeps) are protected, so the task and the current
+thread of work cannot be pruned away. The tool is pushed before
+the allowlist filter like the scratchpad tool, so plan mode and
+bash-only mode unoffer it and the loop refuses it there.
+Subagents and team members do not inherit it — it belongs to
+the top-level session. The trace records
+`self_manage_context: true` so a graded run shows the shape the
+model worked under.
+
+It composes with the other features rather than replacing them.
+The scratchpad is where facts worth keeping go before their
+source output is pruned — note it, then drop it. Threshold
+compaction stays exactly as configured and remains the
+backstop: if the model never prunes, or prunes too late,
+compaction still fires at the same threshold. Protections are
+unchanged — gate, sandbox, write scopes and budgets bind
+exactly as before; pruning only ever removes the model's own
+stale tool output from its own context.
+
+When to use it: frontier models on long runs, where context
+fills with output whose value the model can judge better than a
+threshold can. For weaker models, leave it off and keep
+threshold compaction as the only mechanism — a model that
+cannot judge what is stale will either never prune (no harm,
+one meter line per step) or prune what it still needs (real
+harm, and the output must be re-fetched).
 
 ## Choosing
 

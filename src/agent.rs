@@ -135,6 +135,14 @@ pub struct AgentConfig {
     /// a resumed session finds its notes. Subagents never inherit
     /// it. Default `None` (no scratchpad).
     pub scratchpad: Option<PathBuf>,
+    /// Model-managed context (see `selfcontext.rs`): when true,
+    /// every step's system prompt carries a one-line context
+    /// meter and the model is offered the `prune_context` tool
+    /// to drop stale tool-result contents itself, instead of
+    /// waiting for threshold compaction. Set by `[context]
+    /// self_manage` / `--self-manage`. Subagents never inherit
+    /// it. Default off.
+    pub self_manage_context: bool,
     /// The session tool-output index file (see `toolindex.rs`):
     /// when set, the loop appends every tool result to the index
     /// and offers the `search_outputs` tool so the model can find
@@ -198,6 +206,7 @@ impl Default for AgentConfig {
             prompt_profile: crate::lean::PromptProfile::Standard,
             bash_only: false,
             scratchpad: None,
+            self_manage_context: false,
             tool_index: None,
             plan_mode: false,
             spec: None,
@@ -604,6 +613,14 @@ impl Agent {
         if self.config.tool_index.is_some() {
             defs.push(crate::toolindex::tool_index_tool_def());
         }
+        // The prune tool (selfcontext.rs): offered when the model
+        // manages its own context, on the same terms as the
+        // scratchpad tool — pushed before the allowlist filter,
+        // so plan mode and bash-only mode unoffer it (and the
+        // loop refuses it there too; see the dispatch below).
+        if self.config.self_manage_context {
+            defs.push(crate::selfcontext::prune_tool_def());
+        }
         // Phase tool policy (orchestrator slice): when an allowlist
         // is set, the model is only offered the allowed tools — a
         // planner never sees `write`, so it cannot waste a step on
@@ -766,6 +783,9 @@ impl Agent {
         }
         if self.config.tool_index.is_some() {
             builder.trace.meta["tool_index"] = json!(true);
+        }
+        if self.config.self_manage_context {
+            builder.trace.meta["self_manage_context"] = json!(true);
         }
         let mut total_usage = Usage::default();
         let mut total_cost: Option<f64> = Some(0.0);
@@ -939,9 +959,42 @@ impl Agent {
                 crate::router::thinking_level_for(task_class, model_switched.is_some()),
             )
             .map(|s| s.to_string());
+            // Model-managed context (selfcontext.rs): the meter
+            // is runtime data appended to the assembled prompt
+            // each step — lean and standard profiles alike; it
+            // is not part of either prompt's constant text. The
+            // estimate covers the conversation plus the prompt
+            // it rides on.
+            let system = {
+                let base = self.system_prompt();
+                if self.config.self_manage_context {
+                    let entries = crate::selfcontext::prunable_entries(
+                        &messages,
+                        self.config.keep_recent_messages,
+                    );
+                    let meter = crate::selfcontext::render_meter(&crate::selfcontext::Meter {
+                        estimated_tokens: crate::types::estimate_tokens(&messages)
+                            + base
+                                .as_deref()
+                                .map(crate::types::estimate_text_tokens)
+                                .unwrap_or(0),
+                        cap_tokens: self.config.context_cap_tokens,
+                        step: steps,
+                        cost_usd: total_cost,
+                        prunable_entries: entries.len(),
+                        prunable_chars: entries.iter().map(|e| e.chars).sum(),
+                    });
+                    Some(match base {
+                        Some(base) => format!("{base}\n\n{meter}"),
+                        None => meter,
+                    })
+                } else {
+                    base
+                }
+            };
             let req = ChatRequest {
                 model: active_model.clone(),
-                system: self.system_prompt(),
+                system,
                 messages: messages.clone(),
                 tools: self.tool_defs(),
                 max_tokens: self.config.max_tokens,
@@ -1314,6 +1367,26 @@ impl Agent {
                     // not the workspace registry. Its own results
                     // are not indexed (see the recording below).
                     let out = self.exec_tool_index_tool(input);
+                    (
+                        crate::tools::cap_result(&out.content, self.tools.result_max_chars),
+                        out.is_error,
+                        None,
+                    )
+                } else if name == crate::selfcontext::PRUNE_TOOL_NAME
+                    && self.config.self_manage_context
+                {
+                    // Model-managed context (selfcontext.rs):
+                    // executed by the loop against the live
+                    // conversation — `drop` replaces stale
+                    // tool-result contents in place, so the next
+                    // request is smaller. Plan mode and bash-only
+                    // mode refuse it above, like every other
+                    // non-shell / mutating tool.
+                    let out = crate::selfcontext::execute(
+                        &mut messages,
+                        self.config.keep_recent_messages,
+                        input,
+                    );
                     (
                         crate::tools::cap_result(&out.content, self.tools.result_max_chars),
                         out.is_error,
@@ -2039,6 +2112,9 @@ impl Agent {
         // Same for the tool-output index: the child's outputs
         // belong to the child's own session, not the parent's.
         child_config.tool_index = None;
+        // Model-managed context belongs to the top-level session
+        // too — a child neither sees the meter nor prunes.
+        child_config.self_manage_context = false;
         child_config.max_steps = self.config.subagent_max_steps;
         child_config.context_cap_tokens = self.config.subagent_context_cap_tokens;
         child_config.enable_subagents = self.depth + 1 < self.config.max_subagent_depth;
@@ -2458,6 +2534,7 @@ impl Agent {
         cfg.prompt_profile = crate::lean::PromptProfile::Standard;
         cfg.scratchpad = None;
         cfg.tool_index = None;
+        cfg.self_manage_context = false;
         // Worktree isolation: the member's file tools and bash
         // root in its own worktree when it has one, and its
         // system prompt says which branch it owns. Its own `task`
@@ -5163,6 +5240,158 @@ mod tests {
         let prompt = agent2.system_prompt().expect("resumed prompt");
         assert!(prompt.contains("PAD-MARKER"), "{prompt}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+
+    #[tokio::test]
+    async fn self_managed_context_meters_and_prunes() {
+        // Step 1 produces a big tool result, step 2 a small one,
+        // step 3 prunes the big one by index; step 4's request
+        // must carry the marker instead of the dump, be smaller
+        // than step 3's despite two more messages, and every
+        // request's system prompt must carry the meter.
+        let mut config = AgentConfig::default();
+        config.self_manage_context = true;
+        config.keep_recent_messages = 2;
+        let big = format!("BIGMARKER {}", "x".repeat(4_000));
+        let provider = Arc::new(FakeProvider::new(vec![
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "bash".into(),
+                    input: json!({"argv": ["echo", big]}),
+                }],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "bash".into(),
+                    input: json!({"argv": ["echo", "small"]}),
+                }],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "prune_context".into(),
+                    input: json!({"action": "drop", "indices": [2], "note": "big dump, no longer needed"}),
+                }],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+            ScriptStep {
+                text: Some("done".into()),
+                tool_calls: vec![],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+        ]));
+        let tools = Arc::new(ToolRegistry::new(Arc::new(AllowGate)));
+        let agent = Agent::new(provider.clone(), "fake-1", tools, config);
+        assert!(
+            agent.offered_tool_names().iter().any(|n| n == "prune_context"),
+            "the prune tool is offered when self-managed context is on"
+        );
+        let out = agent
+            .run("prune1", vec![Message::user_text("start")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.trace.meta["self_manage_context"], json!(true));
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        for (i, call) in calls.iter().enumerate() {
+            let system = call.system.clone().unwrap_or_default();
+            assert!(
+                system.contains("[context meter]") && system.contains(&format!("step {}", i + 1)),
+                "step {} request must carry the meter: {system}",
+                i + 1
+            );
+        }
+        let step3_system = calls[2].system.clone().unwrap_or_default();
+        assert!(
+            step3_system.contains("prunable: 1 tool-result entry"),
+            "the big result is prunable by step 3: {step3_system}"
+        );
+        let results: Vec<&str> = calls[3]
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|c| match c {
+                crate::types::Content::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            results.iter().any(|r| *r == "[pruned by model: big dump, no longer needed]"),
+            "step 4 must see the prune marker: {results:?}"
+        );
+        assert!(
+            !results.iter().any(|r| r.contains("BIGMARKER")),
+            "the pruned dump must be gone from step 4: {results:?}"
+        );
+        assert!(
+            crate::types::estimate_tokens(&calls[3].messages)
+                < crate::types::estimate_tokens(&calls[2].messages),
+            "pruning must shrink the next request's context"
+        );
+    }
+
+    #[tokio::test]
+    async fn meter_and_prune_tool_absent_when_off_and_meter_rides_lean() {
+        // Off (the default): no meter line, no prune tool — the
+        // surface is exactly what it was.
+        let provider = Arc::new(FakeProvider::new(vec![ScriptStep {
+            text: Some("done".into()),
+            tool_calls: vec![],
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd: Some(0.001),
+        }]));
+        let tools = Arc::new(ToolRegistry::new(Arc::new(AllowGate)));
+        let agent = Agent::new(provider.clone(), "fake-1", tools, AgentConfig::default());
+        assert!(!agent.offered_tool_names().iter().any(|n| n == "prune_context"));
+        agent
+            .run("prune-off", vec![Message::user_text("hi")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        let system = provider.calls.lock().unwrap()[0]
+            .system
+            .clone()
+            .unwrap_or_default();
+        assert!(!system.contains("[context meter]"), "no meter when off: {system}");
+
+        // Lean + self-manage: the meter is runtime data appended
+        // after the lean prompt, which itself is unchanged.
+        let mut config = AgentConfig::default();
+        config.prompt_profile = crate::lean::PromptProfile::Lean;
+        config.self_manage_context = true;
+        let provider = Arc::new(FakeProvider::new(vec![ScriptStep {
+            text: Some("done".into()),
+            tool_calls: vec![],
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd: Some(0.001),
+        }]));
+        let tools = Arc::new(ToolRegistry::new(Arc::new(AllowGate)));
+        let agent = Agent::new(provider.clone(), "fake-1", tools, config);
+        agent
+            .run("prune-lean", vec![Message::user_text("hi")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        let system = provider.calls.lock().unwrap()[0]
+            .system
+            .clone()
+            .unwrap_or_default();
+        assert!(system.starts_with(crate::lean::LEAN_PROMPT), "{system}");
+        assert!(system.contains("[context meter]"), "{system}");
     }
 
     #[tokio::test]

@@ -81,6 +81,7 @@ fn config_defaults_are_standard_all_tools_no_scratchpad() {
     assert_eq!(cfg.prompt_profile().unwrap(), PromptProfile::Standard);
     assert!(!cfg.bash_only().unwrap());
     assert!(!cfg.scratchpad_enabled());
+    assert!(!cfg.self_manage_enabled());
 }
 
 #[test]
@@ -95,11 +96,13 @@ fn config_resolves_lean_and_bash_only() {
     cfg.context = Some(ContextSection {
         scratchpad: Some(true),
         tool_index: Some(true),
+        self_manage: Some(true),
     });
     assert_eq!(cfg.prompt_profile().unwrap(), PromptProfile::Lean);
     assert!(cfg.bash_only().unwrap());
     assert!(cfg.scratchpad_enabled());
     assert!(cfg.tool_index_enabled());
+    assert!(cfg.self_manage_enabled());
 }
 
 #[test]

@@ -606,6 +606,13 @@ struct RunArgs {
     /// auto` attaches its index by default)
     #[arg(long)]
     tool_index: bool,
+    /// Model-managed context: show the model a per-step context
+    /// meter and offer it the `prune_context` tool to drop stale
+    /// tool output itself, instead of waiting for threshold
+    /// compaction. Same as `[context] self_manage = true`.
+    /// (run/chat)
+    #[arg(long)]
+    self_manage: bool,
 }
 
 /// Arguments for `oah orchestrate`.
@@ -1494,6 +1501,16 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         );
         eprintln!(
             "[oah] tools: bash only — every other tool is unoffered and refused; the gate, sandbox and write scope are unchanged"
+        );
+    }
+    // Model-managed context (selfcontext.rs): config or flag,
+    // like the scratchpad. No session file is involved — the
+    // meter and the prune tool act on the live conversation —
+    // so it resolves straight into the agent config here.
+    agent_config.self_manage_context = cfg.self_manage_enabled() || args.self_manage;
+    if agent_config.self_manage_context {
+        eprintln!(
+            "[oah] self-managed context: per-step context meter + prune_context tool; threshold compaction stays as the backstop"
         );
     }
     // [compaction]: the mode resolves fail-closed — an unknown
@@ -3585,6 +3602,7 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         bash_only: false,
         scratchpad: false,
         tool_index: false,
+        self_manage: false,
     };
     let setup = setup(&run_args, false).await?;
     let mut budget = LoopBudget::new(
@@ -3864,6 +3882,7 @@ fn auto_run_args(args: &AutoArgs) -> RunArgs {
         bash_only: false,
         scratchpad: false,
         tool_index: false,
+        self_manage: false,
     }
 }
 
@@ -5363,6 +5382,7 @@ fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
         bash_only: false,
         scratchpad: false,
         tool_index: false,
+        self_manage: false,
     }
 }
 
@@ -6952,6 +6972,12 @@ human_only = [
 #                       # of re-running commands; --tool-index too.
 #                       # (`oah auto` attaches it by default; set
 #                       # false here to keep auto runs unindexed.)
+# self_manage = true    # model-managed context: a per-step
+#                       # context meter in the prompt plus the
+#                       # prune_context tool, so the model drops
+#                       # stale tool output itself; threshold
+#                       # compaction stays as the backstop;
+#                       # --self-manage does the same
 
 # Loop defaults for `oah loop` (run-check-act cycles): the most
 # cycles a loop may run before stopping. The --max-cycles flag
@@ -9742,6 +9768,7 @@ async fn cmd_sessions(action: Option<SessionsAction>) -> Result<i32> {
                 bash_only: false,
                 scratchpad: false,
                 tool_index: false,
+        self_manage: false,
             };
             cmd_run(args, true).await
         }
@@ -10290,6 +10317,7 @@ async fn cmd_diagnose(
         bash_only: false,
         scratchpad: false,
         tool_index: false,
+        self_manage: false,
     };
     let setup = setup(&run_args, false).await?;
     let agent = make_agent(&setup, &run_args);
@@ -10704,6 +10732,7 @@ async fn cmd_verify(
             bash_only: false,
             scratchpad: false,
             tool_index: false,
+        self_manage: false,
         };
         let setup = setup(&run_args, false).await?;
         let report = run_two_axis_review(

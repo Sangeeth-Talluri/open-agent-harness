@@ -106,6 +106,7 @@ pub mod providers;
 pub mod router;
 pub mod sandbox;
 pub mod scratchpad;
+pub mod selfcontext;
 pub mod session;
 pub mod diagnose;
 pub mod diagrams;

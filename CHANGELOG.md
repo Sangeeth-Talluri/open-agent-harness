@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.7.7 — 2026-12-11
+
+Model-managed context, opt-in: a per-step context meter plus a
+`prune_context` tool, so a strong model drops stale tool output
+when it chooses instead of waiting for the fixed compaction
+threshold. Off by default; with it off, behaviour is exactly
+what it was. No gate, sandbox, scope, budget, or compaction
+behaviour changed — compaction remains the backstop.
+
+- **The meter** (`src/selfcontext.rs`, `src/agent.rs`): with
+  `[context] self_manage = true` or `--self-manage`, every
+  step's system prompt gains one appended line — estimated
+  context tokens against the cap with the percentage, the step
+  number, cost so far ("cost unknown" for an unpriced model,
+  never $0), and how many tool-result entries are prunable
+  right now and how many chars they hold. It is runtime data
+  appended after the prompt, lean and standard profiles alike;
+  neither prompt's constant text changes (the lean word-count
+  test still pins the prompt itself).
+- **The prune tool** (`prune_context`): `list` enumerates the
+  prunable entries (message index, kind, chars, short preview);
+  `drop` takes indices plus an optional note and replaces those
+  tool-result contents in place with
+  `[pruned by model: <note>]`, preserving tool-result
+  structure, ids and error flags, and reports entries pruned,
+  chars freed, and the new estimated context size. Only
+  tool-result contents are prunable; the first message and the
+  most recent `keep_recent_messages` are protected. Invalid,
+  protected, duplicate and already-pruned indices are reported
+  back, never silently ignored, and a second drop of the same
+  index is a reported no-op.
+- **Surface rules mirror the scratchpad**: the tool is pushed
+  before the allowlist filter, so plan mode and bash-only mode
+  unoffer it and the loop refuses it there; subagents and team
+  members do not inherit it; the trace meta records
+  `self_manage_context: true`. It composes with the scratchpad
+  (note the facts, then drop the source output) and with
+  threshold compaction, which still fires at the same threshold
+  if the model never prunes. Docs: `docs/LEAN.md`.
+
 ## 0.7.6 — 2026-12-11
 
 Per-request metering, model-aware hooks, and approval provenance

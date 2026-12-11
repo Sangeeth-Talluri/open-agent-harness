@@ -109,8 +109,11 @@ knowledge graph that records what was decided, built, and verified.
   less scaffolding: a lean prompt profile (`--lean`) that
   replaces the assembled system prompt with one ~200-word
   descriptive prompt, a bash-only mode (`--bash-only`) that
-  offers the shell as the only tool, and a session scratchpad
-  (`--scratchpad`) the model keeps and rewrites itself.
+  offers the shell as the only tool, a session scratchpad
+  (`--scratchpad`) the model keeps and rewrites itself, and
+  model-managed context (`--self-manage`): a per-step context
+  meter plus a `prune_context` tool so the model drops stale
+  tool output itself instead of waiting for compaction.
   Protections — gate, sandbox, budgets — are unchanged.
   See [docs/LEAN.md](docs/LEAN.md).
 
@@ -219,7 +222,7 @@ Details: [docs/ARTIFACTS.md](docs/ARTIFACTS.md).
 | [docs/ARTIFACTS.md](docs/ARTIFACTS.md) | Run artifact bundles, Mermaid/dot graph export, the diagram tool, `oah stats` |
 | [docs/CODE-INDEX.md](docs/CODE-INDEX.md) | The built-in tree-sitter code index: extraction, resolution, ranking, the code tools and `oah code` CLI, honest limits |
 | [docs/HUMAN-WAITS.md](docs/HUMAN-WAITS.md) | Human waits: detection of interactive-auth blocks, the chat panel, the `waiting_human` run status, resume, safety rules, honest limits |
-| [docs/LEAN.md](docs/LEAN.md) | Lean runs: the lean prompt profile, bash-only mode, and the self-kept session scratchpad |
+| [docs/LEAN.md](docs/LEAN.md) | Lean runs: the lean prompt profile, bash-only mode, the self-kept session scratchpad, and model-managed context |
 | [docs/AUTH.md](docs/AUTH.md) | Provider auth: API keys, OAuth flows, AWS chain, ADC |
 | [docs/FREE-PROVIDERS.md](docs/FREE-PROVIDERS.md) | Free-tier providers ranked: allowances, card?, privacy/training warnings, setup |
 | [docs/GAPS.md](docs/GAPS.md) | The field's missing safety practices, mapped to the features that close them |

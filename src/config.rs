@@ -53,7 +53,9 @@ pub struct Config {
     /// `"bash-only"` — see `lean.rs`.
     pub tools: Option<ToolsSection>,
     /// Self-kept working context (`[context]`): the session
-    /// scratchpad — see `scratchpad.rs`.
+    /// scratchpad (`scratchpad.rs`), the tool-output index
+    /// (`toolindex.rs`) and model-managed context
+    /// (`selfcontext.rs`).
     pub context: Option<ContextSection>,
     pub sandbox: Option<SandboxSection>,
     /// Built-in code index (`[code]`): tree-sitter repo index
@@ -313,6 +315,8 @@ pub struct ToolsSection {
 /// scratchpad = true   # default false
 /// tool_index = true   # default false for run/chat; `oah auto`
 ///                     # attaches its index unless this is false
+/// self_manage = true  # default false; per-step context meter
+///                     # + the prune_context tool
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContextSection {
@@ -320,6 +324,8 @@ pub struct ContextSection {
     pub scratchpad: Option<bool>,
     #[serde(default)]
     pub tool_index: Option<bool>,
+    #[serde(default)]
+    pub self_manage: Option<bool>,
 }
 
 impl Config {
@@ -375,6 +381,16 @@ impl Config {
         self.context
             .as_ref()
             .and_then(|c| c.tool_index)
+            .unwrap_or(false)
+    }
+
+    /// Whether `[context] self_manage` is on (default off):
+    /// model-managed context — the per-step meter plus the
+    /// `prune_context` tool (see `selfcontext.rs`).
+    pub fn self_manage_enabled(&self) -> bool {
+        self.context
+            .as_ref()
+            .and_then(|c| c.self_manage)
             .unwrap_or(false)
     }
 
