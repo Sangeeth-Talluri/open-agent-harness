@@ -462,6 +462,8 @@ pub fn score_candidate(
         note = Some("context window unverified".to_string());
     } else if price.is_none() {
         note = Some("price unknown in the catalogue".to_string());
+    } else if price.as_ref().map(|p| p.free_tier).unwrap_or(false) {
+        note = Some("free tier — $0 within the provider allowance".to_string());
     }
     CandidateScore {
         provider: cand.provider.clone(),

@@ -432,13 +432,23 @@ pub fn classify_harness_issue(text: &str) -> Option<HarnessIssueKind> {
 /// provider failure an immediate retry cannot fix. Deliberately
 /// narrower than [`classify_harness_issue`]'s provider-error
 /// kind: a transient outage may clear between waves, an
-/// exhausted quota will not.
+/// exhausted quota will not. A bare per-minute rate limit stays
+/// retryable; a *daily* allowance stop (the free tiers' binding
+/// limit — Groq RPD/TPD, OpenRouter free-models-per-day) does
+/// not clear between waves, so it escalates to `waiting_human`
+/// instead of burning retries.
 pub fn is_quota_stop(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     t.contains("resource_exhausted")
         || t.contains("exceeded your current quota")
         || t.contains("quota exceeded")
         || t.contains("quota_exceeded")
+        || t.contains("insufficient_quota")
+        || t.contains("requests per day")
+        || t.contains("tokens per day")
+        || t.contains("free-models-per-day")
+        || t.contains("daily limit")
+        || t.contains("daily quota")
 }
 
 /// The persisted state of one autonomous run, written beside its
@@ -1391,6 +1401,46 @@ mod tests {
         // A transient outage may clear between waves: retryable.
         assert!(!is_quota_stop("provider unavailable: 503 high demand"));
         assert!(!is_quota_stop("rate limit: slow down"));
+    }
+
+    #[test]
+    fn free_tier_daily_429_bodies_are_quota_stops() {
+        // The exact shape the OpenAI-compatible adapter surfaces:
+        // "OpenAI-style API returned {status}: {body}" — status and
+        // provider detail both present, so classification has the
+        // provider's own words to work with.
+        let groq_daily = "OpenAI-style API returned 429 Too Many Requests: \
+            {\"error\":{\"message\":\"Rate limit reached for model \
+            `openai/gpt-oss-120b` in organization `org_x` service tier \
+            `on_demand` on requests per day (RPD): Limit 1000, Used 1000. \
+            Please try again in 12m0s.\",\"type\":\"requests\",\
+            \"code\":\"rate_limit_exceeded\"}}";
+        assert!(is_quota_stop(groq_daily));
+        assert_eq!(
+            classify_harness_issue(groq_daily),
+            Some(HarnessIssueKind::ProviderError)
+        );
+        let openrouter_daily = "OpenAI-style API returned 429 Too Many Requests: \
+            {\"error\":{\"message\":\"Rate limit exceeded: \
+            free-models-per-day. Add 10 credits to unlock 1000 free \
+            model requests per day\",\"code\":429}}";
+        assert!(is_quota_stop(openrouter_daily));
+        assert_eq!(
+            classify_harness_issue(openrouter_daily),
+            Some(HarnessIssueKind::ProviderError)
+        );
+        // A per-minute limit is transient: provider error, but a
+        // retry may clear it, so it is NOT a quota stop.
+        let groq_minute = "OpenAI-style API returned 429 Too Many Requests: \
+            {\"error\":{\"message\":\"Rate limit reached for model \
+            `openai/gpt-oss-120b` on tokens per minute (TPM): Limit 8000, \
+            Used 7500. Please try again in 3.75s.\",\"type\":\"tokens\",\
+            \"code\":\"rate_limit_exceeded\"}}";
+        assert!(!is_quota_stop(groq_minute));
+        assert_eq!(
+            classify_harness_issue(groq_minute),
+            Some(HarnessIssueKind::ProviderError)
+        );
     }
 
     #[test]

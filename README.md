@@ -150,6 +150,12 @@ use a paid tier (or another provider) for anything sensitive.
 Thinking level is set from the task class automatically, so a
 quick task never silently pays for `high` thinking.
 
+Gemini is not the only $0 route: Groq, OpenRouter's `:free`
+models, and SambaNova all have no-card free tiers wired into
+the catalogue. [docs/FREE-PROVIDERS.md](docs/FREE-PROVIDERS.md)
+ranks them with allowances, privacy/training warnings, and
+setup steps.
+
 ## What it looks like
 
 Rich rendering is a TTY-only dress over the same facts — piped
@@ -215,6 +221,7 @@ Details: [docs/ARTIFACTS.md](docs/ARTIFACTS.md).
 | [docs/HUMAN-WAITS.md](docs/HUMAN-WAITS.md) | Human waits: detection of interactive-auth blocks, the chat panel, the `waiting_human` run status, resume, safety rules, honest limits |
 | [docs/LEAN.md](docs/LEAN.md) | Lean runs: the lean prompt profile, bash-only mode, and the self-kept session scratchpad |
 | [docs/AUTH.md](docs/AUTH.md) | Provider auth: API keys, OAuth flows, AWS chain, ADC |
+| [docs/FREE-PROVIDERS.md](docs/FREE-PROVIDERS.md) | Free-tier providers ranked: allowances, card?, privacy/training warnings, setup |
 | [docs/GAPS.md](docs/GAPS.md) | The field's missing safety practices, mapped to the features that close them |
 | [docs/GUARDRAILS.md](docs/GUARDRAILS.md) | The never-strip list: the boundary controls a prompt/scaffolding simplification pass must not remove, and what it may |
 | [docs/LANDSCAPE.md](docs/LANDSCAPE.md) | The survey of harnesses and factories behind the design |
@@ -355,7 +362,7 @@ bash scripts/demo.sh
 
 ## Providers and auth
 
-One provider trait, five wire formats, eighteen catalogue entries:
+One provider trait, five wire formats, twenty-one catalogue entries:
 
 | Provider | Wire format | Auth |
 |---|---|---|
@@ -365,7 +372,7 @@ One provider trait, five wire formats, eighteen catalogue entries:
 | Google Gemini | generateContent | API key · **ADC** · OAuth (own client) |
 | AWS Bedrock | Converse API | **AWS credential chain + SigV4** · Bedrock API key |
 | Azure OpenAI | Chat Completions | API key · **Entra ID** (client creds / `az` CLI / managed identity) |
-| Mistral, xAI, DeepSeek, Groq, Together, Fireworks, OpenRouter, Perplexity | Chat Completions | API key |
+| Mistral, xAI, DeepSeek, Groq, Cerebras, SambaNova, NVIDIA NIM, Together, Fireworks, OpenRouter, Perplexity | Chat Completions | API key |
 | Cohere | Cohere v2 chat | API key |
 | Ollama | Chat Completions (local) | none needed |
 | Custom | Chat Completions | `--base-url` + key |

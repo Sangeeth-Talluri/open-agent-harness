@@ -44,7 +44,10 @@ oah auth set-key deepseek --from-env DEEPSEEK_API_KEY
 | Cohere | `COHERE_API_KEY` | |
 | xAI | `XAI_API_KEY` | |
 | DeepSeek | `DEEPSEEK_API_KEY` | |
-| Groq | `GROQ_API_KEY` | |
+| Groq | `GROQ_API_KEY` | Free tier: see [FREE-PROVIDERS.md](FREE-PROVIDERS.md). |
+| Cerebras | `CEREBRAS_API_KEY` | Trial credit; see [FREE-PROVIDERS.md](FREE-PROVIDERS.md). |
+| SambaNova | `SAMBANOVA_API_KEY` | Free tier (preview terms); see [FREE-PROVIDERS.md](FREE-PROVIDERS.md). |
+| NVIDIA NIM | `NVIDIA_API_KEY` | Developer program, prototyping only; see [FREE-PROVIDERS.md](FREE-PROVIDERS.md). |
 | Together | `TOGETHER_API_KEY` | |
 | Fireworks | `FIREWORKS_API_KEY` | |
 | OpenRouter | `OPENROUTER_API_KEY` | |

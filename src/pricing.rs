@@ -5,6 +5,15 @@
 //! real money. A model that is not in this table has **unknown** cost:
 //! the harness reports `None` and never invents a number. Cache reads
 //! are billed at the input price unless a cache price is listed.
+//!
+//! Free-tier entries are the one deliberate $0: models a provider
+//! serves at no charge within a rate/day allowance (see
+//! `docs/FREE-PROVIDERS.md`). They are labelled `free_tier` so
+//! displays can say "free tier" instead of a bare $0, and they are
+//! scoped to the exact free models — a paid model on the same
+//! provider stays unknown rather than inheriting the $0. Trial
+//! credits (e.g. Cerebras) and prototyping access (e.g. NVIDIA
+//! NIM) are NOT free tiers and stay unpriced.
 
 use crate::types::Usage;
 
@@ -12,6 +21,8 @@ pub struct Price {
     pub input_per_m: f64,
     pub output_per_m: f64,
     pub cache_read_per_m: Option<f64>,
+    /// $0 within a provider free-tier allowance, not a list price.
+    pub free_tier: bool,
 }
 
 fn p(input: f64, output: f64) -> Price {
@@ -19,6 +30,7 @@ fn p(input: f64, output: f64) -> Price {
         input_per_m: input,
         output_per_m: output,
         cache_read_per_m: None,
+        free_tier: false,
     }
 }
 
@@ -27,6 +39,16 @@ fn pc(input: f64, output: f64, cache_read: f64) -> Price {
         input_per_m: input,
         output_per_m: output,
         cache_read_per_m: Some(cache_read),
+        free_tier: false,
+    }
+}
+
+fn free() -> Price {
+    Price {
+        input_per_m: 0.0,
+        output_per_m: 0.0,
+        cache_read_per_m: Some(0.0),
+        free_tier: true,
     }
 }
 
@@ -155,6 +177,37 @@ pub fn price_for(provider: &str, model: &str) -> Option<Price> {
                 None
             }
         }
+        // Free tiers (2026-12, docs/FREE-PROVIDERS.md): $0 within
+        // the provider's allowance, scoped to the catalogued free
+        // models only. Anything else on these providers is
+        // unknown, never $0 by association.
+        "groq" => {
+            if m.contains("gpt-oss-120b")
+                || m.contains("gpt-oss-20b")
+                || m.contains("qwen3.8-27b")
+            {
+                Some(free())
+            } else {
+                None
+            }
+        }
+        "sambanova" => {
+            if m.contains("gpt-oss-120b") || m.contains("gemma-4-31b") {
+                Some(free())
+            } else {
+                None
+            }
+        }
+        "openrouter" => {
+            // `:free` variants and the free router are $0 within
+            // the free allowance; paid OpenRouter models stay
+            // unknown (their price is the routed provider's).
+            if m == "openrouter/free" || m.ends_with(":free") {
+                Some(free())
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -235,6 +288,37 @@ mod tests {
         // both are billed, nothing subtracted.
         let c = cost_for("anthropic", "claude-sonnet-4-5", &u).unwrap();
         assert!((c - (3.0 + 0.8 * 0.30)).abs() < 1e-9, "cost was {c}");
+    }
+
+    #[test]
+    fn free_tier_models_are_zero_and_labelled() {
+        let mut u = Usage::default();
+        u.input_tokens = 1_000_000;
+        u.output_tokens = 1_000_000;
+        for (provider, model) in [
+            ("groq", "openai/gpt-oss-120b"),
+            ("groq", "openai/gpt-oss-20b"),
+            ("groq", "qwen/qwen3.8-27b"),
+            ("sambanova", "gpt-oss-120b"),
+            ("sambanova", "gemma-4-31b-it"),
+            ("openrouter", "openrouter/free"),
+            ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+            ("openrouter", "google/gemma-4-31b-it:free"),
+        ] {
+            let price = price_for(provider, model)
+                .unwrap_or_else(|| panic!("{provider}/{model} must be priced"));
+            assert!(price.free_tier, "{provider}/{model} must be labelled free-tier");
+            assert_eq!(cost_for(provider, model, &u), Some(0.0));
+        }
+        // The $0 never leaks to paid models on the same provider,
+        // and trial/prototyping access is not a free tier.
+        assert!(price_for("groq", "llama-3.3-70b-versatile").is_none());
+        assert!(price_for("openrouter", "anthropic/claude-sonnet-4.5").is_none());
+        assert!(price_for("openrouter", "openai/gpt-5").is_none());
+        assert!(price_for("cerebras", "gpt-oss-120b").is_none());
+        assert!(price_for("nvidia", "nvidia/nemotron-3-ultra-550b-a55b").is_none());
+        // Paid list prices are not labelled free.
+        assert!(!price_for("anthropic", "claude-sonnet-4-5").unwrap().free_tier);
     }
 
     #[test]

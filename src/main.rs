@@ -7424,6 +7424,7 @@ fn cmd_models(provider: Option<String>) -> Result<()> {
         for m in s.models {
             let price = open_agent_harness::pricing::price_for(s.id, m);
             let price_s = match price {
+                Some(p) if p.free_tier => "free tier ($0 within allowance)".to_string(),
                 Some(p) => format!("${}/{} per 1M in/out", p.input_per_m, p.output_per_m),
                 None => "price unknown".to_string(),
             };

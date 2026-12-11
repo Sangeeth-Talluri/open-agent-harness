@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.7.5 — 2026-12-10
+
+Free-tier providers, wired in honestly. Several providers now
+serve real models at $0 within a rate/day allowance; the
+catalogue knows them, the pricing table labels them, and a new
+guide ranks them with the catches stated plainly. No gate,
+sandbox, scope, or cap behaviour changed.
+
+- **New catalogue entries** (`src/spec.rs`): Cerebras
+  (`CEREBRAS_API_KEY`), SambaNova (`SAMBANOVA_API_KEY`), and
+  NVIDIA NIM (`NVIDIA_API_KEY`) join as OpenAI-compatible
+  providers — twenty-one catalogue entries. Groq's stale Llama
+  models (they left the free tier in Aug 2026) are replaced by
+  the current free set (`openai/gpt-oss-120b`,
+  `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`); OpenRouter lists
+  its `:free` models and the `openrouter/free` router beside
+  the paid routes; Mistral gains `devstral-latest`. Family
+  follows the model on every multi-vendor host, so a gpt-oss
+  worker and a qwen critic stay cross-family at $0. Capability
+  tiers for the new models are conservative, with context
+  windows left uncatalogued rather than guessed.
+- **Free-tier pricing** (`src/pricing.rs`). Catalogued free
+  models (Groq, SambaNova, OpenRouter `:free`) price at $0
+  with a `free_tier` label, shown as "free tier ($0 within
+  allowance)" in `oah models`. The $0 is scoped to the exact
+  free models: paid models on the same provider stay
+  price-unknown, and trial/prototyping access (Cerebras,
+  NVIDIA NIM) is deliberately not priced as free.
+- **Daily-allowance 429s are quota stops**
+  (`src/autonomous.rs`). Provider errors already surface the
+  status and body; now the free tiers' binding limit — a
+  daily allowance stop (Groq requests/tokens per day,
+  OpenRouter free-models-per-day) — classifies as a quota
+  stop and escalates to `waiting_human` instead of burning
+  retries, while a per-minute rate limit stays retryable.
+  Pinned by tests with Groq/OpenRouter-shaped 429 bodies.
+- **docs/FREE-PROVIDERS.md**: ranked table (allowance, card?,
+  models, privacy/training, commercial terms), setup steps
+  (your account, key via env or credential store, never chat
+  or repo), recommended order Groq → OpenRouter → SambaNova,
+  and plain warnings — Mistral/Gemini train on free data,
+  Cohere/NVIDIA are eval/prototyping-only, Cerebras is a
+  card-required trial. Cloudflare Workers AI is covered via
+  the custom provider's base-url override, since its endpoint
+  embeds the account id. Linked from the README quick start,
+  docs table, and AUTH.md.
+
 ## 0.7.4 — 2026-12-10
 
 A Gemini 4 adoption release, plus the fixes a live dogfood run

@@ -127,7 +127,12 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://api.mistral.ai/v1",
         api_key_envs: &["MISTRAL_API_KEY"],
         family: "mistral",
-        models: &["mistral-large-latest", "mistral-medium-latest", "codestral-latest"],
+        models: &[
+            "mistral-large-latest",
+            "mistral-medium-latest",
+            "codestral-latest",
+            "devstral-latest",
+        ],
         oauth: false,
     },
     ProviderSpec {
@@ -161,13 +166,56 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         oauth: false,
     },
     ProviderSpec {
+        // Free tier (no card): the models below, each 30 RPM /
+        // 1,000 RPD / 8K TPM / 200K TPD as of 2026-12. Llama
+        // models left the free tier in 2026-08. See
+        // docs/FREE-PROVIDERS.md.
         id: "groq",
         display: "Groq",
         kind: ProviderKind::OpenAiChat,
         default_base_url: "https://api.groq.com/openai/v1",
         api_key_envs: &["GROQ_API_KEY"],
-        family: "meta",
-        models: &["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        family: "other",
+        models: &["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"],
+        oauth: false,
+    },
+    ProviderSpec {
+        // $5 trial credit (card required, 30-day expiry) as of
+        // 2026-12 — a trial, not a standing free tier. See
+        // docs/FREE-PROVIDERS.md.
+        id: "cerebras",
+        display: "Cerebras",
+        kind: ProviderKind::OpenAiChat,
+        default_base_url: "https://api.cerebras.ai/v1",
+        api_key_envs: &["CEREBRAS_API_KEY"],
+        family: "other",
+        models: &["gpt-oss-120b", "qwen-3.8-27b"],
+        oauth: false,
+    },
+    ProviderSpec {
+        // Free tier (no card, preview/eval terms): 20 RPM /
+        // 20 RPD / 200K TPD per model as of 2026-12. See
+        // docs/FREE-PROVIDERS.md.
+        id: "sambanova",
+        display: "SambaNova",
+        kind: ProviderKind::OpenAiChat,
+        default_base_url: "https://api.sambanova.ai/v1",
+        api_key_envs: &["SAMBANOVA_API_KEY"],
+        family: "other",
+        models: &["gpt-oss-120b", "gemma-4-31b-it"],
+        oauth: false,
+    },
+    ProviderSpec {
+        // Developer-program access (~40 RPM) is for prototyping,
+        // not production, as of 2026-12. See
+        // docs/FREE-PROVIDERS.md.
+        id: "nvidia",
+        display: "NVIDIA NIM",
+        kind: ProviderKind::OpenAiChat,
+        default_base_url: "https://integrate.api.nvidia.com/v1",
+        api_key_envs: &["NVIDIA_API_KEY"],
+        family: "nvidia",
+        models: &["nvidia/nemotron-3-ultra-550b-a55b"],
         oauth: false,
     },
     ProviderSpec {
@@ -191,6 +239,10 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         oauth: false,
     },
     ProviderSpec {
+        // `:free` models and the `openrouter/free` router cost $0
+        // within the free allowance (20 RPM, 50 RPD; 1,000 RPD
+        // after $10 lifetime credits) as of 2026-12; free
+        // providers may log prompts. See docs/FREE-PROVIDERS.md.
         id: "openrouter",
         display: "OpenRouter",
         kind: ProviderKind::OpenAiChat,
@@ -198,6 +250,9 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         api_key_envs: &["OPENROUTER_API_KEY"],
         family: "other",
         models: &[
+            "openrouter/free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "google/gemma-4-31b-it:free",
             "anthropic/claude-sonnet-4.5",
             "openai/gpt-5",
             "google/gemini-4-neon",
@@ -240,21 +295,25 @@ pub fn spec(id: &str) -> Option<&'static ProviderSpec> {
     PROVIDERS.iter().find(|p| p.id == id)
 }
 
-/// Model family for a (provider, model) pair. Bedrock and OpenRouter
-/// route other vendors' models, so the family follows the *model*
-/// there; everywhere else it follows the provider.
+/// Model family for a (provider, model) pair. Bedrock, OpenRouter,
+/// and the multi-vendor inference hosts (Groq, Cerebras, SambaNova,
+/// NVIDIA NIM, Together, Fireworks) serve other vendors' models, so
+/// the family follows the *model* there; everywhere else it follows
+/// the provider.
 pub fn model_family(provider: &str, model: &str) -> String {
     let m = model.to_ascii_lowercase();
     let by_model = if m.contains("claude") {
         Some("anthropic")
     } else if m.contains("gpt-") || m.contains("codex") || m.starts_with("o3") || m.starts_with("o4") {
         Some("openai")
-    } else if m.contains("gemini") {
+    } else if m.contains("gemini") || m.contains("gemma") {
         Some("google")
     } else if m.contains("llama") || m.contains("meta.") {
         Some("meta")
-    } else if m.contains("mistral") || m.contains("codestral") {
+    } else if m.contains("mistral") || m.contains("codestral") || m.contains("devstral") {
         Some("mistral")
+    } else if m.contains("nemotron") {
+        Some("nvidia")
     } else if m.contains("command") {
         Some("cohere")
     } else if m.contains("grok") {
@@ -267,7 +326,8 @@ pub fn model_family(provider: &str, model: &str) -> String {
         None
     };
     match provider {
-        "bedrock" | "openrouter" | "together" | "fireworks" | "groq" | "custom" | "ollama" => {
+        "bedrock" | "openrouter" | "together" | "fireworks" | "groq" | "cerebras"
+        | "sambanova" | "nvidia" | "custom" | "ollama" => {
             by_model.map(|s| s.to_string()).unwrap_or_else(|| "other".to_string())
         }
         _ => spec(provider)
@@ -395,6 +455,21 @@ pub fn model_caps(provider: &str, model: &str) -> Option<ModelCaps> {
         (Standard, Some(128_000))
     } else if m.contains("qwen") && m.contains("coder") {
         (Standard, Some(256_000))
+    } else if m.contains("gpt-oss-120b") {
+        // Free-tier open-weight models (Groq/Cerebras/SambaNova):
+        // conservative tier, window not catalogued — the serving
+        // host's limit, not the model's, is what binds there.
+        (Standard, None)
+    } else if m.contains("gpt-oss-20b") {
+        (Fast, None)
+    } else if m.contains("qwen") {
+        (Standard, None)
+    } else if m.contains("nemotron") && m.contains("ultra") {
+        (Strong, None)
+    } else if m.contains("gemma") {
+        (Standard, None)
+    } else if m.contains("devstral") {
+        (Standard, None)
     } else if m.contains("sonar-pro") {
         (Standard, Some(200_000))
     } else if m.contains("sonar") {
@@ -445,8 +520,8 @@ mod tests {
     fn catalogue_covers_all_major_providers() {
         for id in [
             "anthropic", "openai", "gemini", "bedrock", "azure", "mistral", "cohere", "xai",
-            "deepseek", "groq", "together", "fireworks", "openrouter", "perplexity", "ollama",
-            "custom",
+            "deepseek", "groq", "cerebras", "sambanova", "nvidia", "together", "fireworks",
+            "openrouter", "perplexity", "ollama", "custom",
         ] {
             assert!(spec(id).is_some(), "missing provider {id}");
         }
@@ -456,6 +531,19 @@ mod tests {
     fn family_follows_model_on_routers() {
         assert_eq!(model_family("bedrock", "anthropic.claude-sonnet-4-5"), "anthropic");
         assert_eq!(model_family("openrouter", "openai/gpt-5"), "openai");
+        // Multi-vendor free-tier hosts: family follows the model,
+        // so a gpt-oss worker and a qwen critic stay cross-family.
+        assert_eq!(model_family("groq", "openai/gpt-oss-120b"), "openai");
+        assert_eq!(model_family("groq", "qwen/qwen3.8-27b"), "alibaba");
+        assert_eq!(model_family("cerebras", "gpt-oss-120b"), "openai");
+        assert_eq!(model_family("cerebras", "qwen-3.8-27b"), "alibaba");
+        assert_eq!(model_family("sambanova", "gemma-4-31b-it"), "google");
+        assert_eq!(model_family("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"), "nvidia");
+        assert_eq!(
+            model_family("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+            "nvidia"
+        );
+        assert_eq!(model_family("openrouter", "google/gemma-4-31b-it:free"), "google");
         assert_eq!(model_family("anthropic", "claude-sonnet-4-5"), "anthropic");
         assert_eq!(model_family("openai", "gpt-5"), "openai");
     }
@@ -487,6 +575,21 @@ mod tests {
             caps("bedrock", "anthropic.claude-sonnet-4-5-v1:0"),
             Some((Strong, Some(200_000)))
         );
+        // Free-tier open-weight models: conservative tier, window
+        // honestly uncatalogued (the host's allowance binds first).
+        assert_eq!(caps("groq", "openai/gpt-oss-120b"), Some((Standard, None)));
+        assert_eq!(caps("groq", "openai/gpt-oss-20b"), Some((Fast, None)));
+        assert_eq!(caps("groq", "qwen/qwen3.8-27b"), Some((Standard, None)));
+        assert_eq!(caps("cerebras", "qwen-3.8-27b"), Some((Standard, None)));
+        assert_eq!(caps("sambanova", "gemma-4-31b-it"), Some((Standard, None)));
+        assert_eq!(
+            caps("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+            Some((Strong, None))
+        );
+        assert_eq!(caps("openrouter", "google/gemma-4-31b-it:free"), Some((Standard, None)));
+        assert_eq!(caps("mistral", "devstral-latest"), Some((Standard, None)));
+        // The free router picks its own model: fit stays unknown.
+        assert_eq!(model_caps("openrouter", "openrouter/free"), None);
         // Local models: tier by name, window honestly unknown.
         assert_eq!(caps("ollama", "llama3.3"), Some((Standard, None)));
         // Models outside the catalogue: no invented metadata.

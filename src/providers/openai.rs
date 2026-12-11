@@ -1,7 +1,8 @@
 //! OpenAI adapter covering three surfaces with one struct:
 //! - Chat Completions API (OpenAI and every OpenAI-compatible
-//!   endpoint: Mistral, xAI, DeepSeek, Groq, Together, Fireworks,
-//!   OpenRouter, Perplexity, Ollama, custom).
+//!   endpoint: Mistral, xAI, DeepSeek, Groq, Cerebras, SambaNova,
+//!   NVIDIA NIM, Together, Fireworks, OpenRouter, Perplexity,
+//!   Ollama, custom).
 //! - Responses API (`openai-responses`, `openai-codex`).
 //! - Azure OpenAI (deployment URL + `api-key` header or Entra Bearer).
 
