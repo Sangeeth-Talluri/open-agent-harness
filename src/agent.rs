@@ -845,7 +845,15 @@ impl Agent {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0);
-                let standing = store.standing_brief(now, 7.0, 8);
+                // Scope partition: the workspace directory name.
+                // Global memories apply everywhere; another
+                // project's scoped memories never steer this run.
+                let scope = self
+                    .tool_ctx
+                    .cwd
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned());
+                let standing = store.standing_brief_scoped(now, 7.0, 8, scope.as_deref());
                 if !standing.is_empty() {
                     let ids: Vec<&str> = standing.iter().map(|r| r.id.as_str()).collect();
                     builder.trace.meta["standing_memory_ids"] = json!(ids);
@@ -861,7 +869,7 @@ impl Agent {
                         )),
                     );
                 }
-                let recalled = recall_for_task(&store, &task_text, 5);
+                let recalled = store.recall_for_task_scoped(&task_text, 5, scope.as_deref());
                 if !recalled.is_empty() {
                     let ids: Vec<&str> =
                         recalled.iter().map(|h| h.record.id.as_str()).collect();

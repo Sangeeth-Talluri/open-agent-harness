@@ -122,6 +122,13 @@ pub struct MemoryRecord {
     /// brief; an intention is retired by superseding it.
     #[serde(default)]
     pub due_at: Option<f64>,
+    /// Partition this memory belongs to (e.g. a project name).
+    /// `None` and `"global"` mean it applies everywhere; a scoped
+    /// recall serves global records plus its own scope's, never
+    /// another scope's — one project's constraints must not steer
+    /// another project's runs.
+    #[serde(default)]
+    pub scope: Option<String>,
     /// Seconds since the Unix epoch, as in `session.rs` / `trace.rs`.
     pub created_at: f64,
 }
@@ -145,6 +152,7 @@ impl MemoryRecord {
             kind: MemoryKind::Episodic,
             tags: Vec::new(),
             due_at: None,
+            scope: None,
             created_at: now_secs(),
         }
     }
@@ -213,9 +221,56 @@ pub fn default_memory_path() -> Result<PathBuf> {
 /// JSONL-backed memory store. Records are held in memory and
 /// appended to the file on `append`; the file is the durable store
 /// (a crash loses a process, never a fact — paper §5).
+/// One rating of a procedure memory (1-5), append-only in a
+/// sibling JSONL file: ratings accumulate as evidence about
+/// whether a procedure actually works, they never edit the
+/// procedure record itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MemoryRating {
+    pub memory_id: String,
+    pub score: u8,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub created_at: f64,
+}
+
 pub struct MemoryStore {
     path: PathBuf,
     records: Vec<MemoryRecord>,
+    ratings: Vec<MemoryRating>,
+}
+
+fn ratings_path(memory_path: &Path) -> PathBuf {
+    let stem = memory_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "memory".to_string());
+    memory_path.with_file_name(format!("{stem}.ratings.jsonl"))
+}
+
+fn load_ratings(path: &Path) -> Vec<MemoryRating> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<MemoryRating>(l).ok())
+        .filter(|r| (1..=5).contains(&r.score))
+        .collect()
+}
+
+/// Does a record apply inside `scope`? Global records (no scope,
+/// or `"global"`) apply everywhere; a scoped record applies only
+/// in its own scope. An unscoped recall (`None`) sees everything
+/// — that is the operator's view, not a run's.
+pub fn scope_applies(record_scope: Option<&str>, scope: Option<&str>) -> bool {
+    match scope {
+        None => true,
+        Some(want) => match record_scope {
+            None => true,
+            Some(have) => have == "global" || have == want,
+        },
+    }
 }
 
 impl MemoryStore {
@@ -245,9 +300,11 @@ impl MemoryStore {
                 }
             }
         }
+        let ratings = load_ratings(&ratings_path(path));
         Ok(MemoryStore {
             path: path.to_path_buf(),
             records,
+            ratings,
         })
     }
 
@@ -298,6 +355,17 @@ impl MemoryStore {
     /// must be > 0). Results are sorted by score desc, then
     /// `created_at` desc, then id asc (deterministic ties).
     pub fn search(&self, query: &str, limit: usize) -> Vec<ScoredMemory> {
+        self.search_scoped(query, limit, None)
+    }
+
+    /// Search inside one scope partition: global records plus
+    /// that scope's own, never another scope's.
+    pub fn search_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        scope: Option<&str>,
+    ) -> Vec<ScoredMemory> {
         if limit == 0 {
             return Vec::new();
         }
@@ -320,6 +388,7 @@ impl MemoryStore {
             .records
             .iter()
             .filter(|rec| !superseded.contains(&rec.id))
+            .filter(|rec| scope_applies(rec.scope.as_deref(), scope))
             .filter_map(|rec| {
                 let mut haystack = String::new();
                 haystack.push_str(&rec.summary);
@@ -346,6 +415,15 @@ impl MemoryStore {
                 if rec.is_failure() {
                     score *= 1.5; // failures teach more (paper §4)
                 }
+                // Procedure ratings are evidence a how-to works:
+                // a 5-star procedure ranks above an unrated twin, a
+                // 1-star below it. Bounded so ratings order equals,
+                // never override relevance.
+                if rec.kind == MemoryKind::Procedure {
+                    if let Some((avg, _)) = self.rating_for(&rec.id) {
+                        score *= 1.0 + (avg - 3.0) * 0.15;
+                    }
+                }
                 let age_days = ((newest - rec.created_at) / 86_400.0).max(0.0);
                 score += 0.5 / (1.0 + age_days);
                 Some(ScoredMemory {
@@ -371,6 +449,69 @@ impl MemoryStore {
     /// the run can avoid repeating a documented failure.
     pub fn recall_for_task(&self, task: &str, limit: usize) -> Vec<ScoredMemory> {
         self.search(task, limit)
+    }
+
+    /// Recall inside one scope partition (see `search_scoped`).
+    pub fn recall_for_task_scoped(
+        &self,
+        task: &str,
+        limit: usize,
+        scope: Option<&str>,
+    ) -> Vec<ScoredMemory> {
+        self.search_scoped(task, limit, scope)
+    }
+
+    /// Rate a procedure memory 1-5. Append-only evidence; the
+    /// record itself is never edited. Refuses unknown ids,
+    /// non-procedures and out-of-range scores — a rating that
+    /// cannot be trusted must not enter ranking.
+    pub fn rate(&mut self, memory_id: &str, score: u8, note: Option<&str>) -> Result<MemoryRating> {
+        if !(1..=5).contains(&score) {
+            anyhow::bail!("rating score must be 1-5, got {score}");
+        }
+        let Some(rec) = self.records.iter().find(|r| r.id == memory_id) else {
+            anyhow::bail!("no memory with id '{memory_id}'");
+        };
+        if rec.kind != MemoryKind::Procedure {
+            anyhow::bail!(
+                "memory '{memory_id}' is a {}, only procedures are rated",
+                rec.kind.as_str()
+            );
+        }
+        let rating = MemoryRating {
+            memory_id: memory_id.to_string(),
+            score,
+            note: note.map(|n| redact_secrets(n)),
+            created_at: now_secs(),
+        };
+        let path = ratings_path(&self.path);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("opening ratings file {}", path.display()))?;
+        writeln!(file, "{}", serde_json::to_string(&rating)?)?;
+        file.flush()?;
+        self.ratings.push(rating.clone());
+        Ok(rating)
+    }
+
+    /// Average rating and count for one memory, if rated.
+    pub fn rating_for(&self, memory_id: &str) -> Option<(f64, usize)> {
+        let scores: Vec<u8> = self
+            .ratings
+            .iter()
+            .filter(|r| r.memory_id == memory_id)
+            .map(|r| r.score)
+            .collect();
+        if scores.is_empty() {
+            None
+        } else {
+            Some((
+                scores.iter().map(|s| *s as f64).sum::<f64>() / scores.len() as f64,
+                scores.len(),
+            ))
+        }
     }
 
     /// Every record id that some record in the store supersedes.
@@ -410,11 +551,27 @@ impl MemoryStore {
     /// arriving. Capped so standing context cannot crowd out the
     /// task itself.
     pub fn standing_brief(&self, now: f64, horizon_days: f64, cap: usize) -> Vec<&MemoryRecord> {
-        let mut out: Vec<&MemoryRecord> = self.active_of_kind(MemoryKind::Constraint);
+        self.standing_brief_scoped(now, horizon_days, cap, None)
+    }
+
+    /// Standing brief inside one scope partition.
+    pub fn standing_brief_scoped(
+        &self,
+        now: f64,
+        horizon_days: f64,
+        cap: usize,
+        scope: Option<&str>,
+    ) -> Vec<&MemoryRecord> {
+        let mut out: Vec<&MemoryRecord> = self
+            .active_of_kind(MemoryKind::Constraint)
+            .into_iter()
+            .filter(|r| scope_applies(r.scope.as_deref(), scope))
+            .collect();
         let horizon = now + horizon_days * 86_400.0;
         let mut due: Vec<&MemoryRecord> = self
             .active_of_kind(MemoryKind::Intention)
             .into_iter()
+            .filter(|r| scope_applies(r.scope.as_deref(), scope))
             .filter(|r| r.due_at.map(|d| d <= horizon).unwrap_or(false))
             .collect();
         due.sort_by(|a, b| a.due_at.partial_cmp(&b.due_at).unwrap_or(std::cmp::Ordering::Equal));
@@ -535,6 +692,7 @@ impl RememberTool {
         kind: MemoryKind,
         tags: &[String],
         due_at: Option<f64>,
+        scope: Option<&str>,
     ) -> std::result::Result<MemoryRecord, String> {
         let mut store = MemoryStore::open_at(&self.memory_path)
             .map_err(|e| format!("remember: could not open memory store: {e}"))?;
@@ -544,6 +702,7 @@ impl RememberTool {
         record.kind = kind;
         record.tags = tags.to_vec();
         record.due_at = due_at;
+        record.scope = scope.map(|s| s.to_string());
         store
             .append(record.clone())
             .map_err(|e| format!("remember: could not append memory: {e}"))?;
@@ -573,6 +732,7 @@ impl RememberTool {
                         "kind": record.kind.as_str(),
                         "tags": record.tags,
                         "due_at": record.due_at,
+                        "scope": record.scope,
                     })),
             );
             let _ = graph.add_edge(crate::graph::Edge::new(
@@ -599,7 +759,8 @@ impl crate::tools::Tool for RememberTool {
                     "commit": {"type": "string", "description": "Optional: the commit this claim about code is true at."},
                     "kind": {"type": "string", "enum": ["fact", "decision", "constraint", "intention", "procedure"], "description": "Optional: memory kind (default fact)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional: classification labels, e.g. domain or task type."},
-                    "due_in_days": {"type": "number", "description": "For intentions: days from now until it comes due."}
+                    "due_in_days": {"type": "number", "description": "For intentions: days from now until it comes due."},
+                    "scope": {"type": "string", "description": "Optional: partition this memory belongs to, e.g. the project name. Scoped memories are recalled only inside that scope; omit for global."}
                 },
                 "required": ["fact"]
             }),
@@ -649,7 +810,8 @@ impl crate::tools::Tool for RememberTool {
             .get("due_in_days")
             .and_then(|v| v.as_f64())
             .map(|d| now_secs() + d * 86_400.0);
-        match self.store_fact(fact, &supersedes, commit, kind, &tags, due_at) {
+        let scope = input.get("scope").and_then(|v| v.as_str());
+        match self.store_fact(fact, &supersedes, commit, kind, &tags, due_at, scope) {
             Ok(record) => crate::tools::ToolOutput::ok(format!(
                 "remembered [{}] (memory {}): {}",
                 record.kind.as_str(),
@@ -686,6 +848,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             tags: vec![],
             due_at: None,
+            scope: None,
             created_at,
         }
     }
@@ -945,6 +1108,59 @@ mod tests {
         assert!(stored.contains("[redacted-secret]"), "{stored}");
         // Ordinary prose is untouched.
         assert_eq!(redact_secrets("the deploy target is staging"), "the deploy target is staging");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn procedure_ratings_order_equals_and_scopes_partition() {
+        let (mut store, dir) = tmp_store();
+        let now = 1_700_000_000.0;
+        let mut good = rec("p-good", "deploy procedure run smoke checks", now);
+        good.kind = MemoryKind::Procedure;
+        store.append(good).unwrap();
+        let mut bad = rec("p-bad", "deploy procedure skip smoke checks", now);
+        bad.kind = MemoryKind::Procedure;
+        store.append(bad).unwrap();
+        store.rate("p-good", 5, Some("worked twice")).unwrap();
+        store.rate("p-good", 5, None).unwrap();
+        store.rate("p-bad", 1, None).unwrap();
+        assert_eq!(store.rating_for("p-good"), Some((5.0, 2)));
+        let hits = store.search("deploy procedure smoke", 5);
+        assert_eq!(hits[0].record.id, "p-good");
+        // Ratings persist across reopen and refuse nonsense.
+        let mut reopened = MemoryStore::open_at(store.path()).unwrap();
+        assert_eq!(reopened.rating_for("p-bad"), Some((1.0, 1)));
+        assert!(reopened.rate("p-good", 9, None).is_err());
+        assert!(reopened.rate("missing", 5, None).is_err());
+        let mut fact = rec("f1", "a plain fact", now);
+        fact.kind = MemoryKind::Fact;
+        reopened.append(fact).unwrap();
+        assert!(reopened.rate("f1", 5, None).is_err());
+        // Scope partitioning: another project's constraint never
+        // enters this scope's standing brief or recall; global does.
+        let mut scoped = rec("c-scoped", "never deploy alpha on Fridays", now);
+        scoped.kind = MemoryKind::Constraint;
+        scoped.scope = Some("alpha".into());
+        reopened.append(scoped).unwrap();
+        let mut global = rec("c-global", "never deploy secrets in logs", now);
+        global.kind = MemoryKind::Constraint;
+        reopened.append(global).unwrap();
+        let brief: Vec<&str> = reopened
+            .standing_brief_scoped(now, 7.0, 8, Some("beta"))
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(brief, vec!["c-global"]);
+        let brief: Vec<&str> = reopened
+            .standing_brief_scoped(now, 7.0, 8, Some("alpha"))
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert!(brief.contains(&"c-scoped") && brief.contains(&"c-global"));
+        assert!(reopened
+            .search_scoped("deploy alpha", 5, Some("beta"))
+            .iter()
+            .all(|h| h.record.id != "c-scoped"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

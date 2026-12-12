@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.10 — 2026-12-11
+
+Procedure ratings and scope partitioning for memory.
+
+- **Procedure ratings** (`src/memory.rs`): append-only 1-5
+  ratings in a sibling `memory.ratings.jsonl`, recorded with
+  `oah memory rate <id> <score>`. Only procedures can be rated;
+  unknown ids and out-of-range scores are refused. Ranking uses
+  the average as bounded evidence — a 5-star procedure outranks
+  an unrated twin, a 1-star ranks below it — never enough to
+  override relevance.
+- **Scope partitioning**: records carry an optional `scope`
+  (the `remember` tool takes it too). A run recalls global
+  memories plus its own workspace scope's; another project's
+  scoped constraints and lessons never steer it. The standing
+  brief is scope-filtered the same way. `oah memory search/list
+  --scope <name>` inspects one partition; unscoped CLI search
+  remains the operator's full view.
+
 ## 0.7.9 — 2026-12-11
 
 Tier-aware surface defaults: the prompt profile now resolves by

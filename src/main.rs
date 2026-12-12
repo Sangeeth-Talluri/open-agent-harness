@@ -409,12 +409,24 @@ enum MemoryAction {
         /// intention, procedure.
         #[arg(long)]
         kind: Option<String>,
+        /// Only global memories plus this scope partition.
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// Rate a procedure memory 1-5: `oah memory rate <id> <score>`.
+    Rate {
+        id: String,
+        score: u8,
+        #[arg(long)]
+        note: Option<String>,
     },
     /// List active memories of one kind (default constraint):
     /// `oah memory list [--kind intention]`.
     List {
         #[arg(long, default_value = "constraint")]
         kind: String,
+        #[arg(long)]
+        scope: Option<String>,
     },
 }
 
@@ -9104,13 +9116,36 @@ fn cmd_skills_lint() -> Result<i32> {
 
 fn cmd_memory(action: MemoryAction) -> Result<i32> {
     match action {
-        MemoryAction::List { kind } => {
+        MemoryAction::Rate { id, score, note } => {
+            let mut store = MemoryStore::open()?;
+            match store.rate(&id, score, note.as_deref()) {
+                Ok(_) => {
+                    let (avg, count) = store.rating_for(&id).unwrap_or((0.0, 0));
+                    println!("rated {id} {score}/5 (average {avg:.1} over {count} rating(s))");
+                    Ok(0)
+                }
+                Err(e) => {
+                    println!("{e}");
+                    Ok(2)
+                }
+            }
+        }
+        MemoryAction::List { kind, scope } => {
             let Some(kind) = MemoryKind::parse(&kind) else {
                 println!("unknown kind '{kind}' (episodic, fact, decision, constraint, intention, procedure)");
                 return Ok(2);
             };
             let store = MemoryStore::open()?;
-            let rows = store.active_of_kind(kind);
+            let rows: Vec<_> = store
+                .active_of_kind(kind)
+                .into_iter()
+                .filter(|r| {
+                    open_agent_harness::memory::scope_applies(
+                        r.scope.as_deref(),
+                        scope.as_deref(),
+                    )
+                })
+                .collect();
             if rows.is_empty() {
                 println!("no active {} memories", kind.as_str());
                 return Ok(0);
@@ -9120,17 +9155,27 @@ fn cmd_memory(action: MemoryAction) -> Result<i32> {
             }
             Ok(0)
         }
-        MemoryAction::Search { query, limit, kind } => {
+        MemoryAction::Search {
+            query,
+            limit,
+            kind,
+            scope,
+        } => {
             let store = MemoryStore::open()?;
             let hits = match &kind {
                 Some(k) => match MemoryKind::parse(k) {
-                    Some(parsed) => store.search_kind(&query, parsed, limit),
+                    Some(parsed) => store
+                        .search_scoped(&query, usize::MAX, scope.as_deref())
+                        .into_iter()
+                        .filter(|h| h.record.kind == parsed)
+                        .take(limit)
+                        .collect(),
                     None => {
                         println!("unknown kind '{k}' (episodic, fact, decision, constraint, intention, procedure)");
                         return Ok(2);
                     }
                 },
-                None => store.search(&query, limit),
+                None => store.search_scoped(&query, limit, scope.as_deref()),
             };
             if hits.is_empty() {
                 println!("no memories match '{query}'");
