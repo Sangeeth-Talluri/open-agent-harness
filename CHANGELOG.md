@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.12 — 2026-12-11
+
+Hybrid local recall: memory search is no longer exact-token
+only, and still needs no service, key or network.
+
+- **Three signals, one score**: exact token overlap remains the
+  base; TF-IDF cosine over the active store (stemmed terms,
+  rare terms outweigh common ones) and a hashed
+  character-trigram vector (morphology: "deployment" recalls
+  "deploying") add bounded fuzzy evidence. A record with zero
+  exact overlap can be recalled on strong fuzzy evidence alone,
+  always below an exact match.
+- **Honest scope**: this is lexical-vector similarity computed
+  locally in-process — not semantic embedding search, and no
+  cloud dependency was added. Failure boost, procedure ratings,
+  scope partitioning and recency compose as before.
+
 ## 0.7.11 — 2026-12-11
 
 Deliberation audit for memory: standing claims must stay

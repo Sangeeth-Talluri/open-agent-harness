@@ -6,13 +6,18 @@
 //! sessions (`src/session.rs`). SQLite is explicitly future work —
 //! see the design doc, `docs/plans/unified-loop-orchestrator.md` §9.
 //!
-//! Retrieval is **keyword/token-overlap only** — no embeddings, no new
-//! dependencies. A record's score is the number of distinct query
-//! tokens shared with its summary + files + failure signature,
-//! boosted when the record's verdict is a failure (the Agent Graph
-//! paper: "a documented failure is often more instructive than an
-//! undocumented success") and by recency. Records with zero overlap
-//! are never returned as hits.
+//! Retrieval is **hybrid and local** — no cloud embeddings, no new
+//! dependencies, no service to run. Exact token overlap is the
+//! base signal; TF-IDF cosine over the store and a hashed
+//! character-trigram vector add the fuzzy signal, so
+//! "deployment" can recall "deploying" and rare terms outweigh
+//! common ones. Scores are boosted when the record's verdict is
+//! a failure (the Agent Graph paper: "a documented failure is
+//! often more instructive than an undocumented success"), by
+//! procedure ratings, and by recency. This is lexical-vector
+//! similarity, honestly — not semantic embedding search; a
+//! provider-embedding backend could slot behind the same
+//! interface later, but recall must never require one.
 //!
 //! Paper provenance (Talluri, "The Agent Graph", 2026 —
 //! `~/workspace/agent-graph-paper/final/paper.md`):
@@ -289,6 +294,95 @@ pub fn scope_applies(record_scope: Option<&str>, scope: Option<&str>) -> bool {
     }
 }
 
+/// Light suffix stemming for the vector signals only (exact
+/// overlap keeps raw tokens): deploying/deployed/deployments
+/// should be near each other even when they are not equal.
+fn stem(token: &str) -> String {
+    let mut t = token.to_string();
+    for suffix in ["ments", "ment", "ing", "edly", "ed", "es", "s"] {
+        if t.len() > suffix.len() + 3 && t.ends_with(suffix) {
+            t.truncate(t.len() - suffix.len());
+            break;
+        }
+    }
+    t
+}
+
+fn term_counts(text: &str) -> std::collections::HashMap<String, f64> {
+    let mut counts = std::collections::HashMap::new();
+    for token in tokenize(text) {
+        *counts.entry(stem(&token)).or_insert(0.0) += 1.0;
+    }
+    counts
+}
+
+/// Hashed character-trigram vector (512 buckets, signed hashing
+/// to reduce collision bias), L2-normalized by the cosine.
+fn ngram_vector(text: &str) -> Vec<f64> {
+    const DIM: usize = 512;
+    let mut v = vec![0.0f64; DIM];
+    let normalized: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    for word in normalized.split_whitespace() {
+        let padded = format!("  {word} ");
+        let chars: Vec<char> = padded.chars().collect();
+        for w in chars.windows(3) {
+            let gram: String = w.iter().collect();
+            // FNV-1a: deterministic across runs and platforms.
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in gram.bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let idx = (hash % DIM as u64) as usize;
+            v[idx] += if hash >> 63 == 0 { 1.0 } else { -1.0 };
+        }
+    }
+    v
+}
+
+fn cosine_dense(a: &[f64], b: &[f64]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        (dot / (na * nb)).clamp(-1.0, 1.0)
+    }
+}
+
+fn record_text(rec: &MemoryRecord) -> String {
+    let mut haystack = String::new();
+    haystack.push_str(&rec.summary);
+    for f in &rec.files {
+        haystack.push(' ');
+        haystack.push_str(f);
+    }
+    if let Some(sig) = &rec.failure_signature {
+        haystack.push(' ');
+        haystack.push_str(sig);
+    }
+    haystack.push(' ');
+    haystack.push_str(rec.kind.as_str());
+    for t in &rec.tags {
+        haystack.push(' ');
+        haystack.push_str(t);
+    }
+    if let Some(r) = &rec.rationale {
+        haystack.push(' ');
+        haystack.push_str(r);
+    }
+    for a in &rec.alternatives {
+        haystack.push(' ');
+        haystack.push_str(a);
+    }
+    haystack
+}
+
 impl MemoryStore {
     /// Open the default store (`default_memory_path()`), loading any
     /// records already on disk. Creates parent directories.
@@ -400,42 +494,71 @@ impl MemoryStore {
         // correction replaced them, so recall must not serve the
         // stale claim. They remain in the store (and in `all()`).
         let superseded = self.superseded_ids();
+        // Hybrid signals, computed once per search: document
+        // frequencies over the active store for TF-IDF, and the
+        // query's hashed trigram vector.
+        let active: Vec<&MemoryRecord> = self
+            .records
+            .iter()
+            .filter(|rec| !superseded.contains(&rec.id))
+            .filter(|rec| scope_applies(rec.scope.as_deref(), scope))
+            .collect();
+        let mut doc_freq: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        for rec in &active {
+            for term in term_counts(&record_text(rec)).keys() {
+                *doc_freq.entry(term.clone()).or_insert(0.0) += 1.0;
+            }
+        }
+        let n_docs = active.len().max(1) as f64;
+        let idf = |term: &str| -> f64 {
+            let df = doc_freq.get(term).copied().unwrap_or(0.0);
+            ((n_docs + 1.0) / (df + 1.0)).ln() + 1.0
+        };
+        let query_terms = term_counts(query);
+        let query_tfidf: std::collections::HashMap<String, f64> = query_terms
+            .iter()
+            .map(|(t, c)| (t.clone(), c * idf(t)))
+            .collect();
+        let query_norm: f64 = query_tfidf.values().map(|v| v * v).sum::<f64>().sqrt();
+        let query_ngrams = ngram_vector(query);
         let mut scored: Vec<ScoredMemory> = self
             .records
             .iter()
             .filter(|rec| !superseded.contains(&rec.id))
             .filter(|rec| scope_applies(rec.scope.as_deref(), scope))
             .filter_map(|rec| {
-                let mut haystack = String::new();
-                haystack.push_str(&rec.summary);
-                for f in &rec.files {
-                    haystack.push(' ');
-                    haystack.push_str(f);
-                }
-                if let Some(sig) = &rec.failure_signature {
-                    haystack.push(' ');
-                    haystack.push_str(sig);
-                }
-                haystack.push(' ');
-                haystack.push_str(rec.kind.as_str());
-                for t in &rec.tags {
-                    haystack.push(' ');
-                    haystack.push_str(t);
-                }
-                if let Some(r) = &rec.rationale {
-                    haystack.push(' ');
-                    haystack.push_str(r);
-                }
-                for a in &rec.alternatives {
-                    haystack.push(' ');
-                    haystack.push_str(a);
-                }
+                let haystack = record_text(rec);
                 let hay = tokenize(&haystack);
                 let overlap = query_tokens.intersection(&hay).count();
-                if overlap == 0 {
-                    return None; // zero-score records are never hits
+                // TF-IDF cosine (stemmed terms, rare terms weigh
+                // more) and hashed-trigram cosine (morphology).
+                let doc_terms = term_counts(&haystack);
+                let (mut dot, mut doc_norm_sq) = (0.0f64, 0.0f64);
+                for (term, count) in &doc_terms {
+                    let w = count * idf(term);
+                    doc_norm_sq += w * w;
+                    if let Some(qw) = query_tfidf.get(term) {
+                        dot += qw * w;
+                    }
                 }
-                let mut score = overlap as f64;
+                let tfidf_cos = if query_norm == 0.0 || doc_norm_sq == 0.0 {
+                    0.0
+                } else {
+                    (dot / (query_norm * doc_norm_sq.sqrt())).clamp(0.0, 1.0)
+                };
+                let ngram_cos = cosine_dense(&query_ngrams, &ngram_vector(&haystack));
+                // Exact overlap is the base; a record with none can
+                // still be a hit on strong fuzzy evidence alone,
+                // but scores below any exact match.
+                if overlap == 0 && ngram_cos < 0.30 && tfidf_cos < 0.30 {
+                    return None;
+                }
+                let mut score = if overlap > 0 {
+                    overlap as f64 + 1.5 * tfidf_cos + 0.5 * ngram_cos.max(0.0)
+                } else {
+                    0.9 * tfidf_cos.max(ngram_cos)
+                };
                 if rec.is_failure() {
                     score *= 1.5; // failures teach more (paper §4)
                 }
@@ -1314,6 +1437,30 @@ mod tests {
         assert!(!text.contains("d-sound"), "{text}");
         // Rationale text is searchable.
         assert_eq!(store.search("stateless session store", 5)[0].record.id, "d-sound");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hybrid_recall_matches_morphology_without_exact_overlap() {
+        let (mut store, dir) = tmp_store();
+        let now = 1_700_000_000.0;
+        store
+            .append(rec("m1", "deploying the release rolled back safely", now))
+            .unwrap();
+        store
+            .append(rec("m2", "gardening notes for spring planting", now))
+            .unwrap();
+        // "deployment" shares no exact token with m1; the fuzzy
+        // signals must still recall it, and not the garden notes.
+        let hits = store.search("deployment rollback", 5);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].record.id, "m1");
+        // Exact matches still outrank fuzzy-only ones.
+        store
+            .append(rec("m3", "deployment rollback checklist", now))
+            .unwrap();
+        let hits = store.search("deployment rollback", 5);
+        assert_eq!(hits[0].record.id, "m3");
         std::fs::remove_dir_all(&dir).ok();
     }
 
