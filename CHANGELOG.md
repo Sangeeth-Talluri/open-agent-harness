@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.11 — 2026-12-11
+
+Deliberation audit for memory: standing claims must stay
+supported by their reasoning.
+
+- **Deliberation fields**: records carry `rationale`,
+  `alternatives` and `based_on` (the `remember` tool takes all
+  three; rationale/alternatives are searchable). Old records
+  deserialize with empty deliberation — no migration.
+- **`oah memory audit`** flags, advisory only: dangling
+  corrections, active decisions with no recorded rationale,
+  records resting on unknown or superseded bases, overdue
+  intentions still standing, and procedures averaging ≤2/5
+  over 2+ ratings that keep being recalled. Superseded records
+  are history and are not flagged.
+
 ## 0.7.10 — 2026-12-11
 
 Procedure ratings and scope partitioning for memory.

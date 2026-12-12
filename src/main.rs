@@ -420,6 +420,9 @@ enum MemoryAction {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Deliberation audit: unsupported decisions, stale bases,
+    /// overdue intentions, poorly-rated procedures.
+    Audit,
     /// List active memories of one kind (default constraint):
     /// `oah memory list [--kind intention]`.
     List {
@@ -9116,6 +9119,19 @@ fn cmd_skills_lint() -> Result<i32> {
 
 fn cmd_memory(action: MemoryAction) -> Result<i32> {
     match action {
+        MemoryAction::Audit => {
+            let store = MemoryStore::open()?;
+            let findings = store.audit();
+            if findings.is_empty() {
+                println!("memory audit: no findings — standing memory is supported");
+            } else {
+                for f in &findings {
+                    println!("- {f}");
+                }
+                println!("memory audit: {} finding(s)", findings.len());
+            }
+            Ok(0)
+        }
         MemoryAction::Rate { id, score, note } => {
             let mut store = MemoryStore::open()?;
             match store.rate(&id, score, note.as_deref()) {

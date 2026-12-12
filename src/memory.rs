@@ -129,6 +129,19 @@ pub struct MemoryRecord {
     /// another project's runs.
     #[serde(default)]
     pub scope: Option<String>,
+    /// Deliberation record for decisions: why this was chosen.
+    /// A decision without one is an unsupported claim about the
+    /// past — `audit` flags it.
+    #[serde(default)]
+    pub rationale: Option<String>,
+    /// Options considered and not chosen, for decisions.
+    #[serde(default)]
+    pub alternatives: Vec<String>,
+    /// Ids of records this one rests on (a constraint derived
+    /// from a decision, a decision based on a fact). Audit flags
+    /// bases that are unknown or have been superseded.
+    #[serde(default)]
+    pub based_on: Vec<String>,
     /// Seconds since the Unix epoch, as in `session.rs` / `trace.rs`.
     pub created_at: f64,
 }
@@ -153,6 +166,9 @@ impl MemoryRecord {
             tags: Vec::new(),
             due_at: None,
             scope: None,
+            rationale: None,
+            alternatives: Vec::new(),
+            based_on: Vec::new(),
             created_at: now_secs(),
         }
     }
@@ -406,6 +422,14 @@ impl MemoryStore {
                     haystack.push(' ');
                     haystack.push_str(t);
                 }
+                if let Some(r) = &rec.rationale {
+                    haystack.push(' ');
+                    haystack.push_str(r);
+                }
+                for a in &rec.alternatives {
+                    haystack.push(' ');
+                    haystack.push_str(a);
+                }
                 let hay = tokenize(&haystack);
                 let overlap = query_tokens.intersection(&hay).count();
                 if overlap == 0 {
@@ -585,8 +609,20 @@ impl MemoryStore {
     /// exist is a dangling correction — the stale claim it meant
     /// to replace is still being served as current.
     pub fn audit(&self) -> Vec<String> {
+        self.audit_at(now_secs())
+    }
+
+    /// Deliberation audit at a point in time: is the reasoning
+    /// behind standing memory still supported? Flags dangling
+    /// corrections, active decisions with no recorded rationale,
+    /// records resting on unknown or superseded bases, overdue
+    /// intentions still standing, and procedures that keep
+    /// rating poorly yet keep being recalled. Findings are
+    /// advisory — audit never edits or deletes.
+    pub fn audit_at(&self, now: f64) -> Vec<String> {
         let ids: std::collections::HashSet<&str> =
             self.records.iter().map(|r| r.id.as_str()).collect();
+        let superseded = self.superseded_ids();
         let mut out = Vec::new();
         for r in &self.records {
             for target in &r.supersedes {
@@ -595,6 +631,50 @@ impl MemoryStore {
                         "memory '{}' supersedes unknown record '{target}': the correction dangles — the record it meant to replace may still be served as current",
                         r.id
                     ));
+                }
+            }
+            if superseded.contains(&r.id) {
+                continue; // history, not standing claims
+            }
+            if r.kind == MemoryKind::Decision
+                && r.rationale.as_deref().map(|t| t.trim().is_empty()).unwrap_or(true)
+            {
+                out.push(format!(
+                    "decision '{}' ({}) has no recorded rationale: future runs cannot tell why it was chosen or when it stops applying",
+                    r.id, r.summary
+                ));
+            }
+            for base in &r.based_on {
+                if !ids.contains(base.as_str()) {
+                    out.push(format!(
+                        "memory '{}' is based on unknown record '{base}': its support cannot be checked",
+                        r.id
+                    ));
+                } else if superseded.contains(base) {
+                    out.push(format!(
+                        "memory '{}' is based on superseded record '{base}': the basis was replaced, so this record needs re-examination",
+                        r.id
+                    ));
+                }
+            }
+            if r.kind == MemoryKind::Intention {
+                if let Some(due) = r.due_at {
+                    if due < now {
+                        out.push(format!(
+                            "intention '{}' ({}) is overdue and still standing: do it, reschedule it, or supersede it",
+                            r.id, r.summary
+                        ));
+                    }
+                }
+            }
+            if r.kind == MemoryKind::Procedure {
+                if let Some((avg, count)) = self.rating_for(&r.id) {
+                    if count >= 2 && avg <= 2.0 {
+                        out.push(format!(
+                            "procedure '{}' ({}) averages {avg:.1}/5 over {count} ratings and is still recalled: fix it or supersede it",
+                            r.id, r.summary
+                        ));
+                    }
                 }
             }
         }
@@ -693,6 +773,9 @@ impl RememberTool {
         tags: &[String],
         due_at: Option<f64>,
         scope: Option<&str>,
+        rationale: Option<&str>,
+        alternatives: &[String],
+        based_on: &[String],
     ) -> std::result::Result<MemoryRecord, String> {
         let mut store = MemoryStore::open_at(&self.memory_path)
             .map_err(|e| format!("remember: could not open memory store: {e}"))?;
@@ -703,6 +786,9 @@ impl RememberTool {
         record.tags = tags.to_vec();
         record.due_at = due_at;
         record.scope = scope.map(|s| s.to_string());
+        record.rationale = rationale.map(|s| s.to_string());
+        record.alternatives = alternatives.to_vec();
+        record.based_on = based_on.to_vec();
         store
             .append(record.clone())
             .map_err(|e| format!("remember: could not append memory: {e}"))?;
@@ -760,7 +846,10 @@ impl crate::tools::Tool for RememberTool {
                     "kind": {"type": "string", "enum": ["fact", "decision", "constraint", "intention", "procedure"], "description": "Optional: memory kind (default fact)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional: classification labels, e.g. domain or task type."},
                     "due_in_days": {"type": "number", "description": "For intentions: days from now until it comes due."},
-                    "scope": {"type": "string", "description": "Optional: partition this memory belongs to, e.g. the project name. Scoped memories are recalled only inside that scope; omit for global."}
+                    "scope": {"type": "string", "description": "Optional: partition this memory belongs to, e.g. the project name. Scoped memories are recalled only inside that scope; omit for global."},
+                    "rationale": {"type": "string", "description": "For decisions: why this was chosen. A decision without a rationale is flagged by memory audit."},
+                    "alternatives": {"type": "array", "items": {"type": "string"}, "description": "For decisions: options considered and not chosen."},
+                    "based_on": {"type": "array", "items": {"type": "string"}, "description": "Optional: ids of memories this one rests on."}
                 },
                 "required": ["fact"]
             }),
@@ -811,7 +900,29 @@ impl crate::tools::Tool for RememberTool {
             .and_then(|v| v.as_f64())
             .map(|d| now_secs() + d * 86_400.0);
         let scope = input.get("scope").and_then(|v| v.as_str());
-        match self.store_fact(fact, &supersedes, commit, kind, &tags, due_at, scope) {
+        let rationale = input.get("rationale").and_then(|v| v.as_str());
+        let alternatives: Vec<String> = input
+            .get("alternatives")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let based_on: Vec<String> = input
+            .get("based_on")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        match self.store_fact(
+            fact,
+            &supersedes,
+            commit,
+            kind,
+            &tags,
+            due_at,
+            scope,
+            rationale,
+            &alternatives,
+            &based_on,
+        ) {
             Ok(record) => crate::tools::ToolOutput::ok(format!(
                 "remembered [{}] (memory {}): {}",
                 record.kind.as_str(),
@@ -849,6 +960,9 @@ mod tests {
             tags: vec![],
             due_at: None,
             scope: None,
+            rationale: None,
+            alternatives: Vec::new(),
+            based_on: Vec::new(),
             created_at,
         }
     }
@@ -1161,6 +1275,45 @@ mod tests {
             .search_scoped("deploy alpha", 5, Some("beta"))
             .iter()
             .all(|h| h.record.id != "c-scoped"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn deliberation_audit_flags_unsupported_standing_memory() {
+        let (mut store, dir) = tmp_store();
+        let now = 1_700_000_000.0;
+        let mut bare = rec("d-bare", "chose Postgres", now);
+        bare.kind = MemoryKind::Decision;
+        store.append(bare).unwrap();
+        let mut sound = rec("d-sound", "chose JWT sessions", now);
+        sound.kind = MemoryKind::Decision;
+        sound.rationale = Some("stateless, no session store to run".into());
+        sound.alternatives = vec!["server sessions".into()];
+        store.append(sound).unwrap();
+        let mut stale_basis = rec("c-stale", "tokens expire in an hour", now);
+        stale_basis.kind = MemoryKind::Constraint;
+        stale_basis.based_on = vec!["d-bare".into()];
+        store.append(stale_basis).unwrap();
+        let mut replace = rec("d-new", "chose SQLite", now + 10.0);
+        replace.kind = MemoryKind::Decision;
+        replace.rationale = Some("single node, simpler ops".into());
+        replace.supersedes = vec!["d-bare".into()];
+        store.append(replace).unwrap();
+        let mut overdue = rec("i-late", "rotate keys", now);
+        overdue.kind = MemoryKind::Intention;
+        overdue.due_at = Some(now - 86_400.0);
+        store.append(overdue).unwrap();
+        let findings = store.audit_at(now);
+        let text = findings.join("\n");
+        assert!(text.contains("based on superseded record 'd-bare'"), "{text}");
+        assert!(text.contains("intention 'i-late'"), "{text}");
+        assert!(text.contains("overdue"), "{text}");
+        // The superseded bare decision is history: no rationale
+        // finding for it, and the sound decision is clean.
+        assert!(!text.contains("decision 'd-bare'"), "{text}");
+        assert!(!text.contains("d-sound"), "{text}");
+        // Rationale text is searchable.
+        assert_eq!(store.search("stateless session store", 5)[0].record.id, "d-sound");
         std::fs::remove_dir_all(&dir).ok();
     }
 
