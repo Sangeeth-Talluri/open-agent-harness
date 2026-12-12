@@ -92,7 +92,229 @@ pub enum SessionEvent {
         /// "executor" | "critic" | role name.
         kind: String,
     },
+    /// One model request that FAILED, recorded as an error with
+    /// a typed reason — never as a neutral completion, and
+    /// never only as a stop string at the end of the run. This
+    /// is what lets a session file answer "did requests fail,
+    /// how many, and why?" (quota vs rate limit vs auth …)
+    /// without re-reading prose. Build these with
+    /// [`SessionEvent::request_error`], which classifies the
+    /// message and redacts/truncates it before it lands on disk.
+    RequestError {
+        provider: String,
+        model: String,
+        canonical_model: String,
+        error_type: RequestErrorType,
+        /// Redacted and length-capped error message.
+        message: String,
+        /// "executor" | "critic" | "compaction" | role name.
+        kind: String,
+    },
 }
+
+/// Why a model request failed, as a small stable type set.
+/// Serialized snake_case (`quota`, `rate_limit`, …) so session
+/// files stay greppable and the names never drift with provider
+/// wording. `Unknown` is an honest bucket, not a failure of the
+/// classifier to try: an unrecognised error is recorded as
+/// unknown rather than guessed into a type it may not be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestErrorType {
+    /// The account's quota/billing allowance is exhausted.
+    Quota,
+    /// Too many requests in a window; retrying later may work.
+    RateLimit,
+    /// Credentials missing, invalid, or not permitted.
+    Auth,
+    /// The request did not fit the model's context window.
+    ContextLength,
+    /// The request never reliably reached the provider.
+    Network,
+    /// The provider itself errored (5xx, overloaded, upstream).
+    Provider,
+    /// A tool-side failure surfaced through the request path.
+    Tool,
+    /// None of the above matched; the message is still kept.
+    Unknown,
+}
+
+impl RequestErrorType {
+    /// Every type, in the fixed order summaries list them.
+    pub const ALL: [RequestErrorType; 8] = [
+        RequestErrorType::Quota,
+        RequestErrorType::RateLimit,
+        RequestErrorType::Auth,
+        RequestErrorType::ContextLength,
+        RequestErrorType::Network,
+        RequestErrorType::Provider,
+        RequestErrorType::Tool,
+        RequestErrorType::Unknown,
+    ];
+
+    /// The stable snake_case name, as serialized in session files.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RequestErrorType::Quota => "quota",
+            RequestErrorType::RateLimit => "rate_limit",
+            RequestErrorType::Auth => "auth",
+            RequestErrorType::ContextLength => "context_length",
+            RequestErrorType::Network => "network",
+            RequestErrorType::Provider => "provider",
+            RequestErrorType::Tool => "tool",
+            RequestErrorType::Unknown => "unknown",
+        }
+    }
+}
+
+/// Classify a failed model request from its error message.
+/// Deterministic string/status matching only — no new
+/// dependencies, no guessing beyond the words present. Order
+/// matters: quota wording wins over a bare 429 (an exhausted
+/// quota is not a transient rate limit), and specific phrases
+/// win over generic provider 5xx. A status code only counts
+/// when it appears as a status (`returned 429`, `status: 401`,
+/// `(503)`), not as a random number inside an error body.
+pub fn classify_request_error(message: &str) -> RequestErrorType {
+    let m = message.to_ascii_lowercase();
+    let has_status = |code: &str| {
+        [
+            "returned ",
+            "status ",
+            "status: ",
+            "http ",
+            "error ",
+            "code ",
+        ]
+        .iter()
+        .any(|prefix| m.contains(&format!("{prefix}{code}")))
+            || m.contains(&format!("({code})"))
+    };
+    let any = |needles: &[&str]| needles.iter().any(|n| m.contains(n));
+
+    if any(&[
+        "quota",
+        "resource_exhausted",
+        "resource exhausted",
+        "insufficient credits",
+        "insufficient funds",
+        "insufficient balance",
+        "credit balance",
+        "billing",
+        "usage limit reached",
+    ]) {
+        return RequestErrorType::Quota;
+    }
+    if has_status("413")
+        || any(&[
+            "context length",
+            "context_length",
+            "context window",
+            "maximum context",
+            "prompt is too long",
+            "input is too long",
+            "too many tokens",
+            "token limit exceeded",
+            "payload too large",
+            "request entity too large",
+        ])
+    {
+        return RequestErrorType::ContextLength;
+    }
+    if has_status("401")
+        || has_status("403")
+        || any(&[
+            "unauthorized",
+            "forbidden",
+            "invalid api key",
+            "invalid_api_key",
+            "api key not valid",
+            "invalid x-api-key",
+            "authentication",
+            "permission denied",
+            "invalid credentials",
+        ])
+    {
+        return RequestErrorType::Auth;
+    }
+    if has_status("429") || any(&["rate limit", "rate_limit", "ratelimit", "too many requests"]) {
+        return RequestErrorType::RateLimit;
+    }
+    if any(&[
+        "error sending request",
+        "connection refused",
+        "connection reset",
+        "connection error",
+        "failed to connect",
+        "connect error",
+        "network",
+        "timed out",
+        "timeout",
+        "dns",
+        "broken pipe",
+        "tls",
+        "certificate",
+    ]) {
+        return RequestErrorType::Network;
+    }
+    if any(&[
+        "tool execution",
+        "tool error",
+        "tool call failed",
+        "unknown tool",
+    ]) {
+        return RequestErrorType::Tool;
+    }
+    if ["500", "502", "503", "504", "529"]
+        .iter()
+        .any(|code| has_status(code))
+        || any(&[
+            "internal server error",
+            "bad gateway",
+            "service unavailable",
+            "overloaded",
+            "provider error",
+            "api_error",
+            "server error",
+            "upstream",
+        ])
+    {
+        return RequestErrorType::Provider;
+    }
+    RequestErrorType::Unknown
+}
+
+/// Cap on the error message stored in a `RequestError` event,
+/// so a provider returning a huge error page cannot bloat the
+/// session file. The typed reason is the durable part; the
+/// message is evidence, and 500 chars of it is plenty.
+pub const MAX_REQUEST_ERROR_CHARS: usize = 500;
+
+impl SessionEvent {
+    /// Build a `RequestError` event for a failed model request:
+    /// classify the message, redact secret-shaped text (the
+    /// same helper memory writes use), and cap its length.
+    pub fn request_error(provider: &str, model: &str, kind: &str, message: &str) -> SessionEvent {
+        let redacted = crate::memory::redact_secrets(message);
+        let stored = if redacted.chars().count() > MAX_REQUEST_ERROR_CHARS {
+            let kept: String = redacted.chars().take(MAX_REQUEST_ERROR_CHARS).collect();
+            format!("{kept}… [truncated]")
+        } else {
+            redacted
+        };
+        SessionEvent::RequestError {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            canonical_model: crate::spec::canonical_model_name(model),
+            // Classify the full original message, not the
+            // redacted/truncated copy stored as evidence.
+            error_type: classify_request_error(message),
+            message: stored,
+            kind: kind.to_string(),
+        }
+    }
+}
+
 
 /// Aggregated usage over a session file's `Usage` events.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -138,6 +360,59 @@ pub fn usage_totals(path: &Path) -> UsageTotals {
                 (Some(acc), Some(c)) => Some(acc + c),
                 _ => None,
             };
+        }
+    }
+    totals
+}
+
+/// Aggregated failures over a session file's `RequestError`
+/// events: a total plus a count per typed reason.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ErrorTotals {
+    pub total: usize,
+    /// Count per type, keyed by the type's stable snake_case
+    /// name. Only types that occurred are present.
+    pub by_type: std::collections::BTreeMap<String, usize>,
+}
+
+impl ErrorTotals {
+    /// How many failures of one type were recorded.
+    pub fn count(&self, error_type: RequestErrorType) -> usize {
+        self.by_type.get(error_type.as_str()).copied().unwrap_or(0)
+    }
+
+    /// One-line summary in fixed type order, e.g.
+    /// `quota×2, auth×1`. Empty when nothing failed.
+    pub fn summary(&self) -> String {
+        RequestErrorType::ALL
+            .iter()
+            .filter_map(|t| {
+                let n = self.count(*t);
+                (n > 0).then(|| format!("{}×{n}", t.as_str()))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Sum the `RequestError` events in a session file. Missing
+/// file or no error events = zero totals (older sessions
+/// predate recording; zero means "none recorded", exactly as
+/// with usage).
+pub fn error_totals(path: &Path) -> ErrorTotals {
+    let mut totals = ErrorTotals::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return totals;
+    };
+    for line in text.lines() {
+        if let Ok(SessionEvent::RequestError { error_type, .. }) =
+            serde_json::from_str::<SessionEvent>(line)
+        {
+            totals.total += 1;
+            *totals
+                .by_type
+                .entry(error_type.as_str().to_string())
+                .or_insert(0) += 1;
         }
     }
     totals
@@ -211,6 +486,10 @@ pub struct SessionEntry {
     /// Recorded model usage in this session (zero for sessions
     /// written before usage events existed).
     pub usage: UsageTotals,
+    /// Recorded model-request failures in this session, by
+    /// typed reason (zero for sessions written before error
+    /// events existed).
+    pub errors: ErrorTotals,
 }
 
 /// Scan one session file for the list: the message count a
@@ -219,11 +498,14 @@ pub struct SessionEntry {
 /// unreadable or unparseable non-empty line marks the file
 /// corrupt: the count becomes unknown, but a snippet found
 /// before the damage is kept.
-fn scan_session(path: &Path) -> (Option<usize>, Option<String>, UsageTotals) {
+fn scan_session(
+    path: &Path,
+) -> (Option<usize>, Option<String>, UsageTotals, ErrorTotals) {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return (None, None, UsageTotals::default());
+        return (None, None, UsageTotals::default(), ErrorTotals::default());
     };
     let usage = usage_totals(path);
+    let errors = error_totals(path);
     let mut count = 0usize;
     let mut snippet: Option<String> = None;
     for line in text.lines() {
@@ -245,10 +527,10 @@ fn scan_session(path: &Path) -> (Option<usize>, Option<String>, UsageTotals) {
                 count = count.min(keep_messages);
             }
             Ok(_) => {}
-            Err(_) => return (None, snippet, usage),
+            Err(_) => return (None, snippet, usage, errors),
         }
     }
-    (Some(count), snippet, usage)
+    (Some(count), snippet, usage, errors)
 }
 
 /// List the sessions in `dir`, newest first (ties broken by
@@ -269,13 +551,15 @@ pub fn list_sessions_in(dir: &Path) -> Vec<SessionEntry> {
             let modified = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            let (message_count, first_user_snippet, usage) = scan_session(&path);
+            let (message_count, first_user_snippet, usage, errors) =
+                scan_session(&path);
             SessionEntry {
                 path,
                 modified,
                 message_count,
                 first_user_snippet,
                 usage,
+                errors,
             }
         })
         .collect();
@@ -515,6 +799,153 @@ mod tests {
     fn msg(message: Message) -> SessionEvent {
         SessionEvent::Message { message }
     }
+
+    #[test]
+    fn classify_request_error_covers_each_type() {
+        use RequestErrorType::*;
+        let cases = [
+            // Quota wording wins over the bare 429 it rides on:
+            // an exhausted quota is not a transient rate limit.
+            (
+                "gemini returned 429 Too Many Requests: quota exceeded for this project",
+                Quota,
+            ),
+            ("RESOURCE_EXHAUSTED: check your billing", Quota),
+            (
+                "anthropic returned 429 Too Many Requests: rate limit reached",
+                RateLimit,
+            ),
+            ("too many requests, slow down", RateLimit),
+            ("openai returned 401 Unauthorized: invalid api key", Auth),
+            ("returned 403 Forbidden", Auth),
+            (
+                "prompt is too long: exceeds the context window",
+                ContextLength,
+            ),
+            ("maximum context length is 200000 tokens", ContextLength),
+            ("error sending request: connection refused", Network),
+            ("request timed out after 120s", Network),
+            ("returned 503 Service Unavailable", Provider),
+            ("the model is overloaded, try again later", Provider),
+            ("tool execution failed: unknown tool 'frobnicate'", Tool),
+            ("something entirely unexpected happened", Unknown),
+            // A number inside an error body is not a status:
+            // this is a provider 500 whose body mentions 429.
+            (
+                "provider returned 500 Internal Server Error: request id 429123",
+                Provider,
+            ),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(
+                classify_request_error(message),
+                expected,
+                "message: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_error_events_roundtrip_and_aggregate_by_type() {
+        let dir = fixture_dir("errors");
+        let path = write_fixture(
+            &dir,
+            "e.jsonl",
+            &[
+                msg(Message::user_text("task")),
+                SessionEvent::request_error(
+                    "gemini",
+                    "gemini-3.5-flash-lite",
+                    "executor",
+                    "gemini returned 429 Too Many Requests: quota exceeded",
+                ),
+                SessionEvent::request_error(
+                    "gemini",
+                    "gemini-3.5-flash-lite",
+                    "executor",
+                    "gemini returned 429 Too Many Requests: quota exceeded again",
+                ),
+                SessionEvent::request_error(
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    "critic",
+                    "anthropic returned 401 Unauthorized",
+                ),
+            ],
+            1_000,
+        );
+        // The event serializes with its stable type names.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"type\":\"request_error\""), "{text}");
+        assert!(text.contains("\"error_type\":\"quota\""), "{text}");
+        assert!(text.contains("\"error_type\":\"auth\""), "{text}");
+        // Aggregation counts by type, in fixed summary order.
+        let totals = error_totals(&path);
+        assert_eq!(totals.total, 3);
+        assert_eq!(totals.count(RequestErrorType::Quota), 2);
+        assert_eq!(totals.count(RequestErrorType::Auth), 1);
+        assert_eq!(totals.count(RequestErrorType::Network), 0);
+        assert_eq!(totals.summary(), "quota×2, auth×1");
+        // Error events do not disturb message replay or listing.
+        assert_eq!(load_messages(&path).unwrap().len(), 1);
+        let entries = list_sessions_in(&dir);
+        assert_eq!(entries[0].errors.total, 3);
+        assert_eq!(entries[0].message_count, Some(1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sessions_without_error_events_read_as_zero_errors() {
+        // An older session: messages and a stop, no error
+        // events (they did not exist when it was written).
+        let dir = fixture_dir("no-errors");
+        let path = write_fixture(
+            &dir,
+            "old.jsonl",
+            &[
+                msg(Message::user_text("old task")),
+                msg(Message::assistant_text("done")),
+                SessionEvent::Stop {
+                    reason: "completed".into(),
+                },
+            ],
+            1_000,
+        );
+        let totals = error_totals(&path);
+        assert_eq!(totals.total, 0);
+        assert!(totals.by_type.is_empty());
+        assert_eq!(totals.summary(), "");
+        // A missing file is zero too, never an error.
+        assert_eq!(error_totals(&dir.join("nope.jsonl")).total, 0);
+        let entries = list_sessions_in(&dir);
+        assert_eq!(entries[0].errors.total, 0);
+        assert_eq!(load_messages(&path).unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn request_error_message_is_redacted_and_capped() {
+        let secret = "bearer abcdefghijklmnopqrstuvwxyz0123456789";
+        let long = format!("quota exceeded {secret} {}", "x".repeat(2_000));
+        let event = SessionEvent::request_error("gemini", "m", "executor", &long);
+        let SessionEvent::RequestError {
+            error_type,
+            message,
+            ..
+        } = event
+        else {
+            panic!("request_error must build a RequestError event");
+        };
+        // Classified from the full message, stored redacted+capped.
+        assert_eq!(error_type, RequestErrorType::Quota);
+        assert!(message.contains("[redacted-secret]"), "{message}");
+        assert!(!message.contains("abcdefghijklmnopqrstuvwxyz"), "{message}");
+        assert!(message.ends_with("… [truncated]"), "{message}");
+        assert!(
+            message.chars().count() <= MAX_REQUEST_ERROR_CHARS + "… [truncated]".chars().count()
+        );
+    }
+
 
     #[test]
     fn list_sessions_orders_newest_first_with_counts_and_snippets() {

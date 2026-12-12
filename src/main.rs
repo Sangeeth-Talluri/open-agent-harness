@@ -9823,13 +9823,21 @@ fn cmd_sessions_list() -> Result<i32> {
                     when(e),
                     count,
                     ui::truncate(&snippet, 44),
+                    if e.errors.total > 0 {
+                        e.errors.summary()
+                    } else {
+                        String::new()
+                    },
                     file_name(e),
                 ]
             })
             .collect();
         println!(
             "{}",
-            u.table(&["#", "when", "messages", "first message", "file"], &rows)
+            u.table(
+                &["#", "when", "messages", "first message", "errors", "file"],
+                &rows,
+            )
         );
         println!("resume one with: oah sessions resume <n>  (or: oah chat --resume <n>)");
     } else {
@@ -9861,14 +9869,20 @@ fn cmd_sessions_list() -> Result<i32> {
             } else {
                 String::new()
             };
+            let errors = if e.errors.total > 0 {
+                format!("  [errors: {}]", e.errors.summary())
+            } else {
+                String::new()
+            };
             println!(
-                "{}  {}  {} msgs  {}  {}{}",
+                "{}  {}  {} msgs  {}  {}{}{}",
                 i + 1,
                 when(e),
                 count,
                 ui::truncate(&snippet, 60),
                 file_name(e),
-                usage
+                usage,
+                errors
             );
         }
     }

@@ -1062,6 +1062,19 @@ impl Agent {
                         None,
                     );
                     builder.push(span);
+                    // The failed request is recorded in the
+                    // session as a typed error — never as a
+                    // neutral completion, and even when routing
+                    // retries or switches models below: each
+                    // failed attempt is a fact of the run.
+                    if let Some(w) = session.as_deref_mut() {
+                        let _ = w.write_event(&SessionEvent::request_error(
+                            active_provider.id(),
+                            &active_model,
+                            "executor",
+                            &e.to_string(),
+                        ));
+                    }
                     // Model routing: while routing is active
                     // (threshold set + fallback configured + not
                     // yet switched), a provider error is retried on
@@ -1659,6 +1672,20 @@ impl Agent {
                                 (compacted, summary, dropped)
                             }
                             Err(e) => {
+                                // The fallback is recorded in the
+                                // span meta below; the failed
+                                // request itself is recorded typed
+                                // in the session, like any other.
+                                if let Some(w) = session.as_deref_mut() {
+                                    let _ = w.write_event(
+                                        &SessionEvent::request_error(
+                                            active_provider.id(),
+                                            &active_model,
+                                            "compaction",
+                                            &e.to_string(),
+                                        ),
+                                    );
+                                }
                                 warnings.push(format!(
                                     "model compaction failed ({e}); fell back to extractive compaction"
                                 ));
@@ -1809,6 +1836,16 @@ impl Agent {
                         critic_review = Some(review);
                     }
                     Err(e) => {
+                        // Advisory, but still a failed request:
+                        // record it typed, like the executor's.
+                        if let Some(w) = session.as_deref_mut() {
+                            let _ = w.write_event(&SessionEvent::request_error(
+                                critic.provider.id(),
+                                &critic.model,
+                                "critic",
+                                &e.to_string(),
+                            ));
+                        }
                         warnings.push(format!("critic call failed (advisory only): {e}"));
                     }
                 }

@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.7.15 — 2026-12-12
+
+Typed error classification for failed model requests: a
+failed turn is recorded as an error with a typed reason,
+never as a neutral completion.
+
+- **`SessionEvent::RequestError`** (`src/session.rs`):
+  provider, model, canonical model, a typed `error_type`,
+  the message (secret-shaped text redacted with the same
+  helper memory writes use, capped at 500 chars), and the
+  request kind. Written by the agent loop on the executor,
+  critic, and model-compaction request failure paths (the
+  loop's three model-request paths) — every failed attempt,
+  including ones routing retries or switches away from.
+- **Classifier** (`classify_request_error`): deterministic
+  string/status matching into a small stable set — `quota`,
+  `rate_limit`, `auth`, `context_length`, `network`,
+  `provider`, `tool`, `unknown`. Quota wording wins over a
+  bare 429; a status code only counts when it appears as a
+  status, not as a number inside an error body; anything
+  unrecognised is honestly `unknown`, message kept. No new
+  dependencies.
+- **Aggregation**: `error_totals()` counts a session's
+  failures by type; `oah sessions` shows the summary
+  (e.g. `quota×2, auth×1`) when a session has any. Older
+  sessions without error events read as zero recorded
+  errors; message replay is unchanged.
+- Honest limit: classification is only as good as the
+  provider's error wording — a provider that says nothing
+  useful lands in `unknown`, by design rather than by guess.
+
 ## 0.7.14 — 2026-12-11
 
 Planner-context cost fix for `oah auto`, measured first: the

@@ -674,7 +674,13 @@ each credential comes from (never the secret).
   dropped), and `oah sessions resume <n>` — or
   `oah chat --resume <n>` — continues one by number. An
   existing path always wins over a number, and chat names its
-  session's number at start so the two connect.
+  session's number at start so the two connect. Session files
+  also record each request's usage (cached tokens included)
+  and every failed request as a typed error (`quota`,
+  `rate_limit`, `auth`, `context_length`, `network`,
+  `provider`, `tool`, `unknown`) — `oah sessions` shows the
+  per-type error summary when a session has any, so a run
+  that died on quota never reads as a neutral completion.
 - **Traces** — every run exports an
   [OpenAgentEval](https://github.com/Sangeeth-Talluri/open-agent-eval)
   canonical trace. Verified against the real thing:
@@ -787,12 +793,12 @@ min_checked = 1
   streaming are implemented and mock-tested.)
 - **CI runs per push** (Ubuntu + macOS: build, test, clippy) and
   the release workflow builds the four platform binaries on
-  version tags. `cargo test` is the gate — 419 tests pass.
+  version tags. `cargo test` is the gate — 578 tests pass.
 
 ## Development
 
 ```bash
-cargo test            # 557 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
+cargo test            # 578 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
 cargo run --example demo
 ```
 
