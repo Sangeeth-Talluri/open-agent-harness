@@ -76,6 +76,71 @@ pub enum SessionEvent {
     HumanWaitResolved {
         resolution: String,
     },
+    /// One model request's usage, recorded as it happens —
+    /// including cached tokens, which the message events alone
+    /// cannot reconstruct. Cost is `None` when the price is
+    /// unknown, never $0-as-free. This is what lets a session
+    /// file answer "what did this cost, and how much was cache?"
+    /// without the trace export.
+    Usage {
+        provider: String,
+        model: String,
+        canonical_model: String,
+        usage: crate::types::Usage,
+        cost_usd: Option<f64>,
+        latency_ms: f64,
+        /// "executor" | "critic" | role name.
+        kind: String,
+    },
+}
+
+/// Aggregated usage over a session file's `Usage` events.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageTotals {
+    pub requests: usize,
+    pub usage: crate::types::Usage,
+    /// `None` once any request's price was unknown.
+    pub cost_usd: Option<f64>,
+}
+
+impl UsageTotals {
+    /// Fraction of input tokens served from cache, when any
+    /// input was recorded. `None` = no data, never 0-as-measured.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        if self.usage.input_tokens == 0 {
+            None
+        } else {
+            Some(
+                self.usage.cache_read_tokens as f64
+                    / self.usage.input_tokens as f64,
+            )
+        }
+    }
+}
+
+/// Sum the `Usage` events in a session file. Missing file or no
+/// usage events = zero totals (older sessions predate recording).
+pub fn usage_totals(path: &Path) -> UsageTotals {
+    let mut totals = UsageTotals {
+        cost_usd: Some(0.0),
+        ..Default::default()
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return totals;
+    };
+    for line in text.lines() {
+        if let Ok(SessionEvent::Usage { usage, cost_usd, .. }) =
+            serde_json::from_str::<SessionEvent>(line)
+        {
+            totals.requests += 1;
+            totals.usage.add(&usage);
+            totals.cost_usd = match (totals.cost_usd, cost_usd) {
+                (Some(acc), Some(c)) => Some(acc + c),
+                _ => None,
+            };
+        }
+    }
+    totals
 }
 
 pub struct SessionWriter {
@@ -143,6 +208,9 @@ pub struct SessionEntry {
     /// One-line snippet of the first user message, if the file
     /// has one in its readable prefix.
     pub first_user_snippet: Option<String>,
+    /// Recorded model usage in this session (zero for sessions
+    /// written before usage events existed).
+    pub usage: UsageTotals,
 }
 
 /// Scan one session file for the list: the message count a
@@ -151,10 +219,11 @@ pub struct SessionEntry {
 /// unreadable or unparseable non-empty line marks the file
 /// corrupt: the count becomes unknown, but a snippet found
 /// before the damage is kept.
-fn scan_session(path: &Path) -> (Option<usize>, Option<String>) {
+fn scan_session(path: &Path) -> (Option<usize>, Option<String>, UsageTotals) {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return (None, None);
+        return (None, None, UsageTotals::default());
     };
+    let usage = usage_totals(path);
     let mut count = 0usize;
     let mut snippet: Option<String> = None;
     for line in text.lines() {
@@ -176,10 +245,10 @@ fn scan_session(path: &Path) -> (Option<usize>, Option<String>) {
                 count = count.min(keep_messages);
             }
             Ok(_) => {}
-            Err(_) => return (None, snippet),
+            Err(_) => return (None, snippet, usage),
         }
     }
-    (Some(count), snippet)
+    (Some(count), snippet, usage)
 }
 
 /// List the sessions in `dir`, newest first (ties broken by
@@ -200,12 +269,13 @@ pub fn list_sessions_in(dir: &Path) -> Vec<SessionEntry> {
             let modified = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            let (message_count, first_user_snippet) = scan_session(&path);
+            let (message_count, first_user_snippet, usage) = scan_session(&path);
             SessionEntry {
                 path,
                 modified,
                 message_count,
                 first_user_snippet,
+                usage,
             }
         })
         .collect();
@@ -387,6 +457,59 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn usage_events_roundtrip_and_aggregate_with_cache() {
+        let dir = fixture_dir("usage");
+        let path = write_fixture(
+            &dir,
+            "u.jsonl",
+            &[
+                msg(Message::user_text("task")),
+                SessionEvent::Usage {
+                    provider: "anthropic".into(),
+                    model: "claude-sonnet-4-5".into(),
+                    canonical_model: "claude-sonnet-4-5".into(),
+                    usage: crate::types::Usage {
+                        input_tokens: 1000,
+                        output_tokens: 200,
+                        cache_read_tokens: 800,
+                        cache_write_tokens: 100,
+                    },
+                    cost_usd: Some(0.01),
+                    latency_ms: 120.0,
+                    kind: "executor".into(),
+                },
+                SessionEvent::Usage {
+                    provider: "anthropic".into(),
+                    model: "claude-sonnet-4-5".into(),
+                    canonical_model: "claude-sonnet-4-5".into(),
+                    usage: crate::types::Usage {
+                        input_tokens: 500,
+                        output_tokens: 100,
+                        cache_read_tokens: 400,
+                        cache_write_tokens: 0,
+                    },
+                    cost_usd: None,
+                    latency_ms: 90.0,
+                    kind: "critic".into(),
+                },
+            ],
+            1_000,
+        );
+        let totals = usage_totals(&path);
+        assert_eq!(totals.requests, 2);
+        assert_eq!(totals.usage.input_tokens, 1500);
+        assert_eq!(totals.usage.cache_read_tokens, 1200);
+        assert_eq!(totals.cache_hit_rate(), Some(0.8));
+        // One unknown price poisons the total — never $0-as-free.
+        assert_eq!(totals.cost_usd, None);
+        // Usage events do not disturb message replay or listing.
+        assert_eq!(load_messages(&path).unwrap().len(), 1);
+        let entries = list_sessions_in(&dir);
+        assert_eq!(entries[0].usage.requests, 2);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn msg(message: Message) -> SessionEvent {

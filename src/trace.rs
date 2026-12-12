@@ -44,6 +44,18 @@ pub struct Span {
 /// "unknown", never "free" (the span's numeric `cost_usd` field
 /// keeps the export format's 0.0-for-unknown convention).
 pub fn request_meta(provider: &str, model: &str, cost_usd: Option<f64>) -> Value {
+    request_meta_usage(provider, model, cost_usd, None)
+}
+
+/// `request_meta` plus the request's token usage, cached tokens
+/// included — cache behaviour is invisible in tokens_in/out
+/// alone, and it is where the money difference lives.
+pub fn request_meta_usage(
+    provider: &str,
+    model: &str,
+    cost_usd: Option<f64>,
+    usage: Option<&crate::types::Usage>,
+) -> Value {
     let window = crate::spec::model_caps(provider, model).and_then(|c| c.context_window);
     serde_json::json!({
         "provider": provider,
@@ -52,6 +64,8 @@ pub fn request_meta(provider: &str, model: &str, cost_usd: Option<f64>) -> Value
         "context_window_size": window,
         "cost_usd": cost_usd,
         "cost_unknown": cost_usd.is_none(),
+        "cache_read_tokens": usage.map(|u| u.cache_read_tokens),
+        "cache_write_tokens": usage.map(|u| u.cache_write_tokens),
     })
 }
 

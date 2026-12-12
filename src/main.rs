@@ -9832,13 +9832,27 @@ fn cmd_sessions_list() -> Result<i32> {
                         "(no user message)".to_string()
                     }
                 });
+            let usage = if e.usage.requests > 0 {
+                let cache = e
+                    .usage
+                    .cache_hit_rate()
+                    .map(|r| format!(", {:.0}% cache", r * 100.0))
+                    .unwrap_or_default();
+                format!(
+                    "  [{} tok in / {} out{}]",
+                    e.usage.usage.input_tokens, e.usage.usage.output_tokens, cache
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "{}  {}  {} msgs  {}  {}",
+                "{}  {}  {} msgs  {}  {}{}",
                 i + 1,
                 when(e),
                 count,
                 ui::truncate(&snippet, 60),
-                file_name(e)
+                file_name(e),
+                usage
             );
         }
     }

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.13 — 2026-12-11
+
+Session usage events: a session file now records what each
+model request cost, cached tokens included.
+
+- **`SessionEvent::Usage`** (`src/session.rs`, written by the
+  agent loop for executor and critic requests): provider,
+  model, canonical model, full usage (input/output/cache-read/
+  cache-write), cost (`None` = price unknown, never $0-as-free)
+  and latency. Older sessions without usage events read as
+  zero recorded usage; message replay is unchanged.
+- **Aggregation**: `usage_totals()` sums a session with a
+  cache-hit rate (`None` when no input was recorded);
+  `oah sessions` shows tokens in/out and cache percentage per
+  session.
+- **Trace spans** carry `cache_read_tokens`/`cache_write_tokens`
+  in request meta, so cache behaviour is visible in exports
+  too, not only in the ledger.
+
 ## 0.7.12 — 2026-12-11
 
 Hybrid local recall: memory search is no longer exact-token

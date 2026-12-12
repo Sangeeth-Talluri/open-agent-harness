@@ -1164,11 +1164,23 @@ impl Agent {
             llm_span.tokens_out = resp.usage.output_tokens;
             llm_span.cost_usd = resp.cost_usd.unwrap_or(0.0);
             llm_span.latency_ms = latency;
-            llm_span.meta = crate::trace::request_meta(
+            llm_span.meta = crate::trace::request_meta_usage(
                 active_provider.id(),
                 &active_model,
                 resp.cost_usd,
+                Some(&resp.usage),
             );
+            if let Some(w) = session.as_deref_mut() {
+                let _ = w.write_event(&SessionEvent::Usage {
+                    provider: active_provider.id().to_string(),
+                    model: active_model.clone(),
+                    canonical_model: crate::spec::canonical_model_name(&active_model),
+                    usage: resp.usage.clone(),
+                    cost_usd: resp.cost_usd,
+                    latency_ms: latency,
+                    kind: "executor".to_string(),
+                });
+            }
             llm_span.outputs = json!({"text": resp.message.text()});
             builder.push(llm_span);
 
@@ -1731,11 +1743,25 @@ impl Agent {
                         span.tokens_in = usage.input_tokens;
                         span.tokens_out = usage.output_tokens;
                         span.cost_usd = cost.unwrap_or(0.0);
-                        span.meta = crate::trace::request_meta(
+                        span.meta = crate::trace::request_meta_usage(
                             critic.provider.id(),
                             &critic.model,
                             cost,
+                            Some(&usage),
                         );
+                        if let Some(w) = session.as_deref_mut() {
+                            let _ = w.write_event(&SessionEvent::Usage {
+                                provider: critic.provider.id().to_string(),
+                                model: critic.model.clone(),
+                                canonical_model: crate::spec::canonical_model_name(
+                                    &critic.model,
+                                ),
+                                usage: usage.clone(),
+                                cost_usd: cost,
+                                latency_ms: 0.0,
+                                kind: "critic".to_string(),
+                            });
+                        }
                         span.outputs = json!(review);
                         builder.push(span);
                         let blocked_verdict =
