@@ -76,9 +76,21 @@ fn run_oah(home: &Path, cwd: &Path, args: &[&str]) -> Output {
 // unknown values are hard errors (fail-closed), never silent.
 
 #[test]
-fn config_defaults_are_standard_all_tools_no_scratchpad() {
+fn config_defaults_are_tier_aware_auto() {
     let cfg = Config::default();
-    assert_eq!(cfg.prompt_profile().unwrap(), PromptProfile::Standard);
+    // Auto: frontier models lean, everything else standard.
+    assert_eq!(
+        cfg.prompt_profile_for("anthropic", "claude-opus-4-5").unwrap(),
+        PromptProfile::Lean
+    );
+    assert_eq!(
+        cfg.prompt_profile_for("anthropic", "claude-haiku-4-5").unwrap(),
+        PromptProfile::Standard
+    );
+    assert_eq!(
+        cfg.prompt_profile_for("custom", "unknown-model").unwrap(),
+        PromptProfile::Standard
+    );
     assert!(!cfg.bash_only().unwrap());
     assert!(!cfg.scratchpad_enabled());
     assert!(!cfg.self_manage_enabled());
@@ -98,7 +110,7 @@ fn config_resolves_lean_and_bash_only() {
         tool_index: Some(true),
         self_manage: Some(true),
     });
-    assert_eq!(cfg.prompt_profile().unwrap(), PromptProfile::Lean);
+    assert_eq!(cfg.prompt_profile_for("anthropic", "claude-haiku-4-5").unwrap(), PromptProfile::Lean);
     assert!(cfg.bash_only().unwrap());
     assert!(cfg.scratchpad_enabled());
     assert!(cfg.tool_index_enabled());
@@ -112,7 +124,7 @@ fn config_unknown_values_are_hard_errors() {
         profile: Some("tiny".to_string()),
     });
     assert!(
-        cfg.prompt_profile().is_err(),
+        cfg.prompt_profile_setting().is_err(),
         "unknown profile must fail closed"
     );
     cfg.prompt = None;

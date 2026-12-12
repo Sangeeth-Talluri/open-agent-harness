@@ -595,8 +595,13 @@ struct RunArgs {
     /// (skills listing, project instructions, lessons) with one
     /// short descriptive prompt (~200 words). Same as
     /// `[prompt] profile = "lean"` in oah.toml. (run/chat)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "standard")]
     lean: bool,
+    /// Standard prompt profile, overriding the tier-aware auto
+    /// default (frontier models otherwise get the lean surface).
+    /// Same as `[prompt] profile = "standard"`. (run/chat)
+    #[arg(long)]
+    standard: bool,
     /// Bash-only mode: offer the model the `bash` tool and
     /// nothing else — everything else is done through the shell.
     /// The approval gate, sandbox and write scope stay as
@@ -1490,14 +1495,22 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     // profile resolution is fail-closed — an unknown value in
     // oah.toml stops the run here rather than silently assembling
     // the standard prompt.
-    agent_config.prompt_profile = if args.lean {
-        open_agent_harness::lean::PromptProfile::Lean
+    let profile_setting = if args.lean {
+        open_agent_harness::lean::PromptProfileSetting::Lean
+    } else if args.standard {
+        open_agent_harness::lean::PromptProfileSetting::Standard
     } else {
-        cfg.prompt_profile()?
+        cfg.prompt_profile_setting()?
     };
+    agent_config.prompt_profile = profile_setting.resolve(&provider_id, &model);
     if agent_config.prompt_profile == open_agent_harness::lean::PromptProfile::Lean {
+        let why = if profile_setting == open_agent_harness::lean::PromptProfileSetting::Auto {
+            " (auto: frontier-tier model)"
+        } else {
+            ""
+        };
         eprintln!(
-            "[oah] prompt profile: lean ({} words; spec, scratchpad and plan notes still apply)",
+            "[oah] prompt profile: lean{why} ({} words; spec, scratchpad and plan notes still apply)",
             open_agent_harness::lean::word_count(open_agent_harness::lean::LEAN_PROMPT)
         );
     }
@@ -1517,7 +1530,17 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
     // like the scratchpad. No session file is involved — the
     // meter and the prune tool act on the live conversation —
     // so it resolves straight into the agent config here.
-    agent_config.self_manage_context = cfg.self_manage_enabled() || args.self_manage;
+    // Tier-aware surface: under the auto profile a frontier model
+    // also gets model-managed context by default — it can judge
+    // what is stale. An explicit `[context] self_manage = false`
+    // (or an explicit standard/lean profile) keeps the old
+    // opt-in behaviour exactly.
+    let tier_lean = profile_setting == open_agent_harness::lean::PromptProfileSetting::Auto
+        && agent_config.prompt_profile == open_agent_harness::lean::PromptProfile::Lean;
+    agent_config.self_manage_context = args.self_manage
+        || cfg
+            .self_manage_setting()
+            .unwrap_or(tier_lean);
     if agent_config.self_manage_context {
         eprintln!(
             "[oah] self-managed context: per-step context meter + prune_context tool; threshold compaction stays as the backstop"
@@ -3609,6 +3632,7 @@ async fn cmd_loop(args: LoopArgs) -> Result<i32> {
         no_code_index: false,
         until_done: false,
         lean: false,
+                standard: false,
         bash_only: false,
         scratchpad: false,
         tool_index: false,
@@ -3889,6 +3913,7 @@ fn auto_run_args(args: &AutoArgs) -> RunArgs {
         no_code_index: false,
         until_done: false,
         lean: false,
+                standard: false,
         bash_only: false,
         scratchpad: false,
         tool_index: false,
@@ -5389,6 +5414,7 @@ fn orchestrate_run_args(args: &OrchestrateArgs) -> RunArgs {
         no_code_index: false,
         until_done: false,
         lean: false,
+                standard: false,
         bash_only: false,
         scratchpad: false,
         tool_index: false,
@@ -6962,11 +6988,13 @@ human_only = [
 # worktrees = true   # per-agent git worktree isolation (default on in a git repo)
 
 # Lean runs (docs/LEAN.md): a smaller surface for strong models.
-# All opt-in; the defaults are the long-standing behaviour.
 # [prompt]
-# profile = "lean"      # "standard" (default) | "lean" — one
-#                       # ~200-word descriptive prompt instead of
-#                       # the assembled one; --lean does the same
+# profile = "auto"      # "auto" (default) | "standard" | "lean"
+#                       # auto is tier-aware: frontier-tier models
+#                       # get the lean ~200-word prompt (and
+#                       # model-managed context), every other or
+#                       # unknown model the assembled standard one.
+#                       # --lean / --standard override per run.
 # [tools]
 # mode = "bash-only"    # "all" (default) | "bash-only" — the
 #                       # shell is the only tool offered; the
@@ -9804,6 +9832,7 @@ async fn cmd_sessions(action: Option<SessionsAction>) -> Result<i32> {
                 no_code_index: false,
                 until_done: false,
                 lean: false,
+                standard: false,
                 bash_only: false,
                 scratchpad: false,
                 tool_index: false,
@@ -10353,6 +10382,7 @@ async fn cmd_diagnose(
         no_code_index: false,
         until_done: false,
         lean: false,
+                standard: false,
         bash_only: false,
         scratchpad: false,
         tool_index: false,
@@ -10768,6 +10798,7 @@ async fn cmd_verify(
             no_code_index: false,
             until_done: false,
             lean: false,
+                standard: false,
             bash_only: false,
             scratchpad: false,
             tool_index: false,

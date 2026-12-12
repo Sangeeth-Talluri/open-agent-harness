@@ -46,8 +46,8 @@ pub struct Config {
     pub orchestrator: Option<OrchestratorSection>,
     pub verify: Option<VerifySection>,
     pub compaction: Option<CompactionSection>,
-    /// Prompt profile (`[prompt]`): `"standard"` (default) or
-    /// `"lean"` — see `lean.rs`.
+    /// Prompt profile (`[prompt]`): `"auto"` (default,
+    /// tier-aware), `"standard"` or `"lean"` — see `lean.rs`.
     pub prompt: Option<PromptSection>,
     /// Tool surface (`[tools]`): `"all"` (default) or
     /// `"bash-only"` — see `lean.rs`.
@@ -288,7 +288,7 @@ impl SandboxSection {
 ///
 /// ```toml
 /// [prompt]
-/// profile = "lean"   # "standard" (default) | "lean"
+/// profile = "auto"   # "auto" (default, tier-aware) | "standard" | "lean"
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PromptSection {
@@ -333,19 +333,30 @@ impl Config {
     /// compaction mode: an unknown value is a startup error, never
     /// a silent standard run — a user who asked for the lean
     /// prompt must learn they mistyped it.
-    pub fn prompt_profile(&self) -> Result<crate::lean::PromptProfile> {
+    pub fn prompt_profile_setting(&self) -> Result<crate::lean::PromptProfileSetting> {
         let raw = self
             .prompt
             .as_ref()
             .and_then(|p| p.profile.as_deref())
             .map(|m| m.trim().to_ascii_lowercase());
         match raw.as_deref() {
-            None | Some("standard") => Ok(crate::lean::PromptProfile::Standard),
-            Some("lean") => Ok(crate::lean::PromptProfile::Lean),
+            None | Some("auto") => Ok(crate::lean::PromptProfileSetting::Auto),
+            Some("standard") => Ok(crate::lean::PromptProfileSetting::Standard),
+            Some("lean") => Ok(crate::lean::PromptProfileSetting::Lean),
             Some(other) => Err(anyhow::anyhow!(
-                "[prompt] profile '{other}' is not supported — use \"standard\" (default) or \"lean\""
+                "[prompt] profile '{other}' is not supported — use \"auto\" (default, tier-aware), \"standard\" or \"lean\""
             )),
         }
+    }
+
+    /// The prompt profile for a concrete provider/model: the
+    /// configured setting resolved against the catalogue tier.
+    pub fn prompt_profile_for(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<crate::lean::PromptProfile> {
+        Ok(self.prompt_profile_setting()?.resolve(provider, model))
     }
 
     /// Whether `[tools] mode = "bash-only"` is in force, resolved
@@ -388,10 +399,15 @@ impl Config {
     /// model-managed context — the per-step meter plus the
     /// `prune_context` tool (see `selfcontext.rs`).
     pub fn self_manage_enabled(&self) -> bool {
-        self.context
-            .as_ref()
-            .and_then(|c| c.self_manage)
-            .unwrap_or(false)
+        self.self_manage_setting().unwrap_or(false)
+    }
+
+    /// The explicit `[context] self_manage` value, if set. `None`
+    /// lets tier-aware defaults decide (frontier models under the
+    /// auto prompt profile get model-managed context); an explicit
+    /// `false` always wins over that default.
+    pub fn self_manage_setting(&self) -> Option<bool> {
+        self.context.as_ref().and_then(|c| c.self_manage)
     }
 
     /// The raw `[context] tool_index` value, for callers whose

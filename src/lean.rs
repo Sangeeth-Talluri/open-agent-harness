@@ -22,6 +22,45 @@
 
 use serde::{Deserialize, Serialize};
 
+/// How the prompt profile is chosen: explicitly, or by the
+/// catalogue capability tier of the run's model (`auto`, the
+/// default). Frontier-tier models get the lean surface — the
+/// scaffolding that helps a weaker model reliably is overhead a
+/// frontier model works around — while every other tier, and any
+/// model the catalogue cannot tier, keeps the standard assembled
+/// surface. Unknown never means lean: absence of tier data is not
+/// evidence of strength.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptProfileSetting {
+    Standard,
+    Lean,
+    #[default]
+    Auto,
+}
+
+impl PromptProfileSetting {
+    /// Resolve against a concrete provider/model pair.
+    pub fn resolve(self, provider: &str, model: &str) -> PromptProfile {
+        match self {
+            PromptProfileSetting::Standard => PromptProfile::Standard,
+            PromptProfileSetting::Lean => PromptProfile::Lean,
+            PromptProfileSetting::Auto => {
+                match crate::spec::model_caps(provider, model).map(|c| c.tier) {
+                    Some(crate::spec::CapabilityTier::Frontier) => PromptProfile::Lean,
+                    _ => PromptProfile::Standard,
+                }
+            }
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PromptProfileSetting::Standard => "standard",
+            PromptProfileSetting::Lean => "lean",
+            PromptProfileSetting::Auto => "auto",
+        }
+    }
+}
+
 /// Which system-prompt assembly a run uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,6 +149,22 @@ mod tests {
         // model can plan inside them.
         assert!(lower.contains("budgets"), "{LEAN_PROMPT}");
         assert!(lower.contains("approval gate"), "{LEAN_PROMPT}");
+    }
+
+    #[test]
+    fn auto_profile_is_tier_aware_and_unknown_stays_standard() {
+        use PromptProfile::*;
+        let auto = PromptProfileSetting::Auto;
+        assert_eq!(auto.resolve("anthropic", "claude-opus-4-5"), Lean);
+        assert_eq!(auto.resolve("openai", "gpt-5"), Lean);
+        assert_eq!(auto.resolve("anthropic", "claude-sonnet-4-5"), Standard);
+        assert_eq!(auto.resolve("anthropic", "claude-haiku-4-5"), Standard);
+        assert_eq!(auto.resolve("groq", "openai/gpt-oss-120b"), Standard);
+        assert_eq!(auto.resolve("custom", "mystery-model"), Standard);
+        // Explicit settings always win over the tier.
+        assert_eq!(PromptProfileSetting::Standard.resolve("anthropic", "claude-opus-4-5"), Standard);
+        assert_eq!(PromptProfileSetting::Lean.resolve("anthropic", "claude-haiku-4-5"), Lean);
+        assert_eq!(PromptProfileSetting::default(), PromptProfileSetting::Auto);
     }
 
     #[test]

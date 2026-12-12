@@ -8,9 +8,18 @@ code-index tools, subagent/team tools and whatever MCP servers
 brought. That assembly earns its keep with most models.
 
 A frontier model often does better with less decided for it.
-Four opt-in features shrink the surface — independently, and
-composably. All are off by default; with none of them set,
-behaviour is exactly what it was. The code lives in
+Four features shrink the surface — independently, and
+composably. The prompt profile is tier-aware by default
+(`auto`): a frontier-tier model gets the lean surface below,
+every other tier — and any model the catalogue cannot tier —
+keeps the standard assembled surface, because scaffolding that
+is overhead for a frontier model is what makes a weaker one
+reliable, and unknown is not evidence of strength. Explicit
+`standard`/`lean` settings and the `--standard`/`--lean` flags
+always win. Bash-only and the scratchpad stay opt-in; under
+`auto`, a frontier model also gets model-managed context
+unless `[context] self_manage = false` says otherwise. The
+code lives in
 `src/lean.rs` (profile + prompt), `src/scratchpad.rs` (the
 scratchpad), `src/selfcontext.rs` (model-managed context) and
 the wiring in `src/agent.rs` / `src/main.rs`.
@@ -19,7 +28,8 @@ the wiring in `src/agent.rs` / `src/main.rs`.
 
 ```toml
 [prompt]
-profile = "lean"     # or: oah run --lean "…"
+profile = "auto"     # default; "lean"/"standard" force it,
+                     # or: oah run --lean / --standard "…"
 ```
 
 The assembled prompt is replaced by one short descriptive
@@ -184,7 +194,7 @@ harm, and the output must be re-fetched).
 
 ## Choosing
 
-None of this is a default because it is a trade: the standard
+The tier-aware default encodes that trade: the standard
 surface spends tokens to make weaker models reliable; the lean
 surface saves them and leans on the model's own judgement. If a
 run's model keeps ignoring its tools' affordances, wandering

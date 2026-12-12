@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.9 — 2026-12-11
+
+Tier-aware surface defaults: the prompt profile now resolves by
+the catalogue capability tier of the run's model instead of
+waiting for an opt-in most frontier runs never set.
+
+- **`[prompt] profile = "auto"` is the default**
+  (`src/lean.rs`, `src/config.rs`): frontier-tier models get
+  the lean prompt surface; strong/standard/fast tiers and any
+  model the catalogue cannot tier keep the standard assembled
+  surface — unknown is not evidence of strength. Explicit
+  `"standard"`/`"lean"` settings and the `--lean`/`--standard`
+  flags always win; unknown values still fail closed.
+- **Model-managed context follows the same default**: under
+  `auto`, a frontier model gets the context meter +
+  `prune_context` tool unless `[context] self_manage = false`
+  is set explicitly. Bash-only and the scratchpad stay opt-in.
+- Guardrails untouched: gate, sandbox, write scopes, budgets
+  and compaction bind exactly as before on either surface.
+
 ## 0.7.8 — 2026-12-11
 
 Typed memory: the store now separates what happened from what was
