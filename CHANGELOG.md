@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.14 — 2026-12-11
+
+Planner-context cost fix for `oah auto`, measured first: the
+Dec 2026 dogfood spent most of its tokens planning — reads
+re-sent every step, workers re-exploring what the planner had
+already read.
+
+- **Measured**: planner/replanner spend is counted separately
+  in the auto state (`planner_tokens`, `planner_cost`), so the
+  planning share of a run is a number, not an anecdote.
+- **Planner digest**: the planner's findings prose (plan JSON
+  stripped, capped at 6,000 chars) is stored in state and
+  passed to every worker prompt with an explicit
+  do-not-re-explore instruction; the planner prompt now asks
+  for a findings section written for the workers.
+- **Planner context controls**: plan-phase agents get the
+  context meter + `prune_context` tool and compact at 50%
+  instead of 80%, so exploration output is dropped once
+  distilled instead of riding at full price.
+- Honest limit: the saving is structural (workers start from
+  the digest; planner context is prunable/compacted earlier)
+  and now measurable per run — a live before/after token
+  comparison still needs a quota-window dogfood run.
+
 ## 0.7.13 — 2026-12-11
 
 Session usage events: a session file now records what each

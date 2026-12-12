@@ -489,6 +489,19 @@ pub struct AutoState {
     /// [`classify_harness_issue`].
     #[serde(default)]
     pub harness_issues: Vec<HarnessIssue>,
+    /// What the planner learned exploring, distilled for workers
+    /// (fenced plan JSON stripped, capped). Workers receive this
+    /// instead of re-exploring the same files the planner read —
+    /// re-exploration was the measured waste in the Dec 2026
+    /// dogfood (planning took most of the run's tokens).
+    #[serde(default)]
+    pub planner_digest: Option<String>,
+    /// Tokens spent by planner/replanner agents alone, so the
+    /// planning share of a run is measured, not guessed.
+    #[serde(default)]
+    pub planner_tokens: u64,
+    #[serde(default)]
+    pub planner_cost: Option<f64>,
 }
 
 impl AutoState {
@@ -508,6 +521,9 @@ impl AutoState {
             verifications: Vec::new(),
             assumptions: Vec::new(),
             harness_issues: Vec::new(),
+            planner_digest: None,
+            planner_tokens: 0,
+            planner_cost: Some(0.0),
         }
     }
 
@@ -581,6 +597,18 @@ impl AutoState {
 
     pub fn track_mut(&mut self, name: &str) -> Option<&mut TrackState> {
         self.tracks.iter_mut().find(|t| t.name == name)
+    }
+
+    /// Record planner spend both in the run total and in the
+    /// planner-only counters (the planning share is a measured
+    /// number in the state file, not an anecdote).
+    pub fn record_planner_spend(&mut self, usage: &Usage, cost_usd: Option<f64>) {
+        self.planner_tokens += usage.total();
+        self.planner_cost = match (self.planner_cost, cost_usd) {
+            (Some(acc), Some(c)) => Some(acc + c),
+            _ => None,
+        };
+        self.record_spend(usage, cost_usd);
     }
 
     pub fn record_spend(&mut self, usage: &Usage, cost_usd: Option<f64>) {
@@ -828,6 +856,37 @@ impl AutoState {
 
 fn cap_output(text: &str) -> String {
     crate::looping::tail(text, LAST_OUTPUT_CAP)
+}
+
+/// Distill a planner reply into the digest workers receive:
+/// fenced blocks (the plan JSON, assumptions JSON) stripped —
+/// workers get those structured — prose kept, capped so the
+/// digest itself cannot become the context problem it solves.
+pub fn extract_planner_digest(text: &str, cap_chars: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= cap_chars {
+        return Some(trimmed.to_string());
+    }
+    let cut: String = trimmed.chars().take(cap_chars).collect();
+    Some(format!(
+        "{}\n[planner digest truncated at {cap_chars} chars]",
+        cut.trim_end()
+    ))
 }
 
 /// The synthesized fix-up track used when a replan produces no
@@ -1126,6 +1185,28 @@ mod tests {
             blocked_by: blocked_by.iter().map(|s| s.to_string()).collect(),
             human_only: false,
         }
+    }
+
+    #[test]
+    fn planner_digest_strips_plan_json_and_caps() {
+        let text = "Findings: auth lives in src/auth.rs.\n\n```json\n{\"tracks\": []}\n```\nWorkers should reuse the session helper.";
+        let digest = extract_planner_digest(text, 6000).unwrap();
+        assert!(digest.contains("src/auth.rs"), "{digest}");
+        assert!(!digest.contains("tracks"), "{digest}");
+        assert!(digest.contains("session helper"), "{digest}");
+        let long = "x".repeat(10_000);
+        let capped = extract_planner_digest(&long, 100).unwrap();
+        assert!(capped.contains("truncated at 100"), "{capped}");
+        assert!(extract_planner_digest("```json\n{}\n```", 100).is_none());
+        // Planner spend is measured separately from the run total.
+        let mut s = AutoState::new("t");
+        s.record_planner_spend(
+            &Usage { input_tokens: 900, output_tokens: 100, cache_read_tokens: 0, cache_write_tokens: 0 },
+            Some(0.02),
+        );
+        assert_eq!(s.planner_tokens, 1000);
+        assert_eq!(s.spent_tokens, 1000);
+        assert_eq!(s.planner_cost, Some(0.02));
     }
 
     fn plan(tracks: Vec<Track>) -> SwarmPlan {

@@ -3982,6 +3982,11 @@ fn auto_worker_prompt(
         "You are a worker agent implementing one track of a larger task. An autonomous harness is driving the whole task: it will keep spawning workers until the task is verified complete, so finish your track fully and report honestly — do not declare the overall task done, that judgement belongs to the verifier.\n\nOVERALL TASK:\n{}\n\nYOUR TRACK: {}\n{}\nOwned files: {}\nDone criteria: {}\n\nImplement only your track. When finished, summarize what you did and how the done criteria are met.",
         state.task, track.name, track.task, owned, track.done_criteria
     );
+    if let Some(digest) = &state.planner_digest {
+        prompt.push_str(&format!(
+            "\n\nPLANNER FINDINGS (already explored — trust this and search_outputs before re-reading files; re-exploring what the planner read is wasted budget):\n{digest}"
+        ));
+    }
     prompt.push_str(&format!("\n\n{}", caps.model_note()));
     if let Some(ts) = state.track(&track.name) {
         if ts.attempts > 0 {
@@ -4613,7 +4618,7 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
             roles.planner.model.clone(),
         );
         let plan_prompt = format!(
-            "Plan this task for an autonomous run.\n\nTASK:\n{}\n\nThe harness will execute your plan with parallel worker subagents, retry failures with changed approaches, and verify the result against evidence — no human will answer questions mid-run, so decide ordinary questions yourself and record them as assumptions.\n\nEnd your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\", \"blocked_by\": [\"names of tracks that must finish first\"], \"human_only\": false}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers. Only declare blocked_by for true dependencies; a track that is itself a human-only procedure (a credential step, a physical action, an approval only a person can give) gets \"human_only\": true. Also end your reply with a fenced ```json block of the form {{\"assumptions\": [\"what you assumed rather than verified\"]}} — do NOT return open questions; an unanswered question stalls the run, an assumption can be corrected later.\n\n{}",
+            "Plan this task for an autonomous run.\n\nTASK:\n{}\n\nThe harness will execute your plan with parallel worker subagents, retry failures with changed approaches, and verify the result against evidence — no human will answer questions mid-run, so decide ordinary questions yourself and record them as assumptions.\n\nBegin your reply with a short FINDINGS section: the key files, facts and gotchas you discovered while exploring. It is passed verbatim to every worker so they do not re-explore what you already read — write it for them, not as a diary.\n\nEnd your reply with a swarm plan as a fenced ```json block of the form {{\"tracks\": [{{\"name\": \"...\", \"task\": \"...\", \"owned_files\": [\"...\"], \"done_criteria\": \"...\", \"blocked_by\": [\"names of tracks that must finish first\"], \"human_only\": false}}], \"verifiers\": N}} with roughly one verifier per 2-4 workers. Only declare blocked_by for true dependencies; a track that is itself a human-only procedure (a credential step, a physical action, an approval only a person can give) gets \"human_only\": true. Also end your reply with a fenced ```json block of the form {{\"assumptions\": [\"what you assumed rather than verified\"]}} — do NOT return open questions; an unanswered question stalls the run, an assumption can be corrected later.\n\n{}",
             state.task,
             caps.model_note()
         );
@@ -4628,7 +4633,7 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
                 )
                 .await?;
             budget.record(&out.usage, out.cost_usd);
-            state.record_spend(&out.usage, out.cost_usd);
+            state.record_planner_spend(&out.usage, out.cost_usd);
             let mut span = Span::new("agent", "auto/plan");
             span.tokens_in = out.trace.spans.iter().map(|s| s.tokens_in).sum();
             span.tokens_out = out.trace.spans.iter().map(|s| s.tokens_out).sum();
@@ -4662,6 +4667,8 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
                 &budget,
             );
         };
+        state.planner_digest =
+            open_agent_harness::autonomous::extract_planner_digest(&plan_outcome.final_text, 6000);
         let notes = open_agent_harness::orchestrator::extract_plan_notes(&plan_outcome.final_text);
         state.assumptions = notes.assumptions.clone();
         if !notes.open_questions.is_empty() {
@@ -5235,7 +5242,7 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
         {
             Ok(out) => {
                 budget.record(&out.usage, out.cost_usd);
-                state.record_spend(&out.usage, out.cost_usd);
+                state.record_planner_spend(&out.usage, out.cost_usd);
                 let mut span = Span::new("agent", "auto/replan");
                 span.tokens_in = out.trace.spans.iter().map(|s| s.tokens_in).sum();
                 span.tokens_out = out.trace.spans.iter().map(|s| s.tokens_out).sum();
@@ -5490,6 +5497,15 @@ fn phase_agent(
     // into it and may search it — the search tool is read-only
     // (it reads the session's own store), so it joins every
     // phase's list here rather than in the shared phase policy.
+    if phase == Phase::Plan {
+        // Planning is read-heavy: every file read is re-sent on
+        // each following step. Give the planner the context meter
+        // + prune tool and compact earlier, so exploration output
+        // is dropped once distilled instead of riding at full
+        // price for the whole plan.
+        cfg.self_manage_context = true;
+        cfg.compact_threshold = cfg.compact_threshold.min(0.5);
+    }
     cfg.tool_index = setup.tool_index_path.clone();
     if cfg.tool_index.is_some() {
         if let Some(list) = &mut cfg.tool_allowlist {
