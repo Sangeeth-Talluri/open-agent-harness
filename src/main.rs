@@ -21,7 +21,7 @@ use open_agent_harness::humanwait::{
 };
 use open_agent_harness::session::SessionEvent;
 use open_agent_harness::lessons::LessonStore;
-use open_agent_harness::memory::{MemoryRecord, MemoryStore, RememberTool};
+use open_agent_harness::memory::{MemoryKind, MemoryRecord, MemoryStore, RememberTool};
 use open_agent_harness::orchestrator::{
     can_advance, BuildContract, Checkpoint, Phase, PhaseEvidence, ToolPolicy,
     ALL_TOOLS, DEMO_SCRIPT_JSON,
@@ -398,13 +398,23 @@ enum MapAction {
 /// Subcommands for `oah memory`.
 #[derive(Subcommand)]
 enum MemoryAction {
-    /// Search memories: `oah memory search <query> [--limit N]`.
+    /// Search memories: `oah memory search <query> [--limit N] [--kind decision]`.
     Search {
         /// Query text (task description, file path, or failure signature).
         query: String,
         /// Max memories to show (default 5).
         #[arg(long, default_value_t = 5)]
         limit: usize,
+        /// Only this kind: episodic, fact, decision, constraint,
+        /// intention, procedure.
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// List active memories of one kind (default constraint):
+    /// `oah memory list [--kind intention]`.
+    List {
+        #[arg(long, default_value = "constraint")]
+        kind: String,
     },
 }
 
@@ -9066,17 +9076,46 @@ fn cmd_skills_lint() -> Result<i32> {
 
 fn cmd_memory(action: MemoryAction) -> Result<i32> {
     match action {
-        MemoryAction::Search { query, limit } => {
+        MemoryAction::List { kind } => {
+            let Some(kind) = MemoryKind::parse(&kind) else {
+                println!("unknown kind '{kind}' (episodic, fact, decision, constraint, intention, procedure)");
+                return Ok(2);
+            };
             let store = MemoryStore::open()?;
-            let hits = store.search(&query, limit);
+            let rows = store.active_of_kind(kind);
+            if rows.is_empty() {
+                println!("no active {} memories", kind.as_str());
+                return Ok(0);
+            }
+            for r in rows {
+                println!("[{}] {} ({})", r.kind.as_str(), r.summary, r.id);
+            }
+            Ok(0)
+        }
+        MemoryAction::Search { query, limit, kind } => {
+            let store = MemoryStore::open()?;
+            let hits = match &kind {
+                Some(k) => match MemoryKind::parse(k) {
+                    Some(parsed) => store.search_kind(&query, parsed, limit),
+                    None => {
+                        println!("unknown kind '{k}' (episodic, fact, decision, constraint, intention, procedure)");
+                        return Ok(2);
+                    }
+                },
+                None => store.search(&query, limit),
+            };
             if hits.is_empty() {
                 println!("no memories match '{query}'");
                 return Ok(0);
             }
             for h in hits {
                 println!(
-                    "[{:.2}] {} (run {}, verdict {:?})",
-                    h.score, h.record.summary, h.record.source_run, h.record.verdict
+                    "[{} · {:.2}] {} (run {}, verdict {:?})",
+                    h.record.kind.as_str(),
+                    h.score,
+                    h.record.summary,
+                    h.record.source_run,
+                    h.record.verdict
                 );
                 if !h.record.files.is_empty() {
                     println!("  files: {}", h.record.files.join(", "));

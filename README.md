@@ -345,6 +345,8 @@ oah run --eval "Find the TODO comments in src/"
 
 # Memory + knowledge graph (Agent Graph paper schema)
 oah memory search "cargo test failure"
+oah memory search "auth" --kind decision
+oah memory list --kind constraint
 oah graph file src/verify.rs
 oah graph check                   # the paper's three invariants
 
@@ -497,12 +499,17 @@ each credential comes from (never the secret).
 - **Auto-evals** — `oah run --eval` grades the run's own trace with
   `oae replay` and exits 2 when the eval fails. When OpenAgentEval is
   not installed the verdict is an honest skip, never a fake grade.
-- **Memory + knowledge graph** — token-overlap recall before planning
-  (failures rank first) and a JSONL knowledge graph in the Agent Graph
-  paper's schema. Every run records its trace and appends a memory;
+- **Memory + knowledge graph** — typed long-term memory (episodic,
+  fact, decision, constraint, intention, procedure) with token-overlap
+  recall before planning (failures rank first) and a JSONL knowledge
+  graph in the Agent Graph paper's schema. Active constraints and
+  intentions coming due are standing context in every run, whether
+  or not they match the task; secret-shaped text is redacted at
+  write time. Every run records its trace and appends a memory;
   `oah graph check` verifies the paper's three invariants. A
-  `remember` tool lets an agent store a fact deliberately, as a
-  memory record and a graph node.
+  `remember` tool lets an agent store a typed fact deliberately, as a
+  memory record and a graph node. Local files only — no cloud memory
+  service, no per-hour graph bill.
 - **Discovery + lessons** — MCP servers and skills from other
   tools' configs (Claude, Copilot, Codex, Cursor) are picked up
   automatically at run start and recorded as graph nodes;

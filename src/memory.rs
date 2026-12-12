@@ -1,4 +1,7 @@
-//! Memory store: episodic records of finished runs, persisted as JSONL
+//! Memory store: typed long-term records — episodic run records plus
+//! decisions, constraints, intentions (prospective memory: what a
+//! future run must still do, and by when), procedures and facts —
+//! persisted as JSONL
 //! (one record per line) under the data dir, the same format as
 //! sessions (`src/session.rs`). SQLite is explicitly future work —
 //! see the design doc, `docs/plans/unified-loop-orchestrator.md` §9.
@@ -34,6 +37,47 @@ use std::path::{Path, PathBuf};
 /// This is the paper's **Memory** node type (Definition 1, Table 1):
 /// "Episodic record of a finished run — summary, touch-areas,
 /// keywords".
+/// What kind of memory a record is. Episodic is the original run
+/// record; the typed kinds separate what happened from what was
+/// decided, what must hold, and what is still owed — recall treats
+/// them differently (constraints and due intentions are standing
+/// context, served whether or not they match the task text).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryKind {
+    #[default]
+    Episodic,
+    Fact,
+    Decision,
+    Constraint,
+    Intention,
+    Procedure,
+}
+
+impl MemoryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemoryKind::Episodic => "episodic",
+            MemoryKind::Fact => "fact",
+            MemoryKind::Decision => "decision",
+            MemoryKind::Constraint => "constraint",
+            MemoryKind::Intention => "intention",
+            MemoryKind::Procedure => "procedure",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "episodic" => Some(Self::Episodic),
+            "fact" => Some(Self::Fact),
+            "decision" => Some(Self::Decision),
+            "constraint" => Some(Self::Constraint),
+            "intention" => Some(Self::Intention),
+            "procedure" => Some(Self::Procedure),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MemoryRecord {
     pub id: String,
@@ -65,6 +109,19 @@ pub struct MemoryRecord {
     /// about code cite the commit they were true at).
     #[serde(default)]
     pub commit_ref: Option<String>,
+    /// Memory taxonomy. Records written before kinds existed
+    /// deserialize as episodic — the store never needs migration.
+    #[serde(default)]
+    pub kind: MemoryKind,
+    /// Classification labels (domain, task type, lifecycle — the
+    /// writer's scheme). Searched like the summary.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// For intentions: when the owed thing comes due (epoch
+    /// seconds). Due and overdue intentions join the standing
+    /// brief; an intention is retired by superseding it.
+    #[serde(default)]
+    pub due_at: Option<f64>,
     /// Seconds since the Unix epoch, as in `session.rs` / `trace.rs`.
     pub created_at: f64,
 }
@@ -85,6 +142,9 @@ impl MemoryRecord {
             failure_signature: None,
             supersedes: Vec::new(),
             commit_ref: None,
+            kind: MemoryKind::Episodic,
+            tags: Vec::new(),
+            due_at: None,
             created_at: now_secs(),
         }
     }
@@ -204,6 +264,11 @@ impl MemoryStore {
     /// empty id is replaced with a fresh UUID; a zero `created_at`
     /// is replaced with now.
     pub fn append(&mut self, mut record: MemoryRecord) -> Result<()> {
+        // Memory is recalled into future prompts and shared across
+        // sessions: a credential that lands here leaks repeatedly.
+        // Redact well-known secret shapes at write time, whoever
+        // the writer is.
+        record.summary = redact_secrets(&record.summary);
         if record.id.trim().is_empty() {
             record.id = uuid::Uuid::new_v4().to_string();
         }
@@ -266,6 +331,12 @@ impl MemoryStore {
                     haystack.push(' ');
                     haystack.push_str(sig);
                 }
+                haystack.push(' ');
+                haystack.push_str(rec.kind.as_str());
+                for t in &rec.tags {
+                    haystack.push(' ');
+                    haystack.push_str(t);
+                }
                 let hay = tokenize(&haystack);
                 let overlap = query_tokens.intersection(&hay).count();
                 if overlap == 0 {
@@ -310,6 +381,48 @@ impl MemoryStore {
             .collect()
     }
 
+    /// Search restricted to one kind (e.g. only decisions).
+    pub fn search_kind(&self, query: &str, kind: MemoryKind, limit: usize) -> Vec<ScoredMemory> {
+        self.search(query, usize::MAX)
+            .into_iter()
+            .filter(|h| h.record.kind == kind)
+            .take(limit)
+            .collect()
+    }
+
+    /// Active (non-superseded) records of one kind, newest first.
+    pub fn active_of_kind(&self, kind: MemoryKind) -> Vec<&MemoryRecord> {
+        let superseded = self.superseded_ids();
+        let mut out: Vec<&MemoryRecord> = self
+            .records
+            .iter()
+            .filter(|r| r.kind == kind && !superseded.contains(&r.id))
+            .collect();
+        out.sort_by(|a, b| b.created_at.partial_cmp(&a.created_at).unwrap_or(std::cmp::Ordering::Equal));
+        out
+    }
+
+    /// Standing context for a run, independent of the task text:
+    /// every active constraint, plus intentions due within
+    /// `horizon_days` or already overdue. Constraints are rules a
+    /// run must not violate even when the task never mentions
+    /// them; due intentions are prospective memory — the future
+    /// arriving. Capped so standing context cannot crowd out the
+    /// task itself.
+    pub fn standing_brief(&self, now: f64, horizon_days: f64, cap: usize) -> Vec<&MemoryRecord> {
+        let mut out: Vec<&MemoryRecord> = self.active_of_kind(MemoryKind::Constraint);
+        let horizon = now + horizon_days * 86_400.0;
+        let mut due: Vec<&MemoryRecord> = self
+            .active_of_kind(MemoryKind::Intention)
+            .into_iter()
+            .filter(|r| r.due_at.map(|d| d <= horizon).unwrap_or(false))
+            .collect();
+        due.sort_by(|a, b| a.due_at.partial_cmp(&b.due_at).unwrap_or(std::cmp::Ordering::Equal));
+        out.extend(due);
+        out.truncate(cap);
+        out
+    }
+
     /// Store hygiene findings (the write-history discipline):
     /// a `supersedes` link pointing at a record that does not
     /// exist is a dangling correction — the stale claim it meant
@@ -336,6 +449,31 @@ impl MemoryStore {
 /// sites that hold a store by reference (see INTEGRATION.md).
 pub fn recall_for_task(store: &MemoryStore, task: &str, limit: usize) -> Vec<ScoredMemory> {
     store.recall_for_task(task, limit)
+}
+
+/// Redact well-known credential shapes from text bound for the
+/// memory store: cloud access keys, private-key blocks, bearer
+/// tokens, and common API-key prefixes. Deliberately narrow —
+/// shapes with near-zero false positives, never prose.
+pub fn redact_secrets(text: &str) -> String {
+    use std::sync::OnceLock;
+    static PATTERNS: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            r"AKIA[0-9A-Z]{16}",
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+            r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{16,}",
+            r"\b(?:sk|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9._-]{16,}",
+        ]
+        .iter()
+        .filter_map(|p| regex::Regex::new(p).ok())
+        .collect()
+    });
+    let mut out = text.to_string();
+    for re in patterns {
+        out = re.replace_all(&out, "[redacted-secret]").into_owned();
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -394,12 +532,18 @@ impl RememberTool {
         fact: &str,
         supersedes: &[String],
         commit_ref: Option<&str>,
+        kind: MemoryKind,
+        tags: &[String],
+        due_at: Option<f64>,
     ) -> std::result::Result<MemoryRecord, String> {
         let mut store = MemoryStore::open_at(&self.memory_path)
             .map_err(|e| format!("remember: could not open memory store: {e}"))?;
         let mut record = MemoryRecord::new("remember-tool", "remember-tool", fact);
         record.supersedes = supersedes.to_vec();
         record.commit_ref = commit_ref.map(|s| s.to_string());
+        record.kind = kind;
+        record.tags = tags.to_vec();
+        record.due_at = due_at;
         store
             .append(record.clone())
             .map_err(|e| format!("remember: could not append memory: {e}"))?;
@@ -426,6 +570,9 @@ impl RememberTool {
                         "source": "remember-tool",
                         "supersedes": record.supersedes,
                         "commit_ref": record.commit_ref,
+                        "kind": record.kind.as_str(),
+                        "tags": record.tags,
+                        "due_at": record.due_at,
                     })),
             );
             let _ = graph.add_edge(crate::graph::Edge::new(
@@ -443,13 +590,16 @@ impl crate::tools::Tool for RememberTool {
     fn def(&self) -> crate::types::ToolDef {
         crate::types::ToolDef {
             name: REMEMBER_TOOL_NAME.to_string(),
-            description: "Store one durable fact in long-term memory so future sessions can recall it (e.g. a project convention, a decision and its reason, a standing user preference). Use it sparingly, for facts that will matter again — not for transient run details, and not for an instruction given for the current run only: a one-off task order is a decision for that run, not a standing preference, and storing it as one would steer future runs wrongly.".to_string(),
+            description: "Store one durable fact in long-term memory so future sessions can recall it (e.g. a project convention, a decision and its reason, a standing user preference). Use it sparingly, for facts that will matter again — not for transient run details, and not for an instruction given for the current run only: a one-off task order is a decision for that run, not a standing preference, and storing it as one would steer future runs wrongly. Set kind: decision (chosen, with reason), constraint (a rule future runs must not violate — recalled into every run), intention (something still owed, with due_in_days — resurfaces as it comes due), procedure (a reusable how-to), or fact. Never store credentials; secret-shaped text is redacted at write time.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "fact": {"type": "string", "description": "The fact to remember, as one self-contained statement."},
                     "supersedes": {"type": "array", "items": {"type": "string"}, "description": "Optional: ids of earlier memories this fact corrects or replaces. The old entries are kept as history but stop being recalled — write history, do not edit it."},
-                    "commit": {"type": "string", "description": "Optional: the commit this claim about code is true at."}
+                    "commit": {"type": "string", "description": "Optional: the commit this claim about code is true at."},
+                    "kind": {"type": "string", "enum": ["fact", "decision", "constraint", "intention", "procedure"], "description": "Optional: memory kind (default fact)."},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional: classification labels, e.g. domain or task type."},
+                    "due_in_days": {"type": "number", "description": "For intentions: days from now until it comes due."}
                 },
                 "required": ["fact"]
             }),
@@ -479,10 +629,32 @@ impl crate::tools::Tool for RememberTool {
             })
             .unwrap_or_default();
         let commit = input.get("commit").and_then(|v| v.as_str());
-        match self.store_fact(fact, &supersedes, commit) {
+        let kind = match input.get("kind").and_then(|v| v.as_str()) {
+            None => MemoryKind::Fact,
+            Some(k) => match MemoryKind::parse(k) {
+                Some(parsed) if parsed != MemoryKind::Episodic => parsed,
+                _ => {
+                    return crate::tools::ToolOutput::err(format!(
+                        "remember: unknown kind '{k}' (fact, decision, constraint, intention, procedure)"
+                    ))
+                }
+            },
+        };
+        let tags: Vec<String> = input
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let due_at = input
+            .get("due_in_days")
+            .and_then(|v| v.as_f64())
+            .map(|d| now_secs() + d * 86_400.0);
+        match self.store_fact(fact, &supersedes, commit, kind, &tags, due_at) {
             Ok(record) => crate::tools::ToolOutput::ok(format!(
-                "remembered (memory {}): {}",
-                record.id, fact
+                "remembered [{}] (memory {}): {}",
+                record.kind.as_str(),
+                record.id,
+                record.summary
             )),
             Err(e) => crate::tools::ToolOutput::err(e),
         }
@@ -511,6 +683,9 @@ mod tests {
             failure_signature: None,
             supersedes: vec![],
             commit_ref: None,
+            kind: MemoryKind::Episodic,
+            tags: vec![],
+            due_at: None,
             created_at,
         }
     }
@@ -713,6 +888,64 @@ mod tests {
             "{description}"
         );
         assert!(description.contains("standing user preference"), "{description}");
+    }
+
+
+    #[test]
+    fn typed_memory_standing_brief_and_kind_search() {
+        let (mut store, dir) = tmp_store();
+        let now = 1_700_000_000.0;
+        let mut c = rec("c1", "never deploy on Fridays", now);
+        c.kind = MemoryKind::Constraint;
+        store.append(c).unwrap();
+        let mut due = rec("i1", "renew the signing certificate", now);
+        due.kind = MemoryKind::Intention;
+        due.due_at = Some(now + 2.0 * 86_400.0);
+        store.append(due).unwrap();
+        let mut far = rec("i2", "plan the offsite", now);
+        far.kind = MemoryKind::Intention;
+        far.due_at = Some(now + 90.0 * 86_400.0);
+        store.append(far).unwrap();
+        let mut d = rec("d1", "chose JWT for auth, stateless", now);
+        d.kind = MemoryKind::Decision;
+        d.tags = vec!["auth".into()];
+        store.append(d).unwrap();
+        // Standing brief: constraint + due intention, not the far one,
+        // regardless of any task text.
+        let brief: Vec<&str> = store.standing_brief(now, 7.0, 8).iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(brief, vec!["c1", "i1"]);
+        // Superseding a constraint retires it from standing context.
+        let mut lift = rec("c2", "Friday deploys allowed with approval", now + 10.0);
+        lift.kind = MemoryKind::Constraint;
+        lift.supersedes = vec!["c1".into()];
+        store.append(lift).unwrap();
+        let brief: Vec<&str> = store.standing_brief(now, 7.0, 8).iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(brief, vec!["c2", "i1"]);
+        // Kind-filtered search and tag search.
+        assert_eq!(store.search_kind("auth", MemoryKind::Decision, 5).len(), 1);
+        assert!(store.search_kind("auth", MemoryKind::Constraint, 5).is_empty());
+        // Pre-kind records deserialize as episodic.
+        let old: MemoryRecord = serde_json::from_str(
+            r#"{"id":"x","source_session":"s","source_run":"r","summary":"old","verdict":null,"files":[],"failure_signature":null,"created_at":1.0}"#,
+        )
+        .unwrap();
+        assert_eq!(old.kind, MemoryKind::Episodic);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn secrets_are_redacted_at_write_time() {
+        let (mut store, dir) = tmp_store();
+        store
+            .append(rec("s1", "key is AKIAIOSFODNN7EXAMPLE and Bearer abcdefghijklmnopqrstuvwxyz012345", 1_700_000_000.0))
+            .unwrap();
+        let stored = &store.all()[0].summary;
+        assert!(!stored.contains("AKIA"), "{stored}");
+        assert!(!stored.contains("abcdefghijklmnopqrstuvwxyz"), "{stored}");
+        assert!(stored.contains("[redacted-secret]"), "{stored}");
+        // Ordinary prose is untouched.
+        assert_eq!(redact_secrets("the deploy target is staging"), "the deploy target is staging");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

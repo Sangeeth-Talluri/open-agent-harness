@@ -837,6 +837,30 @@ impl Agent {
         // Placed before the session write so the brief is persisted.
         if !task_text.trim().is_empty() {
             if let Ok(store) = MemoryStore::open() {
+                // Standing context first: active constraints and
+                // intentions coming due are served whether or not
+                // they match the task text — a rule the task never
+                // mentions is exactly the one a run can violate.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let standing = store.standing_brief(now, 7.0, 8);
+                if !standing.is_empty() {
+                    let ids: Vec<&str> = standing.iter().map(|r| r.id.as_str()).collect();
+                    builder.trace.meta["standing_memory_ids"] = json!(ids);
+                    let brief = standing
+                        .iter()
+                        .map(|r| format!("- [{}] {}", r.kind.as_str(), r.summary))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    messages.insert(
+                        1.min(messages.len()),
+                        Message::user_text(format!(
+                            "[standing memory — constraints that must hold and intentions coming due; honor constraints, surface due intentions]\n{brief}"
+                        )),
+                    );
+                }
                 let recalled = recall_for_task(&store, &task_text, 5);
                 if !recalled.is_empty() {
                     let ids: Vec<&str> =
@@ -846,8 +870,12 @@ impl Agent {
                         .iter()
                         .map(|h| {
                             format!(
-                                "- [score {:.2}] {} (run {}, verdict {:?})",
-                                h.score, h.record.summary, h.record.source_run, h.record.verdict
+                                "- [{} · score {:.2}] {} (run {}, verdict {:?})",
+                                h.record.kind.as_str(),
+                                h.score,
+                                h.record.summary,
+                                h.record.source_run,
+                                h.record.verdict
                             )
                         })
                         .collect::<Vec<_>>()

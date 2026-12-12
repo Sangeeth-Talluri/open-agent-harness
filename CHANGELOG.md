@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.7.8 — 2026-12-11
+
+Typed memory: the store now separates what happened from what was
+decided, what must hold, and what is still owed — and standing
+rules reach every run. Local JSONL as before; no cloud dependency,
+no embeddings, no new service. Guardrails unchanged.
+
+- **Memory kinds** (`src/memory.rs`): records carry a `kind`
+  (episodic, fact, decision, constraint, intention, procedure),
+  classification `tags`, and an optional `due_at` for intentions.
+  Records written before kinds existed deserialize as episodic —
+  no migration. The `remember` tool takes `kind`, `tags`, and
+  `due_in_days`; unknown kinds are refused, never silently stored.
+- **Standing brief**: active constraints and intentions due within
+  seven days (or overdue) are injected into every run's context
+  whether or not they match the task text — a rule the task never
+  mentions is exactly the one a run can violate, and a due
+  intention is prospective memory arriving. Capped at eight,
+  recorded in trace meta, retired by superseding like any memory.
+- **Kind-aware recall**: search indexes kind and tags;
+  `oah memory search --kind decision` and
+  `oah memory list --kind constraint` inspect one kind at a time;
+  briefs label each memory with its kind.
+- **Secret redaction at write time**: cloud access keys,
+  private-key blocks, bearer tokens, and common API-key shapes
+  are redacted before any record is appended, whoever the writer
+  is — memory is recalled into future prompts, so a credential
+  stored there would leak repeatedly. Narrow shapes only;
+  ordinary prose is untouched.
+
 ## 0.7.7 — 2026-12-11
 
 Model-managed context, opt-in: a per-step context meter plus a
