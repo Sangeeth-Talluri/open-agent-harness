@@ -706,6 +706,116 @@ pub fn load_messages(path: &Path) -> Result<Vec<Message>> {
     Ok(messages)
 }
 
+/// Build a handoff brief from the recorded transcript itself —
+/// never from agent-written notes. Deterministic, no model call:
+/// the goal is the first user message verbatim, files touched
+/// come from tool-call inputs, failures from error tool results
+/// and typed request errors, and any compaction summary is
+/// attached only as a labelled claim. Secret-shaped text is
+/// redacted with the same helper memory writes use.
+pub fn render_handoff(path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading session {}", path.display()))?;
+    let clean = |s: &str, cap: usize| -> String {
+        let r = crate::memory::redact_secrets(s.trim());
+        if r.chars().count() > cap {
+            format!("{}…", r.chars().take(cap).collect::<String>())
+        } else { r }
+    };
+    let mut goal: Option<String> = None;
+    let mut last_user: Option<String> = None;
+    let mut last_assistant: Option<String> = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut tool_counts: Vec<(String, usize)> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut summary_claim: Option<String> = None;
+    let mut stop: Option<String> = None;
+    let mut messages = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() { continue; }
+        match serde_json::from_str::<SessionEvent>(line) {
+            Ok(SessionEvent::Message { message }) => {
+                messages += 1;
+                let t = message.text();
+                match message.role {
+                    crate::types::Role::User if !t.trim().is_empty() => {
+                        if goal.is_none() { goal = Some(clean(&t, 600)); }
+                        last_user = Some(clean(&t, 600));
+                    }
+                    crate::types::Role::Assistant if !t.trim().is_empty() => {
+                        last_assistant = Some(clean(&t, 600));
+                    }
+                    _ => {}
+                }
+                for (_, name, input) in message.tool_uses() {
+                    match tool_counts.iter_mut().find(|(n, _)| *n == name) {
+                        Some(e) => e.1 += 1,
+                        None => tool_counts.push((name.clone(), 1)),
+                    }
+                    for key in ["path", "file_path", "file"] {
+                        if let Some(p) = input.get(key).and_then(|v| v.as_str()) {
+                            let p = clean(p, 200);
+                            if !files.contains(&p) { files.push(p); }
+                        }
+                    }
+                }
+                for c in &message.content {
+                    if let crate::types::Content::ToolResult { content, is_error: true, .. } = c {
+                        failures.push(clean(content, 200));
+                    }
+                }
+            }
+            Ok(SessionEvent::Compaction { summary, .. }) => {
+                summary_claim = Some(clean(&summary, 800));
+            }
+            Ok(SessionEvent::RequestError { error_type, message, .. }) => {
+                errors.push(format!("{error_type:?}: {}", clean(&message, 200)));
+            }
+            Ok(SessionEvent::Stop { reason }) => stop = Some(clean(&reason, 200)),
+            _ => {}
+        }
+    }
+    let mut out = String::from("# Session handoff (built from the transcript)\n\n");
+    out.push_str(&format!("- Session file: `{}`\n- Messages recorded: {messages}\n", path.display()));
+    if let Some(s) = &stop { out.push_str(&format!("- Stop reason: {s}\n")); }
+    if let Some(w) = pending_human_wait(path) {
+        out.push_str(&format!("- **Pending human wait:** {}\n", clean(&w.instructions, 300)));
+    }
+    out.push_str("\n## Goal (first user message, verbatim)\n\n");
+    out.push_str(goal.as_deref().unwrap_or("(no user message recorded)"));
+    if let (Some(l), Some(g)) = (&last_user, &goal) {
+        if l != g {
+            out.push_str("\n\n## Latest user message\n\n");
+            out.push_str(l);
+        }
+    }
+    out.push_str("\n\n## Files touched (from tool calls)\n\n");
+    if files.is_empty() { out.push_str("(none recorded)\n"); }
+    for f in files.iter().take(50) { out.push_str(&format!("- `{f}`\n")); }
+    if files.len() > 50 { out.push_str(&format!("- …and {} more\n", files.len() - 50)); }
+    if !tool_counts.is_empty() {
+        out.push_str("\n## Tools used\n\n");
+        for (n, c) in &tool_counts { out.push_str(&format!("- {n} ×{c}\n")); }
+    }
+    if !failures.is_empty() || !errors.is_empty() {
+        out.push_str("\n## Failures recorded\n\n");
+        for f in failures.iter().take(20) { out.push_str(&format!("- tool error: {f}\n")); }
+        for e in errors.iter().take(20) { out.push_str(&format!("- request error: {e}\n")); }
+    }
+    if let Some(a) = &last_assistant {
+        out.push_str("\n## Last assistant message (claim, not proof)\n\n");
+        out.push_str(a);
+        out.push('\n');
+    }
+    if let Some(s) = &summary_claim {
+        out.push_str("\n## Compaction summary (agent-written claim, labelled)\n\n");
+        out.push_str(s);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1212,5 +1322,30 @@ mod tests {
         assert_eq!(msgs[0].text(), "one");
         assert_eq!(msgs[1].text(), "four");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn handoff_is_built_from_transcript_and_redacts() {
+        let dir = fixture_dir("handoff");
+        let path = write_fixture(&dir, "h.jsonl", &[
+            msg(Message::user_text("fix the parser, key is sk-1234567890abcdefghij")),
+            msg(Message { role: Role::Assistant, content: vec![
+                crate::types::Content::ToolUse { id: "1".into(), name: "write_file".into(),
+                    input: serde_json::json!({"path": "src/parser.rs"}), thought_signature: None },
+            ]}),
+            msg(Message { role: Role::User, content: vec![
+                crate::types::Content::ToolResult { tool_use_id: "1".into(),
+                    content: "permission denied".into(), is_error: true },
+            ]}),
+            SessionEvent::Compaction { dropped_messages: 3, summary: "agent claims done".into() },
+            SessionEvent::Stop { reason: "budget".into() },
+        ], 100);
+        let h = render_handoff(&path).unwrap();
+        assert!(h.contains("fix the parser"), "{h}");
+        assert!(!h.contains("sk-1234567890"), "secret redacted: {h}");
+        assert!(h.contains("src/parser.rs"));
+        assert!(h.contains("permission denied"));
+        assert!(h.contains("agent-written claim"), "summary labelled: {h}");
+        assert!(h.contains("Stop reason: budget"));
     }
 }

@@ -321,6 +321,7 @@ oah chat
 # Browse past sessions (newest first, numbered) and pick one up again
 oah sessions
 oah sessions resume 1         # or equivalently: oah chat --resume 1
+oah sessions handoff 1        # brief built from the transcript, not agent notes
 
 # Plan first (read-only — ends with a plan, changes nothing),
 # then rewind a session's file edits if a run went wrong

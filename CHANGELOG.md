@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.16 — 2026-12-13
+
+Handoffs built from the transcript, never from agent notes:
+`oah sessions handoff <n>` prints a deterministic brief —
+no model call — assembled from what the session file recorded.
+
+- **What it shows** (`render_handoff`, `src/session.rs`): the
+  goal (first user message, verbatim), the latest user message
+  when it differs, files touched (from tool-call inputs, capped
+  at 50), tools used with counts, recorded failures (error tool
+  results and typed request errors), stop reason, and any
+  pending human wait with its instructions.
+- **Claims stay labelled:** the last assistant message and any
+  compaction summary are attached only as labelled claims, never
+  as the handoff itself — the transcript is the source of truth.
+- **Secrets redacted** with the same helper memory writes use,
+  before anything is printed; long fields are capped.
+- Honest limit: files touched means files named in tool inputs
+  (`path`/`file_path`/`file`); a shell command that writes a
+  file without naming it in those fields is not listed.
+- 579 tests.
+
 ## 0.7.15 — 2026-12-12
 
 Typed error classification for failed model requests: a

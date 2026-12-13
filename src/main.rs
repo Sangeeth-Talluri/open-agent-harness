@@ -316,6 +316,13 @@ enum SessionsAction {
         /// Session number (1 = most recent).
         number: usize,
     },
+    /// Print a handoff brief built deterministically from the
+    /// session transcript (goal, files touched, failures) —
+    /// never from agent-written notes; secrets redacted.
+    Handoff {
+        /// Session number (1 = most recent).
+        number: usize,
+    },
 }
 
 /// Subcommands for `oah ui`.
@@ -9905,6 +9912,11 @@ fn cmd_issues(limit: usize) -> Result<i32> {
 async fn cmd_sessions(action: Option<SessionsAction>) -> Result<i32> {
     match action.unwrap_or(SessionsAction::List) {
         SessionsAction::List => cmd_sessions_list(),
+        SessionsAction::Handoff { number } => {
+            let path = session::resolve_session_number(number)?;
+            print!("{}", session::render_handoff(&path)?);
+            Ok(0)
+        }
         SessionsAction::Resume { number } => {
             let path = session::resolve_session_number(number)?;
             // A plain chat over the resolved file — the same
