@@ -356,6 +356,10 @@ oah mcp serve
 
 # Skills: list the skills this project can load (SKILL.md discovery)
 oah skills list
+
+# Audit agent context files (CLAUDE.md / AGENTS.md / …) for bloat
+# and leakage — advisory, edits nothing
+oah audit-files
 ```
 
 No API key handy? Run the scripted end-to-end demo — it drives the real
@@ -448,6 +452,16 @@ each credential comes from (never the secret).
   can disable the system or allowlist names. A malformed `SKILL.md`
   warns and is skipped, never fails a run. `oah skills list` shows
   what was discovered and where from.
+- **Agent-file audit** — `oah audit-files [--cwd <dir>]` gives the
+  always-loaded context files (`CLAUDE.md`, `AGENTS.md`,
+  `.claude/CLAUDE.md`, `.cursorrules`, `GEMINI.md`) a periodic
+  check-up: bloat past a lean ~200-line budget (with the
+  approximate token cost), formatting/lint rules and generic
+  advice leaked into prose, duplicated lines within and across
+  files, and long inlined procedures that belong in a skill.
+  Every finding names where the content should live instead —
+  linter config, skill, test/hook/permission, or the archive.
+  Deterministic, no model calls, advisory: exit 0, nothing edited.
 - **Model routing** — `[models]` in `oah.toml`: a `primary`, an
   optional `fallback`, and `escalate_after_failures = N`. After N
   consecutive *provider* errors the loop switches to the fallback
@@ -794,12 +808,12 @@ min_checked = 1
   streaming are implemented and mock-tested.)
 - **CI runs per push** (Ubuntu + macOS: build, test, clippy) and
   the release workflow builds the four platform binaries on
-  version tags. `cargo test` is the gate — 583 tests pass.
+  version tags. `cargo test` is the gate — 590 tests pass.
 
 ## Development
 
 ```bash
-cargo test            # 583 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
+cargo test            # 590 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
 cargo run --example demo
 ```
 

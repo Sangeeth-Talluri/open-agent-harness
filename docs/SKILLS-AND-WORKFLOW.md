@@ -157,7 +157,10 @@ On top of the engine:
   `oah skills lint` checks description trigger branches,
   completion-criteria presence, and listing/body duplication.
   `oah discover` reports steering-file hygiene (oversize,
-  repeated lines, very long lines) plus prune-flagged lessons.
+  repeated lines, very long lines) plus prune-flagged lessons,
+  and `oah audit-files` audits all agent context files for
+  bloat, lint/generic leakage, duplication, and inlined skill
+  procedures (advisory; see `src/agentfiles.rs`).
 - **Memory discipline** — memory records gain optional
   `supersedes` links and commit refs ("write history, not the
   present"); search excludes superseded records, and

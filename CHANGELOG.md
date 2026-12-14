@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.18 — 2026-12-14
+
+Agent context files get a check-up: `oah audit-files`
+audits the always-loaded steering documents for bloat and
+leakage, deterministically and advisory-only.
+
+- **New module `src/agentfiles.rs`:** shallow discovery of
+  `CLAUDE.md`, `AGENTS.md`, `.claude/CLAUDE.md`,
+  `.cursorrules`, and `GEMINI.md` in a directory
+  (`oah audit-files [--cwd <dir>]`), each file checked for
+  bloat past a lean ~200-line budget (with the approximate
+  token cost of loading it every turn), formatting/lint
+  rules restated in prose, generic clean-code advice the
+  model already knows, duplicated lines within a file and
+  verbatim across files, and very long procedural sections
+  that read as inlined skill content. Fenced commands and
+  "enforced by …" pointers are not flagged — boundaries and
+  expensive commands are what these files are for.
+- **Every finding names a destination:** linter/formatter
+  config (plus hook/CI) for lint rules, an on-demand skill
+  with a one-line pointer for procedures, a test, hook, or
+  permission for rules that must always hold, and the
+  archive before anything is deleted. The audit edits
+  nothing, calls no model, and exits 0 like `oah skills
+  lint`; a `--cwd` that is not a directory is the one hard
+  error, so auditing nothing never reads as a clean bill.
+- Honest limit: the leakage and generic-advice checks are
+  named heuristics over specific phrasings, not a judgement
+  of whether a rule is stale or wrong — that still takes a
+  reader. Nested per-package context files are audited by
+  pointing `--cwd` at the package.
+- 590 tests.
+
 ## 0.7.17 — 2026-12-14
 
 Invisible Unicode stripped from skill text at load: a

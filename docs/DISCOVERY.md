@@ -122,6 +122,16 @@ section. The loaded file's name is recorded in the trace meta as
 `instructions_file`. An unreadable file warns and is skipped — it
 never fails a run.
 
+`oah audit-files [--cwd <dir>]` audits every context file a
+project carries — the three above plus `./.claude/CLAUDE.md` and
+`./.cursorrules`, shallow — for bloat past a lean ~200-line
+budget (with approximate token cost), lint/format and generic
+advice leaked into prose, duplicated lines within and across
+files, and long inlined procedures that belong in a skill. Each
+finding names where the content should live instead (linter
+config, skill, test/hook/permission, archive). Advisory only:
+exit 0, nothing edited, no model calls.
+
 ## 2. Import safety rules
 
 `oah discover --import` appends newly found MCP servers to

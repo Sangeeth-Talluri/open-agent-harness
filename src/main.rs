@@ -226,6 +226,20 @@ enum Command {
         #[command(subcommand)]
         action: SkillsAction,
     },
+    /// Audit agent context files (CLAUDE.md, AGENTS.md,
+    /// .claude/CLAUDE.md, .cursorrules, GEMINI.md) for bloat
+    /// past the lean ~200-line budget, lint/format and generic
+    /// advice leaked into prose, duplicated lines, and long
+    /// inlined procedures that belong in a skill. Advisory —
+    /// findings print, exit code stays 0, nothing is edited.
+    /// See agentfiles.rs.
+    AuditFiles {
+        /// Directory to audit (default: current directory).
+        /// Shallow: nested packages are audited by pointing
+        /// --cwd at them.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
     /// Wayfinder maps: named decision maps in the Agent Graph
     /// (destination, decision tickets, fog, out-of-scope). A map
     /// has no build verb — it hands off to a contract when its
@@ -9111,6 +9125,64 @@ async fn run_grill(
     Ok(())
 }
 
+/// `oah audit-files`: the agent-context-file audit from
+/// agentfiles.rs. Advisory only, like `oah skills lint` —
+/// findings print, the exit code is 0, and no file is edited.
+/// A `--cwd` that is not a directory is the one hard error:
+/// silently auditing nothing would read as a clean bill.
+fn cmd_audit_files(cwd: Option<PathBuf>) -> Result<i32> {
+    use open_agent_harness::agentfiles;
+    let dir = match cwd {
+        Some(d) => d,
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    if !dir.is_dir() {
+        return Err(anyhow!("audit-files: {} is not a directory", dir.display()));
+    }
+    let report = agentfiles::audit_dir(&dir);
+    for w in &report.warnings {
+        eprintln!("[oah] audit-files: {w}");
+    }
+    if report.files.is_empty() {
+        println!(
+            "audit-files: no agent context files in {} (looked for {}) — nothing to audit.",
+            dir.display(),
+            agentfiles::AGENT_FILES.join(", ")
+        );
+        return Ok(0);
+    }
+    for file in &report.files {
+        if file.findings.is_empty() {
+            println!(
+                "{}: ok ({} lines, ~{} tokens)",
+                file.name, file.lines, file.approx_tokens
+            );
+        } else {
+            println!(
+                "{}: {} lines, ~{} tokens",
+                file.name, file.lines, file.approx_tokens
+            );
+            for f in &file.findings {
+                match f.line {
+                    Some(line) => {
+                        println!("  - [{}] line {line}: {}", f.kind.as_str(), f.message)
+                    }
+                    None => println!("  - [{}] {}", f.kind.as_str(), f.message),
+                }
+                println!("    advice: {}", f.advice);
+            }
+        }
+    }
+    println!(
+        "audit-files: {} file(s), {} finding(s) (advisory — audit never blocks a run; \
+         archive before deleting, and move rules that must always hold into tests, \
+         hooks, or permissions)",
+        report.files.len(),
+        report.total_findings()
+    );
+    Ok(0)
+}
+
 fn cmd_skills_lint() -> Result<i32> {
     let catalog = discover_skill_catalog();
     for w in &catalog.warnings {
@@ -11028,6 +11100,7 @@ async fn main() {
             SkillsAction::List => cmd_skills_list(),
             SkillsAction::Lint => cmd_skills_lint(),
         },
+        Command::AuditFiles { cwd } => cmd_audit_files(cwd),
         Command::Map { action } => cmd_map(action),
         Command::Discover { import } => cmd_discover(import),
         Command::Learn {
