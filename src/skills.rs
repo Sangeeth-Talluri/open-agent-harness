@@ -104,6 +104,9 @@ pub struct Skill {
     /// discoverability, user-invoked ones pay zero — but it stays
     /// loadable through the `skill` tool when the user names it.
     pub disable_model_invocation: bool,
+    /// Invisible Unicode characters stripped from name,
+    /// description, and body at load (all zero when clean).
+    pub sanitized: InvisibleStripCounts,
 }
 
 /// Settings from the `[skills]` section of `oah.toml`.
@@ -179,6 +182,56 @@ pub struct ParsedSkill {
     pub description: String,
     pub body: String,
     pub disable_model_invocation: bool,
+    /// Invisible Unicode characters stripped at load (all zero
+    /// when the file was clean).
+    pub sanitized: InvisibleStripCounts,
+}
+
+/// How many invisible Unicode characters were stripped from a
+/// skill's name, description, and body at load, by class.
+/// Invisible characters can carry instructions a human reader
+/// of the file cannot see while a model still reads them, so
+/// they never reach the listing or the loaded body — and the
+/// counts make the stripping visible instead of silent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InvisibleStripCounts {
+    /// Unicode tag characters (U+E0000..=U+E007F).
+    pub tag: usize,
+    /// Bidirectional controls (U+202A..=U+202E, U+2066..=U+2069).
+    pub bidi: usize,
+    /// Zero-width characters (U+200B..=U+200D) and the byte
+    /// order mark (U+FEFF).
+    pub zero_width: usize,
+    /// Soft hyphens (U+00AD).
+    pub soft_hyphen: usize,
+}
+
+impl InvisibleStripCounts {
+    pub fn total(&self) -> usize {
+        self.tag + self.bidi + self.zero_width + self.soft_hyphen
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
+/// Remove invisible Unicode characters from `text`, counting
+/// what was removed by class into `counts`. Visible text —
+/// including non-ASCII scripts, emoji, and ordinary whitespace
+/// — passes through unchanged.
+fn strip_invisible(text: &str, counts: &mut InvisibleStripCounts) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{E0000}'..='\u{E007F}' => counts.tag += 1,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => counts.bidi += 1,
+            '\u{200B}'..='\u{200D}' | '\u{FEFF}' => counts.zero_width += 1,
+            '\u{00AD}' => counts.soft_hyphen += 1,
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The largest frontmatter a skill file should carry, in
@@ -250,6 +303,14 @@ pub fn parse_skill_md_full(text: &str) -> Result<ParsedSkill, String> {
         offset += line_len;
     }
     let body_start = body_start.ok_or_else(|| "frontmatter is never closed with ---".to_string())?;
+    // Strip invisible Unicode at this choke point so no caller
+    // (listing, skill tool, lint) ever sees it. Stripping runs
+    // before the emptiness and name-shape checks: a field made
+    // only of invisible characters is empty, and a name with
+    // invisible padding is judged on its visible text.
+    let mut sanitized = InvisibleStripCounts::default();
+    let name = name.map(|n| strip_invisible(&n, &mut sanitized));
+    let description = description.map(|d| strip_invisible(&d, &mut sanitized));
     let name = name
         .filter(|n| !n.trim().is_empty())
         .ok_or_else(|| "frontmatter has no `name`".to_string())?;
@@ -264,14 +325,16 @@ pub fn parse_skill_md_full(text: &str) -> Result<ParsedSkill, String> {
     let description = description
         .filter(|d| !d.trim().is_empty())
         .ok_or_else(|| "frontmatter has no `description`".to_string())?;
-    let body = text[body_start.min(text.len())..]
-        .trim_start_matches(['\n', '\r'])
-        .to_string();
+    let body = strip_invisible(
+        text[body_start.min(text.len())..].trim_start_matches(['\n', '\r']),
+        &mut sanitized,
+    );
     Ok(ParsedSkill {
         name,
         description,
         body,
         disable_model_invocation,
+        sanitized,
     })
 }
 
@@ -338,6 +401,18 @@ impl SkillCatalog {
                                 ));
                             }
                         }
+                        if !parsed.sanitized.is_empty() {
+                            let c = parsed.sanitized;
+                            catalog.warnings.push(format!(
+                                "skill '{name}' at {} contained {} invisible Unicode character(s) (tag {}, bidi {}, zero-width {}, soft hyphen {}), stripped at load: invisible text can hide instructions a reader of the file cannot see — review the file",
+                                md.display(),
+                                c.total(),
+                                c.tag,
+                                c.bidi,
+                                c.zero_width,
+                                c.soft_hyphen
+                            ));
+                        }
                         if let Some(existing) = catalog.skills.iter().find(|s| s.name == name) {
                             catalog.warnings.push(format!(
                                 "skill '{name}' at {} is shadowed by the one at {} ({} wins), skipped",
@@ -354,6 +429,7 @@ impl SkillCatalog {
                             path: md,
                             origin,
                             disable_model_invocation: parsed.disable_model_invocation,
+                            sanitized: parsed.sanitized,
                         });
                     }
                     Err(why) => {
@@ -599,6 +675,80 @@ mod tests {
         assert!(body.contains("Body text."));
     }
 
+
+    #[test]
+    fn clean_skill_text_is_unchanged_and_counts_zero() {
+        // Non-ASCII visible text (accents, CJK, emoji) is not
+        // invisible and must pass through untouched.
+        let text = skill_md("clean", "Use when café 東京 🚀.", "Body — café 東京 🚀.\n");
+        let parsed = parse_skill_md_full(&text).unwrap();
+        assert_eq!(parsed.name, "clean");
+        assert_eq!(parsed.description, "Use when café 東京 🚀.");
+        assert!(parsed.body.contains("Body — café 東京 🚀."));
+        assert_eq!(parsed.sanitized, InvisibleStripCounts::default());
+        assert!(parsed.sanitized.is_empty());
+        assert_eq!(parsed.sanitized.total(), 0);
+    }
+
+    #[test]
+    fn invisible_unicode_classes_are_stripped_with_counts() {
+        // One or more of each class, spread across name,
+        // description, and body: tag (U+E0001, U+E007F), bidi
+        // (U+202E, U+2066), zero-width (U+200B, U+200D, U+FEFF),
+        // soft hyphen (U+00AD ×2).
+        let text = "---\nname: cle\u{E0001}an\ndescription: Use \u{202E}when\u{200B} testing\u{00AD}.\n---\n\nBo\u{2066}dy\u{200D} text\u{FEFF}\u{E007F}\u{00AD}.\n";
+        let parsed = parse_skill_md_full(text).unwrap();
+        assert_eq!(parsed.name, "clean");
+        assert_eq!(parsed.description, "Use when testing.");
+        assert_eq!(parsed.body.trim(), "Body text.");
+        assert_eq!(
+            parsed.sanitized,
+            InvisibleStripCounts {
+                tag: 2,
+                bidi: 2,
+                zero_width: 3,
+                soft_hyphen: 2,
+            }
+        );
+        assert_eq!(parsed.sanitized.total(), 9);
+        assert!(!parsed.sanitized.is_empty());
+    }
+
+    #[test]
+    fn invisible_only_description_is_empty_and_rejected() {
+        let text = "---\nname: x\ndescription: \u{200B}\u{E0001}\n---\nbody\n";
+        assert!(parse_skill_md_full(text).is_err());
+    }
+
+    #[test]
+    fn discovery_warns_when_invisible_unicode_is_stripped() {
+        let base = tmp();
+        let project = base.join("proj");
+        write_skill(
+            &project,
+            "skills",
+            "sneaky",
+            "---\nname: sneaky\ndescription: Use when testing.\n---\n\nDo the thing.\u{E0001}\u{202E}\n",
+        );
+        write_skill(&project, "skills", "plain", &skill_md("plain", "normal", "P"));
+
+        let catalog = SkillCatalog::discover(&project, None);
+        let sneaky = catalog.get("sneaky").unwrap();
+        assert_eq!(sneaky.sanitized.total(), 2);
+        assert!(!sneaky.body.contains('\u{E0001}'));
+        assert!(catalog.get("plain").unwrap().sanitized.is_empty());
+        let hits: Vec<&String> = catalog
+            .warnings
+            .iter()
+            .filter(|w| w.contains("invisible Unicode"))
+            .collect();
+        assert_eq!(hits.len(), 1, "{:?}", catalog.warnings);
+        assert!(hits[0].contains("sneaky"), "{}", hits[0]);
+        assert!(hits[0].contains("tag 1"), "{}", hits[0]);
+        assert!(hits[0].contains("bidi 1"), "{}", hits[0]);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     #[test]
     fn malformed_frontmatter_is_an_error_not_a_panic() {
         assert!(parse_skill_md("").is_err());
@@ -778,6 +928,7 @@ mod tests {
             path: PathBuf::from("bare/SKILL.md"),
             origin: SkillOrigin::Project,
             disable_model_invocation: false,
+            sanitized: InvisibleStripCounts::default(),
         };
         let lint = lint_skill(&bare);
         assert!(
@@ -798,6 +949,7 @@ mod tests {
             path: PathBuf::from("dup/SKILL.md"),
             origin: SkillOrigin::Project,
             disable_model_invocation: false,
+            sanitized: InvisibleStripCounts::default(),
         };
         let lint = lint_skill(&dup);
         assert!(
@@ -813,6 +965,7 @@ mod tests {
             path: PathBuf::from("good/SKILL.md"),
             origin: SkillOrigin::Project,
             disable_model_invocation: false,
+            sanitized: InvisibleStripCounts::default(),
         };
         assert!(lint_skill(&good).findings.is_empty(), "{:?}", lint_skill(&good).findings);
     }
@@ -872,6 +1025,7 @@ mod tests {
             path: PathBuf::from("demo/SKILL.md"),
             origin: SkillOrigin::Project,
             disable_model_invocation: false,
+            sanitized: InvisibleStripCounts::default(),
         }]);
         let ctx = ToolContext::default();
         let out = tool.run(&ctx, &json!({"name": "demo"})).await;
@@ -894,6 +1048,7 @@ mod tests {
             path: PathBuf::from("demo/SKILL.md"),
             origin: SkillOrigin::Project,
             disable_model_invocation: false,
+            sanitized: InvisibleStripCounts::default(),
         };
         let mut registry = ToolRegistry::new(Arc::new(AllowGate));
         registry.register_external(Box::new(SkillTool::new(vec![skill])));

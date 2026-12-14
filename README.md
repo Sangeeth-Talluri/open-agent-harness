@@ -794,12 +794,12 @@ min_checked = 1
   streaming are implemented and mock-tested.)
 - **CI runs per push** (Ubuntu + macOS: build, test, clippy) and
   the release workflow builds the four platform binaries on
-  version tags. `cargo test` is the gate — 578 tests pass.
+  version tags. `cargo test` is the gate — 583 tests pass.
 
 ## Development
 
 ```bash
-cargo test            # 578 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
+cargo test            # 583 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
 cargo run --example demo
 ```
 

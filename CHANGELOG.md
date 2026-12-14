@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.7.17 — 2026-12-14
+
+Invisible Unicode stripped from skill text at load: a
+`SKILL.md` can carry characters a human reader cannot see
+while a model still reads them, so they never reach the
+listing or the loaded body.
+
+- **Stripped at the choke point** (`parse_skill_md_full`,
+  `src/skills.rs`): Unicode tag characters
+  (U+E0000–U+E007F), bidirectional controls
+  (U+202A–U+202E, U+2066–U+2069), zero-width characters
+  (U+200B–U+200D) and the byte order mark (U+FEFF), and
+  soft hyphens (U+00AD) are removed from the name,
+  description, and body before any caller sees them.
+  Visible text — non-ASCII scripts, emoji, ordinary
+  whitespace — passes through unchanged. Stripping runs
+  before the emptiness and name-shape checks, so a field
+  made only of invisible characters is empty.
+- **Counts recorded, warning surfaced:**
+  `InvisibleStripCounts` (tag / bidi / zero-width /
+  soft-hyphen) rides on `ParsedSkill` and `Skill`, all
+  zero when the file was clean; discovery warns with the
+  per-class counts when stripping occurred, in the same
+  style as the oversized-frontmatter warning — the
+  stripping is visible, never silent.
+- Honest limit: this closes one vector only — invisible
+  characters in skill files. Visible-but-deceptive text,
+  homoglyphs, and other instruction-bearing surfaces
+  (tool output, memory, fetched pages) are not covered
+  by this change.
+- 583 tests.
+
 ## 0.7.16 — 2026-12-13
 
 Handoffs built from the transcript, never from agent notes:
