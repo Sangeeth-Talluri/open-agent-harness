@@ -132,6 +132,23 @@ finding names where the content should live instead (linter
 config, skill, test/hook/permission, archive). Advisory only:
 exit 0, nothing edited, no model calls.
 
+The same command can pin those files by content, offline:
+`oah audit-files --write-lock` writes `.oah/agent-files.lock`
+with a SHA-256 of each discovered context file (one
+`<sha256>  <path>` line per file; commit the lock), and
+`oah audit-files --verify-lock` recomputes the hashes and
+reports each file as `ok`, `missing` (locked, not on disk),
+`differing` (hash changed, or unreadable), or `unverified`
+(present but not in the lock). Unlike the audit, verify is a
+gate: missing or differing exits non-zero, so CI fails when
+instruction bytes change without the lock being regenerated
+in the same reviewed change; unverified is reported loudly
+but does not fail the gate alone. A missing or malformed
+lock is an error, never a pass, and lock entries naming a
+path outside the audited set are rejected, never followed.
+The hash proves the bytes match what was locked; it does not
+judge whether the locked text itself is safe.
+
 ## 2. Import safety rules
 
 `oah discover --import` appends newly found MCP servers to

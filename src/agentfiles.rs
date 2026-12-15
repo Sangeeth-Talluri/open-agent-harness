@@ -28,6 +28,18 @@
 //! context file a project carries, loaded by oah or not, for
 //! bloat and for content that leaked in from linters, generic
 //! advice, and skills.
+//!
+//! The same command can also pin those files by content:
+//! `--write-lock` records a SHA-256 of each discovered file in
+//! [`.oah/agent-files.lock`](LOCK_REL_PATH), and `--verify-lock`
+//! recomputes the hashes offline — no network, no model — and
+//! reports each file as ok, missing, differing, or unverified
+//! (present but not in the lock). Unlike the advisory audit,
+//! verify is a gate: a missing or differing file fails it, so
+//! CI can catch an instruction file that changed without the
+//! lock being regenerated in the same change. A hash proves
+//! the bytes match what was locked; it says nothing about
+//! whether the locked text itself is safe or wise.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -499,6 +511,252 @@ fn procedure_findings(lines: &[&str], fenced: &[bool]) -> Vec<AuditFinding> {
         .collect()
 }
 
+/// Where `--write-lock` records the hashes, relative to the
+/// audited directory. Commit this file: it is the reviewed
+/// statement of which instruction bytes the project approved.
+pub const LOCK_REL_PATH: &str = ".oah/agent-files.lock";
+
+/// SHA-256 of `bytes` as lowercase hex. Hashing is over the
+/// raw file bytes, so any change at all — a word, a space, a
+/// line ending — is a different file to the lock.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// One locked file: its path relative to the audited
+/// directory (always one of [`AGENT_FILES`]) and the SHA-256
+/// of its bytes when the lock was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockEntry {
+    pub name: String,
+    pub sha256: String,
+}
+
+/// Hash every discovered context file in `dir`, in
+/// [`AGENT_FILES`] order. A file that exists but cannot be
+/// read is an error, never silently skipped: a lock that
+/// omits a file it saw would verify clean while that file
+/// goes unchecked.
+pub fn build_lock(dir: &Path) -> Result<Vec<LockEntry>, String> {
+    let mut entries = Vec::new();
+    for rel in AGENT_FILES {
+        let path = dir.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("{rel} exists but could not be read: {e}"))?;
+        entries.push(LockEntry {
+            name: rel.to_string(),
+            sha256: sha256_hex(&bytes),
+        });
+    }
+    Ok(entries)
+}
+
+/// Render lock entries as the lock file's text: a comment
+/// header naming the commands, then one
+/// `<sha256>  <path>` line per file. Deterministic for the
+/// same entries, so regenerating an unchanged lock is a
+/// no-op diff.
+pub fn render_lock(entries: &[LockEntry]) -> String {
+    let mut out = String::from(
+        "# oah agent-files lock v1\n\
+         # SHA-256 of each agent context file, one per line: <sha256>  <path>\n\
+         # Regenerate after a reviewed change: oah audit-files --write-lock\n\
+         # Verify offline (gate): oah audit-files --verify-lock\n",
+    );
+    for e in entries {
+        out.push_str(&format!("{}  {}\n", e.sha256, e.name));
+    }
+    out
+}
+
+/// Parse lock-file text. Blank lines and `#` comments are
+/// skipped; every other line must be `<sha256>  <path>` with
+/// a 64-hex-digit hash and a path from [`AGENT_FILES`] — a
+/// lock naming anything else (a typo, a path outside the
+/// audited set) is rejected rather than followed, and a
+/// duplicated path is rejected rather than letting one entry
+/// shadow the other. Errors name the line.
+pub fn parse_lock(text: &str) -> Result<Vec<LockEntry>, String> {
+    let mut entries: Vec<LockEntry> = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (hash, name) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(h), Some(n), None) => (h, n),
+            _ => {
+                return Err(format!(
+                    "line {}: expected '<sha256>  <path>', got {line:?}",
+                    i + 1
+                ))
+            }
+        };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "line {}: {hash:?} is not a 64-hex-digit SHA-256",
+                i + 1
+            ));
+        }
+        if !AGENT_FILES.contains(&name) {
+            return Err(format!(
+                "line {}: {name:?} is not an agent context file ({})",
+                i + 1,
+                AGENT_FILES.join(", ")
+            ));
+        }
+        if entries.iter().any(|e| e.name == name) {
+            return Err(format!("line {}: duplicate entry for {name}", i + 1));
+        }
+        entries.push(LockEntry {
+            name: name.to_string(),
+            sha256: hash.to_ascii_lowercase(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Write the lock for `dir` to [`LOCK_REL_PATH`] under it,
+/// creating `.oah/` when needed, and return the lock path
+/// with the entries written. An empty directory locks zero
+/// files — honestly, in the open — so a context file added
+/// later shows up as unverified instead of passing unseen.
+pub fn write_lock(dir: &Path) -> Result<(PathBuf, Vec<LockEntry>), String> {
+    let entries = build_lock(dir)?;
+    let path = dir.join(LOCK_REL_PATH);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&path, render_lock(&entries))
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok((path, entries))
+}
+
+/// How one file stands against the lock. Stable kebab-case
+/// names via [`LockStatus::as_str`] — printed in CLI output
+/// and matchable by scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockStatus {
+    /// Present, and its hash matches the lock.
+    Ok,
+    /// In the lock, but not on disk.
+    Missing,
+    /// Present, but its hash differs from the lock (or it
+    /// could not be read, so no match can be proven — the
+    /// gate fails closed).
+    Differing,
+    /// Present on disk, but not in the lock: never reviewed
+    /// into the lock, so nothing vouches for its bytes.
+    Unverified,
+}
+
+impl LockStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LockStatus::Ok => "ok",
+            LockStatus::Missing => "missing",
+            LockStatus::Differing => "differing",
+            LockStatus::Unverified => "unverified",
+        }
+    }
+}
+
+/// The verify outcome for one file, with the locked and
+/// recomputed hashes where each exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockCheck {
+    pub name: String,
+    pub status: LockStatus,
+    pub locked_sha256: Option<String>,
+    pub actual_sha256: Option<String>,
+}
+
+/// The verify outcome for a directory against its lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockVerifyReport {
+    pub lock_path: PathBuf,
+    pub checks: Vec<LockCheck>,
+}
+
+impl LockVerifyReport {
+    pub fn count(&self, status: LockStatus) -> usize {
+        self.checks.iter().filter(|c| c.status == status).count()
+    }
+
+    /// The gate: passes only when nothing locked is missing
+    /// or differing. Unverified files are reported loudly
+    /// but do not fail the gate on their own — adding a new
+    /// context file is a review prompt, not proof that a
+    /// reviewed file changed.
+    pub fn passed(&self) -> bool {
+        self.count(LockStatus::Missing) == 0 && self.count(LockStatus::Differing) == 0
+    }
+}
+
+/// Verify `dir` against its [`LOCK_REL_PATH`]: recompute the
+/// SHA-256 of every locked file and of every discovered
+/// context file the lock does not name. Fully offline. A
+/// missing or malformed lock is an error naming the fix —
+/// verifying against nothing must never read as a pass.
+/// Checks come back in [`AGENT_FILES`] order.
+pub fn verify_lock(dir: &Path) -> Result<LockVerifyReport, String> {
+    let lock_path = dir.join(LOCK_REL_PATH);
+    let text = std::fs::read_to_string(&lock_path).map_err(|e| {
+        format!(
+            "could not read {}: {e} — run `oah audit-files --write-lock` \
+             to create it, then commit it",
+            lock_path.display()
+        )
+    })?;
+    let locked =
+        parse_lock(&text).map_err(|e| format!("{} is malformed: {e}", lock_path.display()))?;
+    let mut checks = Vec::new();
+    for rel in AGENT_FILES {
+        let entry = locked.iter().find(|e| e.name == *rel);
+        let path = dir.join(rel);
+        let actual = if path.is_file() {
+            std::fs::read(&path).ok().map(|b| sha256_hex(&b))
+        } else {
+            None
+        };
+        let check = match (entry, path.is_file(), &actual) {
+            (Some(e), true, Some(hash)) if *hash == e.sha256 => LockCheck {
+                name: rel.to_string(),
+                status: LockStatus::Ok,
+                locked_sha256: Some(e.sha256.clone()),
+                actual_sha256: actual.clone(),
+            },
+            (Some(e), true, _) => LockCheck {
+                name: rel.to_string(),
+                status: LockStatus::Differing,
+                locked_sha256: Some(e.sha256.clone()),
+                actual_sha256: actual.clone(),
+            },
+            (Some(e), false, _) => LockCheck {
+                name: rel.to_string(),
+                status: LockStatus::Missing,
+                locked_sha256: Some(e.sha256.clone()),
+                actual_sha256: None,
+            },
+            (None, true, _) => LockCheck {
+                name: rel.to_string(),
+                status: LockStatus::Unverified,
+                locked_sha256: None,
+                actual_sha256: actual.clone(),
+            },
+            (None, false, _) => continue,
+        };
+        checks.push(check);
+    }
+    Ok(LockVerifyReport { lock_path, checks })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +969,136 @@ make deploy-check
         let report = audit_dir(&dir);
         assert!(report.files.is_empty());
         assert_eq!(report.total_findings(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        // FIPS 180-4 / NIST example vectors.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn lock_roundtrip_writes_and_verifies_ok() {
+        let dir = tmp();
+        write(&dir.join("AGENTS.md"), "# Rules\n\n- Run the tests.\n");
+        write(&dir.join(".claude/CLAUDE.md"), "# Nested\n");
+        write(&dir.join("README.md"), "not a context file\n");
+
+        let (path, entries) = write_lock(&dir).unwrap();
+        assert_eq!(path, dir.join(LOCK_REL_PATH));
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["AGENTS.md", ".claude/CLAUDE.md"]);
+        assert_eq!(
+            entries[0].sha256,
+            sha256_hex(b"# Rules\n\n- Run the tests.\n")
+        );
+        // The file on disk parses back to the same entries,
+        // and re-rendering is byte-identical (no-op diff).
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_lock(&text).unwrap(), entries);
+        assert_eq!(render_lock(&entries), text);
+
+        let report = verify_lock(&dir).unwrap();
+        assert!(report.passed(), "{:?}", report.checks);
+        assert_eq!(report.count(LockStatus::Ok), 2);
+        assert_eq!(report.checks.len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_reports_differing_missing_and_unverified() {
+        let dir = tmp();
+        write(&dir.join("CLAUDE.md"), "# A\n");
+        write(&dir.join("AGENTS.md"), "# B\n");
+        write_lock(&dir).unwrap();
+
+        // One reviewed file changed, one deleted, one new
+        // file appeared that the lock never reviewed.
+        write(&dir.join("CLAUDE.md"), "# A, quietly edited\n");
+        std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+        write(&dir.join("GEMINI.md"), "# New\n");
+
+        let report = verify_lock(&dir).unwrap();
+        assert!(!report.passed(), "{:?}", report.checks);
+        let by_name = |n: &str| report.checks.iter().find(|c| c.name == n).unwrap();
+        let differing = by_name("CLAUDE.md");
+        assert_eq!(differing.status, LockStatus::Differing);
+        assert_eq!(differing.locked_sha256, Some(sha256_hex(b"# A\n")));
+        assert_eq!(
+            differing.actual_sha256,
+            Some(sha256_hex(b"# A, quietly edited\n"))
+        );
+        assert_eq!(by_name("AGENTS.md").status, LockStatus::Missing);
+        assert_eq!(by_name("AGENTS.md").actual_sha256, None);
+        let unverified = by_name("GEMINI.md");
+        assert_eq!(unverified.status, LockStatus::Unverified);
+        assert_eq!(unverified.locked_sha256, None);
+        assert_eq!(report.count(LockStatus::Ok), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unverified_alone_is_reported_but_does_not_fail_the_gate() {
+        let dir = tmp();
+        write(&dir.join("AGENTS.md"), "# B\n");
+        write_lock(&dir).unwrap();
+        write(&dir.join(".cursorrules"), "- Be careful.\n");
+        let report = verify_lock(&dir).unwrap();
+        assert_eq!(report.count(LockStatus::Unverified), 1);
+        assert_eq!(report.count(LockStatus::Ok), 1);
+        assert!(report.passed(), "{:?}", report.checks);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_without_a_lock_is_an_error_not_a_pass() {
+        let dir = tmp();
+        write(&dir.join("AGENTS.md"), "# B\n");
+        let err = verify_lock(&dir).unwrap_err();
+        assert!(err.contains("--write-lock"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_lock_rejects_malformed_entries() {
+        let good = sha256_hex(b"x");
+        // Not a hash.
+        assert!(parse_lock("xyz  AGENTS.md\n").is_err());
+        // A path outside the audited set is never followed.
+        let err = parse_lock(&format!("{good}  ../outside.md\n")).unwrap_err();
+        assert!(err.contains("not an agent context file"), "{err}");
+        // Duplicates cannot shadow each other.
+        let dup = format!("{good}  AGENTS.md\n{good}  AGENTS.md\n");
+        assert!(parse_lock(&dup).unwrap_err().contains("duplicate"));
+        // Extra fields are malformed, comments/blank lines fine.
+        assert!(parse_lock(&format!("{good}  AGENTS.md extra\n")).is_err());
+        let ok = parse_lock(&format!("# header\n\n{good}  AGENTS.md\n")).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].sha256, good);
+    }
+
+    #[test]
+    fn empty_dir_locks_zero_files_then_new_file_is_unverified() {
+        let dir = tmp();
+        let (_, entries) = write_lock(&dir).unwrap();
+        assert!(entries.is_empty());
+        let report = verify_lock(&dir).unwrap();
+        assert!(report.checks.is_empty() && report.passed());
+        write(&dir.join("AGENTS.md"), "# Late arrival\n");
+        let report = verify_lock(&dir).unwrap();
+        assert_eq!(report.count(LockStatus::Unverified), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

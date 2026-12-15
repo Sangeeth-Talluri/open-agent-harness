@@ -232,13 +232,28 @@ enum Command {
     /// advice leaked into prose, duplicated lines, and long
     /// inlined procedures that belong in a skill. Advisory —
     /// findings print, exit code stays 0, nothing is edited.
-    /// See agentfiles.rs.
+    /// With --write-lock / --verify-lock, pin the files by
+    /// SHA-256 in .oah/agent-files.lock and verify them
+    /// offline; verify is a gate (missing/differing exits
+    /// non-zero). See agentfiles.rs.
     AuditFiles {
         /// Directory to audit (default: current directory).
         /// Shallow: nested packages are audited by pointing
         /// --cwd at them.
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Write .oah/agent-files.lock with the SHA-256 of
+        /// each discovered context file. Commit the lock;
+        /// regenerate it in the same change as any reviewed
+        /// edit to a locked file.
+        #[arg(long, conflicts_with = "verify_lock")]
+        write_lock: bool,
+        /// Verify the context files against
+        /// .oah/agent-files.lock, offline: ok / missing /
+        /// differing / unverified per file. Exits non-zero
+        /// when a locked file is missing or differing.
+        #[arg(long)]
+        verify_lock: bool,
     },
     /// Wayfinder maps: named decision maps in the Agent Graph
     /// (destination, decision tickets, fog, out-of-scope). A map
@@ -9130,7 +9145,12 @@ async fn run_grill(
 /// findings print, the exit code is 0, and no file is edited.
 /// A `--cwd` that is not a directory is the one hard error:
 /// silently auditing nothing would read as a clean bill.
-fn cmd_audit_files(cwd: Option<PathBuf>) -> Result<i32> {
+/// The lock modes differ on purpose: `--write-lock` records
+/// SHA-256 hashes in `.oah/agent-files.lock`, and
+/// `--verify-lock` is a gate — a locked file that is missing
+/// or differing exits non-zero, so CI catches instruction
+/// bytes that changed without a reviewed lock update.
+fn cmd_audit_files(cwd: Option<PathBuf>, write_lock: bool, verify_lock: bool) -> Result<i32> {
     use open_agent_harness::agentfiles;
     let dir = match cwd {
         Some(d) => d,
@@ -9138,6 +9158,79 @@ fn cmd_audit_files(cwd: Option<PathBuf>) -> Result<i32> {
     };
     if !dir.is_dir() {
         return Err(anyhow!("audit-files: {} is not a directory", dir.display()));
+    }
+    if write_lock {
+        let (path, entries) =
+            agentfiles::write_lock(&dir).map_err(|e| anyhow!("audit-files: {e}"))?;
+        for e in &entries {
+            println!("locked {}  sha256:{}", e.name, e.sha256);
+        }
+        if entries.is_empty() {
+            println!(
+                "audit-files: no agent context files in {} (looked for {}) — \
+                 wrote an empty lock, so a file added later shows as unverified.",
+                dir.display(),
+                agentfiles::AGENT_FILES.join(", ")
+            );
+        }
+        println!(
+            "audit-files: wrote {} with {} file(s) — commit the lock, and \
+             regenerate it in the same change as any reviewed edit; \
+             check with `oah audit-files --verify-lock`.",
+            path.display(),
+            entries.len()
+        );
+        return Ok(0);
+    }
+    if verify_lock {
+        use agentfiles::LockStatus;
+        let report =
+            agentfiles::verify_lock(&dir).map_err(|e| anyhow!("audit-files: {e}"))?;
+        for check in &report.checks {
+            match check.status {
+                LockStatus::Ok => println!("ok {}", check.name),
+                LockStatus::Missing => println!(
+                    "missing {} (locked sha256:{}, not on disk)",
+                    check.name,
+                    check.locked_sha256.as_deref().unwrap_or("?")
+                ),
+                LockStatus::Differing => match &check.actual_sha256 {
+                    Some(actual) => println!(
+                        "differing {} (locked sha256:{}, actual sha256:{actual})",
+                        check.name,
+                        check.locked_sha256.as_deref().unwrap_or("?")
+                    ),
+                    None => println!(
+                        "differing {} (locked sha256:{}, present but unreadable)",
+                        check.name,
+                        check.locked_sha256.as_deref().unwrap_or("?")
+                    ),
+                },
+                LockStatus::Unverified => println!(
+                    "unverified {} (present, not in the lock — review it, then \
+                     run `oah audit-files --write-lock`)",
+                    check.name
+                ),
+            }
+        }
+        println!(
+            "audit-files --verify-lock: {} ok, {} missing, {} differing, \
+             {} unverified ({})",
+            report.count(LockStatus::Ok),
+            report.count(LockStatus::Missing),
+            report.count(LockStatus::Differing),
+            report.count(LockStatus::Unverified),
+            report.lock_path.display()
+        );
+        if report.passed() {
+            return Ok(0);
+        }
+        println!(
+            "audit-files --verify-lock: FAILED — a locked instruction file \
+             is missing or changed; review the change, then regenerate the \
+             lock with `oah audit-files --write-lock` in the same commit."
+        );
+        return Ok(1);
     }
     let report = agentfiles::audit_dir(&dir);
     for w in &report.warnings {
@@ -11100,7 +11193,11 @@ async fn main() {
             SkillsAction::List => cmd_skills_list(),
             SkillsAction::Lint => cmd_skills_lint(),
         },
-        Command::AuditFiles { cwd } => cmd_audit_files(cwd),
+        Command::AuditFiles {
+            cwd,
+            write_lock,
+            verify_lock,
+        } => cmd_audit_files(cwd, write_lock, verify_lock),
         Command::Map { action } => cmd_map(action),
         Command::Discover { import } => cmd_discover(import),
         Command::Learn {

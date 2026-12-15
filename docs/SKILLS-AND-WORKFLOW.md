@@ -160,7 +160,11 @@ On top of the engine:
   repeated lines, very long lines) plus prune-flagged lessons,
   and `oah audit-files` audits all agent context files for
   bloat, lint/generic leakage, duplication, and inlined skill
-  procedures (advisory; see `src/agentfiles.rs`).
+  procedures (advisory; see `src/agentfiles.rs`), and can pin
+  them by SHA-256: `--write-lock` records the hashes in
+  `.oah/agent-files.lock`, `--verify-lock` checks them
+  offline as a gate (missing/differing exits non-zero;
+  present-but-unlocked files report as unverified).
 - **Memory discipline** — memory records gain optional
   `supersedes` links and commit refs ("write history, not the
   present"); search excludes superseded records, and

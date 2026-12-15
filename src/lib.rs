@@ -33,7 +33,9 @@
 //! - [`agentfiles`] — `oah audit-files`: deterministic audit of
 //!   agent context files (`CLAUDE.md` / `AGENTS.md` / …) for
 //!   bloat past the lean line budget, lint/generic leakage,
-//!   duplicated lines, and inlined skill procedures. Advisory.
+//!   duplicated lines, and inlined skill procedures (advisory),
+//!   plus a SHA-256 lock (`.oah/agent-files.lock`) that pins
+//!   the files' bytes and verifies them offline as a gate.
 //! - [`hooks`] — lifecycle events + user shell hooks: every event
 //!   lands in the trace; `pre_tool` exit 2 denies a tool call.
 //! - [`humanwait`] — waiting for a human: classification of

@@ -360,6 +360,11 @@ oah skills list
 # Audit agent context files (CLAUDE.md / AGENTS.md / …) for bloat
 # and leakage — advisory, edits nothing
 oah audit-files
+
+# Pin those instruction files by SHA-256 and verify them offline
+# (verify is a gate: missing/differing exits non-zero, for CI)
+oah audit-files --write-lock    # writes .oah/agent-files.lock — commit it
+oah audit-files --verify-lock   # ok / missing / differing / unverified
 ```
 
 No API key handy? Run the scripted end-to-end demo — it drives the real
@@ -462,6 +467,17 @@ each credential comes from (never the secret).
   Every finding names where the content should live instead —
   linter config, skill, test/hook/permission, or the archive.
   Deterministic, no model calls, advisory: exit 0, nothing edited.
+  The same command can pin the files by content:
+  `oah audit-files --write-lock` records a SHA-256 of each
+  discovered file in `.oah/agent-files.lock` (commit it), and
+  `oah audit-files --verify-lock` recomputes the hashes fully
+  offline and reports ok / missing / differing / unverified
+  (present but never locked) per file. Verify is a gate, not
+  advice: a missing or differing locked file exits non-zero,
+  so CI catches instruction bytes that changed without the
+  lock being regenerated in the same reviewed change. A hash
+  proves the bytes match what was locked — not that the
+  locked text is safe.
 - **Model routing** — `[models]` in `oah.toml`: a `primary`, an
   optional `fallback`, and `escalate_after_failures = N`. After N
   consecutive *provider* errors the loop switches to the fallback

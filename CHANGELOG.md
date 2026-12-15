@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.7.19 — 2026-12-15
+
+Instruction files pinned by hash: `oah audit-files` gains a
+lock/verify mode, so the always-loaded steering documents
+can be checked offline against reviewed bytes.
+
+- **`--write-lock`** records a SHA-256 of each discovered
+  agent context file (`CLAUDE.md`, `AGENTS.md`,
+  `.claude/CLAUDE.md`, `.cursorrules`, `GEMINI.md`) in
+  `.oah/agent-files.lock` — one `<sha256>  <path>` line per
+  file under a comment header, deterministic so regenerating
+  an unchanged lock is a no-op diff. Commit the lock and
+  regenerate it in the same change as any reviewed edit.
+  An empty directory locks zero files, in the open, so a
+  file added later shows up instead of passing unseen.
+- **`--verify-lock`** recomputes the hashes fully offline —
+  no network, no model — and reports each file as `ok`,
+  `missing` (locked, not on disk), `differing` (hash
+  changed, or present but unreadable), or `unverified`
+  (present but never locked), with a plain summary line.
+  Unlike the advisory audit, verify is a gate: missing or
+  differing exits non-zero, so CI catches instruction bytes
+  that changed without a reviewed lock update. Unverified
+  is reported loudly but does not fail the gate alone —
+  a new file is a review prompt, not proof a reviewed file
+  changed.
+- **Fails closed:** a missing or malformed lock is an error
+  naming the fix, never a pass; lock entries naming a path
+  outside the audited set, a bad hash, or a duplicate are
+  rejected with the line named, never followed. Hashing is
+  over raw bytes, so any change at all is a different file.
+- Honest limit: a hash proves the bytes match what was
+  locked; it says nothing about whether the locked text
+  itself is safe or wise. The plain audit is unchanged —
+  advisory, exit 0, edits nothing.
+- 597 tests.
+
 ## 0.7.18 — 2026-12-14
 
 Agent context files get a check-up: `oah audit-files`
