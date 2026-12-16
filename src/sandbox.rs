@@ -277,6 +277,46 @@ impl SandboxPolicy {
         }
     }
 
+    /// The scope a human is approving when a shell command is
+    /// gated: mode, what stays writable, network, and whether
+    /// saved credential locations are visible. Fuller than
+    /// [`Self::describe`] (the setup banner), because an
+    /// approval decision needs the consequences, not the label.
+    pub fn approval_description(&self) -> String {
+        match self.mode {
+            SandboxMode::Off => "off — no OS sandbox: shell commands run with your permissions, network unrestricted, saved credential locations visible"
+                .to_string(),
+            SandboxMode::Workspace => {
+                let network = if self.network { "allowed" } else { "off" };
+                let credentials = self.credentials.as_str();
+                match &self.backend {
+                    Some(b) => {
+                        let mut writable =
+                            "the working directory and /tmp".to_string();
+                        if !self.writable_roots.is_empty() {
+                            let roots: Vec<String> = self
+                                .writable_roots
+                                .iter()
+                                .map(|r| r.display().to_string())
+                                .collect();
+                            writable.push_str(&format!(
+                                ", plus extra writable roots [{}]",
+                                roots.join(", ")
+                            ));
+                        }
+                        format!(
+                            "workspace ({}): writes limited to {writable}, the rest read-only; network {network}; saved credential locations {credentials}",
+                            b.name()
+                        )
+                    }
+                    None => format!(
+                        "workspace requested but NO backend available — shell commands will be refused, never run unsandboxed (network would be {network}; saved credential locations {credentials})"
+                    ),
+                }
+            }
+        }
+    }
+
     /// Wrap a program + argv in the sandbox. Returns the program
     /// and argv to actually execute. An error means: do not run
     /// the command at all (fail closed).

@@ -74,23 +74,138 @@ pub enum Approval {
     Deny,
 }
 
-/// The gate consulted before any human-only action. Interactive front
-/// ends implement this by asking the user; `DenyGate` is the safe
-/// non-interactive default.
+/// The declared write scope as an approval request can honestly
+/// state it. `Undeclared` (no scope was declared for this
+/// registry) and `Unknown` (this call site cannot establish the
+/// scope) are different facts and are never conflated: an
+/// undeclared scope is a known absence of a bound, an unknown
+/// one is a gap in what the human is being shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalWriteScope {
+    /// File ownership patterns enforced on `write`/`edit`.
+    Declared(Vec<String>),
+    /// No write scope declared: `write`/`edit` are bounded only
+    /// by the gate (and checkpoints), not by ownership.
+    Undeclared,
+    /// The call site does not know the write scope that will
+    /// govern this action, and says so instead of inventing one.
+    Unknown,
+}
+
+impl ApprovalWriteScope {
+    fn describe(&self) -> String {
+        match self {
+            ApprovalWriteScope::Declared(patterns) if patterns.is_empty() => {
+                "declared, empty — every write/edit target is out of scope".to_string()
+            }
+            ApprovalWriteScope::Declared(patterns) => {
+                format!(
+                    "declared [{}] (enforced on write/edit)",
+                    patterns.join(", ")
+                )
+            }
+            ApprovalWriteScope::Undeclared => {
+                "none declared — write/edit bounded only by this gate".to_string()
+            }
+            ApprovalWriteScope::Unknown => {
+                "unknown — not established at this call site".to_string()
+            }
+        }
+    }
+}
+
+/// One human-only action, with the exact scope an approval would
+/// cover. Approval is one attempt: the gate is consulted fresh
+/// for every human-only call, nothing is cached, and approving
+/// this request approves nothing else — a retry, even of the
+/// identical call, asks again. The only standing approval is
+/// the explicit `--approve-all` opt-in ([`AllowGate`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// The tool making the call (e.g. `bash`, `write`, `team`).
+    pub tool: String,
+    /// The gate subject: what exactly would run (e.g. the shell
+    /// command, the write path, the remote tool and its args).
+    pub subject: String,
+    /// The human-only pattern that matched.
+    pub pattern: String,
+    /// Working directory the action runs in, when the call site
+    /// knows it. `None` is rendered as unknown, never guessed.
+    pub cwd: Option<PathBuf>,
+    /// Sandbox description for this action (mode, network,
+    /// credential visibility, writable roots — or why the
+    /// sandbox does not apply to this tool). `None` is rendered
+    /// as unknown, never guessed.
+    pub sandbox: Option<String>,
+    /// Declared write scope, as far as the call site knows it.
+    pub write_scope: ApprovalWriteScope,
+}
+
+impl ApprovalRequest {
+    /// Why this request's scope cannot be established, if it
+    /// cannot: an empty tool, subject, or pattern means the
+    /// human would be approving something unidentifiable, so
+    /// call sites deny without consulting the gate — standing
+    /// approval (`--approve-all`) does not cover an action
+    /// whose scope cannot be stated.
+    pub fn unestablished_reason(&self) -> Option<&'static str> {
+        if self.tool.trim().is_empty() {
+            Some("empty tool name")
+        } else if self.subject.trim().is_empty() {
+            Some("empty subject")
+        } else if self.pattern.trim().is_empty() {
+            Some("empty human-only pattern")
+        } else {
+            None
+        }
+    }
+
+    /// The scope lines shown to the human being asked. Unknowns
+    /// are named as unknown; the one-attempt limit is stated,
+    /// not implied.
+    pub fn describe_scope(&self) -> String {
+        let cwd = match &self.cwd {
+            Some(cwd) if !cwd.as_os_str().is_empty() => cwd.display().to_string(),
+            _ => "unknown — not established at this call site".to_string(),
+        };
+        let sandbox = self
+            .sandbox
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unknown — not established at this call site");
+        format!(
+            "  tool: {}\n  action: {}\n  matched human-only pattern: {}\n  working directory: {cwd}\n  sandbox: {sandbox}\n  write scope: {}\n  approval covers this one attempt only — a retry asks again",
+            self.tool,
+            self.subject,
+            self.pattern,
+            self.write_scope.describe(),
+        )
+    }
+}
+
+/// The gate consulted before any human-only action, once per
+/// attempt. Interactive front ends implement this by asking the
+/// user, showing the request's exact scope; `DenyGate` is the
+/// safe non-interactive default, and `AllowGate` is the
+/// standing-approval opt-in behind `--approve-all`.
 pub trait ApprovalGate: Send + Sync {
-    fn approve(&self, action: &str) -> Approval;
+    fn approve(&self, request: &ApprovalRequest) -> Approval;
 }
 
 pub struct DenyGate;
 impl ApprovalGate for DenyGate {
-    fn approve(&self, _action: &str) -> Approval {
+    fn approve(&self, _request: &ApprovalRequest) -> Approval {
         Approval::Deny
     }
 }
 
+/// Standing approval: every human-only action is allowed
+/// without asking. Only constructed for the explicit
+/// `--approve-all` opt-in; the default paths ask per attempt
+/// or deny.
 pub struct AllowGate;
 impl ApprovalGate for AllowGate {
-    fn approve(&self, _action: &str) -> Approval {
+    fn approve(&self, _request: &ApprovalRequest) -> Approval {
         Approval::Allow
     }
 }
@@ -834,7 +949,37 @@ impl ToolRegistry {
         };
         if let Some(pat) = self.human_only_match(name, input) {
             let subject = tool.gate_subject(input);
-            match self.gate.approve(&subject) {
+            // The exact scope of this one attempt. The sandbox
+            // wraps shell commands only, so for any other tool
+            // the request says so plainly instead of implying
+            // the policy bounds it.
+            let sandbox = if name == "bash" {
+                ctx.sandbox.approval_description()
+            } else {
+                format!(
+                    "not applied to the '{name}' tool — the OS sandbox wraps shell commands only (policy: {}); this tool runs outside it",
+                    ctx.sandbox.describe()
+                )
+            };
+            let request = ApprovalRequest {
+                tool: name.to_string(),
+                subject: subject.clone(),
+                pattern: pat.clone(),
+                cwd: Some(ctx.cwd.clone()),
+                sandbox: Some(sandbox),
+                write_scope: match &self.write_scope {
+                    Some(patterns) => ApprovalWriteScope::Declared(patterns.clone()),
+                    None => ApprovalWriteScope::Undeclared,
+                },
+            };
+            if let Some(reason) = request.unestablished_reason() {
+                return ToolOutput::err(format!(
+                    "human-only action blocked: the approval scope cannot be established ({reason}), so there is nothing exact for a human to approve. It was not executed."
+                ));
+            }
+            // Consulted fresh for this attempt; no approval is
+            // cached, so an identical retry asks again.
+            match self.gate.approve(&request) {
                 Approval::Allow => {}
                 Approval::Deny => {
                     return ToolOutput::err(format!(
@@ -922,6 +1067,158 @@ mod tests {
             .await;
         assert!(out.is_error);
         assert!(out.content.contains("human-only"));
+    }
+
+    /// A gate that records every request it is consulted with
+    /// and allows each one — the counting gate that proves
+    /// approval is per attempt, never cached.
+    struct CountingGate {
+        requests: std::sync::Mutex<Vec<ApprovalRequest>>,
+    }
+
+    impl ApprovalGate for CountingGate {
+        fn approve(&self, request: &ApprovalRequest) -> Approval {
+            self.requests.lock().unwrap().push(request.clone());
+            Approval::Allow
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_is_one_attempt_with_exact_scope_and_never_cached() {
+        // Two identical human-only calls must consult the gate
+        // twice: approving the first attempt approves nothing
+        // about the second. (`echo git push` matches the
+        // human-only pattern but only prints, so the allowed
+        // attempts are harmless.)
+        let gate = Arc::new(CountingGate {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut reg = ToolRegistry::new(gate.clone());
+        reg.write_scope = Some(vec!["src/**".to_string()]);
+        let dir = std::env::temp_dir().join(format!("oah-approve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+        for _ in 0..2 {
+            let out = reg
+                .execute(&ctx, "bash", &json!({"command": "echo git push"}))
+                .await;
+            assert!(!out.is_error, "{}", out.content);
+        }
+        let requests = gate.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "a retry must ask again, not reuse approval"
+        );
+        for request in requests.iter() {
+            assert_eq!(request.tool, "bash");
+            assert_eq!(request.subject, "bash: echo git push");
+            assert_eq!(request.pattern, "git push");
+            assert_eq!(request.cwd.as_deref(), Some(dir.as_path()));
+            let sandbox = request.sandbox.as_deref().unwrap();
+            assert!(sandbox.contains("off"), "{sandbox}");
+            assert!(sandbox.contains("network unrestricted"), "{sandbox}");
+            assert!(
+                sandbox.contains("saved credential locations visible"),
+                "{sandbox}"
+            );
+            assert_eq!(
+                request.write_scope,
+                ApprovalWriteScope::Declared(vec!["src/**".to_string()])
+            );
+            // What the human is shown carries the same scope,
+            // and states the one-attempt limit.
+            let shown = request.describe_scope();
+            assert!(shown.contains("tool: bash"), "{shown}");
+            assert!(shown.contains("action: bash: echo git push"), "{shown}");
+            assert!(
+                shown.contains("matched human-only pattern: git push"),
+                "{shown}"
+            );
+            assert!(
+                shown.contains(&format!("working directory: {}", dir.display())),
+                "{shown}"
+            );
+            assert!(shown.contains("sandbox: off"), "{shown}");
+            assert!(shown.contains("write scope: declared [src/**]"), "{shown}");
+            assert!(shown.contains("this one attempt only"), "{shown}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn approval_scope_marks_unknowns_plainly() {
+        // A call site that cannot establish the cwd, sandbox, or
+        // write scope says so — unknowns are never dressed up as
+        // known bounds, and undeclared is not unknown.
+        let request = ApprovalRequest {
+            tool: "team".to_string(),
+            subject: "team: spawn".to_string(),
+            pattern: "team: spawn".to_string(),
+            cwd: None,
+            sandbox: None,
+            write_scope: ApprovalWriteScope::Unknown,
+        };
+        let shown = request.describe_scope();
+        assert!(shown.contains("working directory: unknown"), "{shown}");
+        assert!(shown.contains("sandbox: unknown"), "{shown}");
+        assert!(shown.contains("write scope: unknown"), "{shown}");
+        let undeclared = ApprovalRequest {
+            write_scope: ApprovalWriteScope::Undeclared,
+            ..request
+        };
+        let shown = undeclared.describe_scope();
+        assert!(shown.contains("write scope: none declared"), "{shown}");
+    }
+
+    /// A tool whose gate subject is empty: matched by name, but
+    /// there is nothing exact for a human to approve.
+    struct EmptySubjectTool;
+
+    #[async_trait]
+    impl Tool for EmptySubjectTool {
+        fn def(&self) -> ToolDef {
+            ToolDef {
+                name: "emptytool".to_string(),
+                description: "test tool with an empty gate subject".to_string(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn gate_subject(&self, _input: &Value) -> String {
+            String::new()
+        }
+        async fn run(&self, _ctx: &ToolContext, _input: &Value) -> ToolOutput {
+            ToolOutput::ok("ran")
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_subject_denies_without_consulting_the_gate() {
+        // Even a gate that would allow everything (the
+        // --approve-all standing approval) is not consulted:
+        // an unidentifiable action has no scope to approve.
+        let gate = Arc::new(CountingGate {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut reg = ToolRegistry::new(gate.clone());
+        reg.human_only = vec!["emptytool".to_string()];
+        reg.register_external(Box::new(EmptySubjectTool));
+        let out = reg
+            .execute(&ToolContext::default(), "emptytool", &json!({}))
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("scope cannot be established"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("empty subject"), "{}", out.content);
+        assert_eq!(gate.requests.lock().unwrap().len(), 0);
     }
 
     #[test]

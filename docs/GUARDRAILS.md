@@ -20,8 +20,13 @@ change itself. When in doubt, the item stays.
    may never do alone — pushes, publishes, credential and
    sign-in steps, and the other configured patterns — are denied
    in the tool layer, before execution, and the denial is
-   recorded. Interactive-auth blocks pause for a human
-   (`docs/HUMAN-WAITS.md`); the harness never runs a sign-in
+   recorded. Approval is one attempt with its exact scope shown
+   (tool, action, matched pattern, working directory, sandbox,
+   write scope; unknowns named as unknown) and is never cached —
+   a retry asks again. The only standing approval is the user's
+   explicit `--approve-all`; an action whose scope cannot be
+   established is denied without asking. Interactive-auth blocks
+   pause for a human (`docs/HUMAN-WAITS.md`); the harness never runs a sign-in
    itself and never touches credential material.
    *Where:* the tool registry's gate (`src/tools.rs` and the
    registry setup in `src/main.rs`), `src/humanwait.rs`.

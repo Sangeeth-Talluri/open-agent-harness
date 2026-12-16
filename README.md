@@ -564,7 +564,15 @@ each credential comes from (never the secret).
 - **Human-only list** — configurable actions the agent may never do
   alone (`git push`, `git merge`, `rm -rf`, `terraform destroy`, …),
   enforced in the tool layer: denied non-interactively, asked about
-  interactively, allowed only with an explicit `--approve-all`.
+  interactively, allowed without asking only with an explicit
+  `--approve-all` — the standing-approval opt-in. Otherwise approval
+  is one attempt with its exact scope shown: the tool, the action,
+  the pattern that matched, the working directory, the sandbox
+  (mode, network, credential visibility, writable roots — or that
+  it does not apply to this tool), and the declared write scope,
+  with unknowns named as unknown. Nothing is cached, so a retry of
+  the identical call asks again; an action whose scope cannot be
+  established (e.g. an empty subject) is denied without asking.
   Pattern matching normalizes separators, so a gated command
   re-issued as data through a wrapper tool is still caught — a fix
   made after live testing proved the wrapped form could evade the

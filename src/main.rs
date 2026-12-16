@@ -37,7 +37,7 @@ use open_agent_harness::skills::{SkillCatalog, SkillTool};
 use open_agent_harness::spec;
 use open_agent_harness::tools::{
     mcp::{McpClient, McpServerConfig},
-    AllowGate, Approval, ApprovalGate, DenyGate, ToolRegistry,
+    AllowGate, Approval, ApprovalGate, ApprovalRequest, DenyGate, ToolRegistry,
 };
 use open_agent_harness::types::{Message, Usage};
 use open_agent_harness::ui;
@@ -594,7 +594,10 @@ struct RunArgs {
     /// Stream the model's text as it arrives (providers that support it).
     #[arg(long)]
     stream: bool,
-    /// Approve human-only actions without asking (dangerous; off by default).
+    /// Standing approval: approve every human-only action
+    /// without asking (dangerous; off by default). Without it,
+    /// approval is one attempt at a time — each human-only call
+    /// asks with its exact scope, and a retry asks again.
     #[arg(long)]
     approve_all: bool,
     /// Ask before human-only actions (default in chat; in `run` the default is deny).
@@ -857,7 +860,7 @@ fn compact_json(v: &serde_json::Value) -> String {
 struct PromptGate;
 
 impl ApprovalGate for PromptGate {
-    fn approve(&self, action: &str) -> Approval {
+    fn approve(&self, request: &ApprovalRequest) -> Approval {
         // The step spinner owns the stderr line while a step
         // runs and repaints on its own thread; a bare eprint
         // here was overwritten and scrolled away before the
@@ -867,7 +870,10 @@ impl ApprovalGate for PromptGate {
         // screen. No-op when output is not rich (no spinner is
         // registered), so piped behavior is byte-identical.
         let _suspension = ui::suspend_spinners();
-        eprint!("\nHuman-only action requested: {action}\nAllow it this once? [y/N] ");
+        eprint!(
+            "\nHuman-only action requested:\n{}\nAllow this one attempt? [y/N] ",
+            request.describe_scope()
+        );
         let _ = std::io::stderr().flush();
         // Single keypress where the terminal allows it (unix
         // TTY, raw mode): the feel of the single-owner-terminal
@@ -3384,7 +3390,10 @@ struct LoopArgs {
     /// Script file for the fake provider (--provider fake).
     #[arg(long)]
     script: Option<PathBuf>,
-    /// Approve human-only actions without asking (dangerous; off by default).
+    /// Standing approval: approve every human-only action
+    /// without asking (dangerous; off by default). Without it,
+    /// approval is one attempt at a time — each human-only call
+    /// asks with its exact scope, and a retry asks again.
     #[arg(long)]
     approve_all: bool,
     /// Ask before human-only actions (default in a loop is deny).
@@ -3461,7 +3470,10 @@ struct AutoArgs {
     /// (verifier is then advisory-only).
     #[arg(long)]
     single_model: bool,
-    /// Approve human-only actions without asking (dangerous; off by default).
+    /// Standing approval: approve every human-only action
+    /// without asking (dangerous; off by default). Without it,
+    /// approval is one attempt at a time — each human-only call
+    /// asks with its exact scope, and a retry asks again.
     #[arg(long)]
     approve_all: bool,
     /// Do not attach the tool-output index for this run (auto

@@ -39,7 +39,9 @@ use crate::provider::Provider;
 use crate::session::{SessionEvent, SessionWriter};
 use crate::skills::SKILL_TOOL_NAME;
 use crate::team::{Delivery, MessageKind, Team, TeamMessage};
-use crate::tools::{Approval, ToolContext, ToolOutput, ToolRegistry};
+use crate::tools::{
+    Approval, ApprovalRequest, ApprovalWriteScope, ToolContext, ToolOutput, ToolRegistry,
+};
 use crate::trace::{Span, Trace, TraceBuilder};
 use crate::types::*;
 
@@ -2509,7 +2511,33 @@ impl Agent {
             if crate::tools::matches_pattern(pat, subject)
                 || crate::tools::matches_pattern(pat, name)
             {
-                return match self.tools.gate.approve(subject) {
+                // The exact scope this call site can honestly
+                // state: the tool, subject, and pattern, and the
+                // session working directory. These are loop
+                // tools, not shell commands, so the OS sandbox
+                // does not apply to them; the write scope that
+                // will govern any work they set in motion is not
+                // established here and is marked unknown rather
+                // than borrowed from the registry.
+                let request = ApprovalRequest {
+                    tool: name.to_string(),
+                    subject: subject.to_string(),
+                    pattern: pat.clone(),
+                    cwd: Some(self.tool_ctx.cwd.clone()),
+                    sandbox: Some(
+                        "not applied — this is a loop tool, not a shell command; it runs in-process and the OS sandbox wraps shell commands only"
+                            .to_string(),
+                    ),
+                    write_scope: ApprovalWriteScope::Unknown,
+                };
+                if let Some(reason) = request.unestablished_reason() {
+                    return Some(format!(
+                        "human-only action blocked: the approval scope cannot be established ({reason}), so there is nothing exact for a human to approve. It was not executed."
+                    ));
+                }
+                // Consulted fresh for this attempt; no approval
+                // is cached, so an identical retry asks again.
+                return match self.tools.gate.approve(&request) {
                     Approval::Allow => None,
                     Approval::Deny => Some(format!(
                         "human-only action blocked: '{subject}' matches human-only pattern '{pat}'. This action needs a human; it was not executed."

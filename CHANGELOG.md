@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.7.20 — 2026-12-16
+
+Approval is one attempt with its exact scope shown: the
+human-only gate no longer asks about a bare action string, and
+approving once approves nothing about a retry.
+
+- **New `ApprovalRequest`** (`src/tools.rs`): the gate now
+  receives the tool, the subject (what exactly would run), the
+  human-only pattern that matched, the working directory, a
+  sandbox description, and the declared write scope.
+  `ApprovalGate::approve` takes the request; `DenyGate`,
+  `AllowGate`, and the interactive prompt are updated, as are
+  both call sites — the tool registry and the loop tools
+  (team/context) in `src/agent.rs`.
+- **The prompt shows the scope:** tool, action, matched
+  pattern, working directory, sandbox, and write scope, ending
+  with "approval covers this one attempt only — a retry asks
+  again" and "Allow this one attempt? [y/N]". For shell
+  commands the sandbox line states the consequences (mode,
+  writable roots, network, credential visibility — including
+  that sandbox-off means your permissions, unrestricted
+  network, and visible saved credentials); for other tools it
+  says plainly that the sandbox wraps shell commands only and
+  does not bound this tool. The loop-tool call site states
+  what it knows (tool, subject, pattern, session working
+  directory, sandbox not applied) and marks the write scope
+  unknown rather than inventing one. Undeclared scope ("none
+  declared") and unknown scope are different facts and render
+  differently.
+- **Never cached, proven:** approval was already per-call;
+  now a counting-gate test pins it — two identical human-only
+  calls consult the gate twice, each request carrying tool,
+  subject, pattern, cwd, sandbox, and write scope. The only
+  standing approval remains the explicit `--approve-all`
+  opt-in, now documented as such in `--help` and the README.
+- **Fails closed on unstatable scope:** an empty tool name,
+  subject, or pattern is denied without consulting the gate —
+  there is nothing exact for a human to approve, and standing
+  approval does not cover an unidentifiable action.
+- Honest limits: the scope shown is the scope the harness
+  controls. A shell command can still do anything its sandbox
+  state allows (with the sandbox off, that is anything you
+  can do), the write scope bounds `write`/`edit` only, and a
+  remote tool's real effects remain whatever that server does
+  with the arguments shown. Showing the scope makes the
+  decision informed; it does not shrink what an approved
+  attempt can do.
+- 600 tests.
+
 ## 0.7.19 — 2026-12-15
 
 Instruction files pinned by hash: `oah audit-files` gains a
