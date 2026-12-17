@@ -305,3 +305,54 @@ fn chat_resume_by_path_still_works() {
     assert!(text.contains("resumed 2 messages from"), "{text}");
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn chat_resume_interrupted_turn_warns_once_and_records_it() {
+    // A session that ended mid-turn: a recorded tool call with
+    // no recorded result. Resume must warn that it may have
+    // already run, record an interrupted_turn event plus the
+    // unknown-outcome context note, and not warn again on the
+    // next resume.
+    let (root, home, data) = fixture("interrupted");
+    let sessions = data.join("oah").join("sessions");
+    let path = write_session(
+        &sessions,
+        "session-crash.jsonl",
+        &[
+            msg(Message::user_text("push it")),
+            msg(Message {
+                role: open_agent_harness::types::Role::Assistant,
+                content: vec![open_agent_harness::types::Content::ToolUse {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "git push origin main"}),
+                    thought_signature: None,
+                }],
+            }),
+        ],
+        1_796_600_000,
+    );
+    let mut cmd = oah(&home, &data, &home);
+    cmd.arg("chat").arg("--resume").arg(&path);
+    let out = run_with_stdin(cmd, "/exit\n", 60);
+    let text = combined(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("ended mid-turn"), "{text}");
+    assert!(text.contains("may have already run"), "{text}");
+    assert!(text.contains("bash: git push origin main"), "{text}");
+    let recorded = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        recorded.contains("\"type\":\"interrupted_turn\""),
+        "{recorded}"
+    );
+    assert!(recorded.contains("outcome unknown"), "{recorded}");
+    // Second resume: the recorded note settled it — no repeat
+    // warning about the same call.
+    let mut cmd = oah(&home, &data, &home);
+    cmd.arg("chat").arg("--resume").arg(&path);
+    let out = run_with_stdin(cmd, "/exit\n", 60);
+    let text = combined(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(!text.contains("ended mid-turn"), "{text}");
+    std::fs::remove_dir_all(&root).ok();
+}

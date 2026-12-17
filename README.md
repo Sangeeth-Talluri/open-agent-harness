@@ -713,7 +713,14 @@ each credential comes from (never the secret).
   dropped), and `oah sessions resume <n>` — or
   `oah chat --resume <n>` — continues one by number. An
   existing path always wins over a number, and chat names its
-  session's number at start so the two connect. Session files
+  session's number at start so the two connect. If a session
+  ended mid-turn — the last recorded tool call has no recorded
+  result, or the file's last line is truncated — resume warns
+  that the action may have already run before the crash,
+  records an `interrupted_turn` event, and tells the model the
+  outcome is unknown so it verifies the current state before
+  repeating any side-effecting action instead of silently
+  re-running it. Session files
   also record each request's usage (cached tokens included)
   and every failed request as a typed error (`quota`,
   `rate_limit`, `auth`, `context_length`, `network`,

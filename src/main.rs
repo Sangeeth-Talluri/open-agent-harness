@@ -581,7 +581,10 @@ struct RunArgs {
     session: Option<PathBuf>,
     /// Resume an existing session file (loads its messages),
     /// or a session number from `oah sessions` (an existing
-    /// path always wins over a number).
+    /// path always wins over a number). If the session ended
+    /// mid-turn, resume warns that the last action may have
+    /// already run and tells the model to verify state
+    /// before repeating it.
     #[arg(long)]
     resume: Option<PathBuf>,
     /// Where to write the OpenAgentEval-format trace (default: traces dir).
@@ -2726,6 +2729,22 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
             {
                 return Ok(code);
             }
+        } else if let Some(interrupted) = session::interrupted_tail(resume) {
+            // The session ended mid-turn: the last recorded
+            // action has no recorded result and may have
+            // already run before the crash. Warn the human,
+            // record the finding, and hand the model the
+            // unknown outcome as context — resuming must not
+            // silently replay or re-run it. (A pending human
+            // wait above is the known paused state and owns
+            // its resume; this is the unknown one.)
+            eprintln!("{}", interrupted.warning());
+            let note = interrupted.context_message();
+            let _ = writer.write_event(&interrupted.event());
+            let _ = writer.write_event(&SessionEvent::Message {
+                message: note.clone(),
+            });
+            messages.push(note);
         }
     }
     if interactive {
@@ -4474,6 +4493,25 @@ async fn cmd_auto(args: AutoArgs) -> Result<i32> {
 
     // ---- resume: answer the pending ask before driving ----
     if resuming {
+        // Crash-resume guard: with no pending ask (the known
+        // paused state), an interrupted session tail means
+        // the last recorded action may have already run
+        // before the crash, while its track will simply
+        // re-run. Warn and record the finding; auto workers
+        // get fresh prompts, so this surfaces to the human
+        // rather than into a replayed context.
+        if state.ask.is_none() {
+            if let Some(interrupted) = session::interrupted_tail(&session_path) {
+                eprintln!("{}", interrupted.warning());
+                eprintln!(
+                    "[oah] auto: unfinished tracks will re-run — check the state above before letting side effects repeat"
+                );
+                let _ = writer.write_event(&interrupted.event());
+                let _ = writer.write_event(&SessionEvent::Message {
+                    message: interrupted.context_message(),
+                });
+            }
+        }
         if let Some(ask) = state.ask.clone() {
             state.ask = None;
             match &ask {

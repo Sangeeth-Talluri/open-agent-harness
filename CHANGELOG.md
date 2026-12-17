@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.7.21 — 2026-12-17
+
+Crash-resume guard: a session that ended mid-turn no longer
+resumes as if the last action simply had not happened.
+
+- **Interrupted-tail detection** (`src/session.rs`,
+  `interrupted_tail`, patterned on `pending_human_wait`):
+  the last assistant tool call(s) with no matching recorded
+  result — and nothing after them that moved the
+  conversation on — are in flight; a truncated/corrupt
+  final line (died mid-write) is reported as an unknown
+  tail even when no call was recorded. Partial results
+  report only the unanswered calls; rewinds are replayed,
+  so a rewound-away call is not reported. A final assistant
+  text, a final user message (died during the model call),
+  and answered calls are clean tails, not interruptions.
+- **Resume warns and tells the model** (`oah run`/`oah
+  chat --resume`, `oah sessions resume`): the warning names
+  each in-flight call (`bash: git push origin main` —
+  input redacted and capped) and says it may have already
+  run before the interruption. The model gets one labelled
+  unknown-outcome tool result per call — which also keeps
+  the replayed history well-formed — instructing it to
+  verify the current state before repeating any
+  side-effecting action, never posing as a real result;
+  a truncated-only tail gets a plain note instead. An
+  `interrupted_turn` session event records the finding, so
+  the warning is never silent and the next resume does not
+  warn again about the same call. A pending human wait
+  still owns its resume first — that is the known paused
+  state; this guard is for the unknown one.
+- **`oah auto --resume`** warns and records the same event
+  when no human ask is pending, since unfinished tracks
+  re-run and a crashed action may repeat.
+- Honest limits: the guard knows only what the session
+  file recorded — it cannot tell whether an in-flight call
+  ran, partly ran, or never started, and says so rather
+  than guessing. Corrupt lines before the last are ignored
+  exactly as message replay ignores them; only the final
+  line reads as a crash truncation. In `oah auto` the
+  warning reaches the human and the session file, not the
+  fresh worker prompts. Verification before repeating is
+  an instruction to the model, not a mechanical block.
+- 607 tests.
+
 ## 0.7.20 — 2026-12-16
 
 Approval is one attempt with its exact scope shown: the
