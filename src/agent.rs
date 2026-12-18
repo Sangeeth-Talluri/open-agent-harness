@@ -1479,6 +1479,19 @@ impl Agent {
                         .await;
                     (content, is_error, None)
                 };
+                // Secret redaction, once, right after execution:
+                // every tool path (registry, subagent, team,
+                // scratchpad, index, prune, and the loop's own
+                // denials) converges here, so redacting `output`
+                // at this point covers everything downstream —
+                // the model, the session file, the trace span,
+                // the post_tool event, the tool-output index, and
+                // the failure signature. Files on disk are
+                // untouched; only what the harness forwards
+                // changes. The human-only denial marker and error
+                // text survive: redaction replaces secret values,
+                // never the surrounding words.
+                let output = crate::memory::redact_secrets(&output);
                 // Human-only denials are recorded structurally on
                 // the outcome (not just as tool-result text), so a
                 // caller cycling work (`oah loop`) can stop at the
@@ -5519,6 +5532,92 @@ mod tests {
             .unwrap_or_default();
         assert!(system.starts_with(crate::lean::LEAN_PROMPT), "{system}");
         assert!(system.contains("[context meter]"), "{system}");
+    }
+
+    #[tokio::test]
+    async fn tool_output_is_secret_redacted_before_model_trace_and_index() {
+        // A command that prints a credential: the raw value must
+        // reach neither the model's next request, nor the trace
+        // span, nor the tool-output index — only the marker,
+        // with the key name still visible.
+        let dir = std::env::temp_dir().join(format!("oah-redact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("s.jsonl.toolindex.jsonl");
+        let mut config = AgentConfig::default();
+        config.tool_index = Some(idx.clone());
+        let secret = "abcd1234efgh5678";
+        let provider = Arc::new(FakeProvider::new(vec![
+            ScriptStep {
+                text: None,
+                tool_calls: vec![ScriptToolCall {
+                    name: "bash".into(),
+                    input: json!({"argv": ["echo", format!("API_KEY={secret}")]}),
+                }],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+            ScriptStep {
+                text: Some("done".into()),
+                tool_calls: vec![],
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.001),
+            },
+        ]));
+        let tools = Arc::new(ToolRegistry::new(Arc::new(AllowGate)));
+        let mut agent = Agent::new(provider.clone(), "fake-1", tools, config);
+        agent.tool_ctx.cwd = dir.clone();
+        let out = agent
+            .run(
+                "redact1",
+                vec![Message::user_text("start")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        // The model saw the redacted result in its second
+        // request. (The tool *input* still names the value — the
+        // model wrote that command itself. What must be clean is
+        // the tool *result* the harness forwards back.)
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let second = serde_json::to_value(&calls[1].messages).unwrap();
+        let result_text = second
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+            .filter(|c| c["type"] == "tool_result")
+            .map(|c| c["content"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !result_text.contains(secret),
+            "secret reached the model: {result_text}"
+        );
+        assert!(
+            result_text.contains("API_KEY=[redacted-secret]"),
+            "redacted result must reach the model: {result_text}"
+        );
+        drop(calls);
+        // The trace span carries the redacted output.
+        let tool_span = out.trace.spans.iter().find(|s| s.kind == "tool").unwrap();
+        let span_out = tool_span.outputs.to_string();
+        assert!(!span_out.contains(secret), "secret in trace: {span_out}");
+        assert!(span_out.contains("[redacted-secret]"), "{span_out}");
+        // The tool-output index record is redacted too.
+        let records = crate::toolindex::load(&idx);
+        assert_eq!(records.len(), 1, "records: {records:?}");
+        assert!(!records[0].output.contains(secret), "{}", records[0].output);
+        assert!(
+            records[0].output.contains("API_KEY=[redacted-secret]"),
+            "{}",
+            records[0].output
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

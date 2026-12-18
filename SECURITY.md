@@ -27,7 +27,13 @@ follow in a release note.
   store, or provider-native chains, and are never printed by
   `oah auth status` or written to traces. `oah discover --import`
   writes env-var *name references* for secret-looking values, never
-  the values themselves.
+  the values themselves. Tool output is secret-redacted (assigned
+  secret-named values, JWTs, URL passwords, `Authorization:`
+  values, and well-known key shapes) before it reaches the model,
+  the session file, traces, events, or the tool-output index —
+  shape matching with honest limits, not a guarantee: a secret in
+  an innocuously-named, short, split, or encoded value can still
+  pass, so do not print credentials on purpose.
 - Hooks are your own shell commands and run with your permissions;
   the harness bounds them (timeout, output cap, `pre_tool` deny) but
   does not vet them.

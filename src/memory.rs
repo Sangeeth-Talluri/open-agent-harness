@@ -811,28 +811,352 @@ pub fn recall_for_task(store: &MemoryStore, task: &str, limit: usize) -> Vec<Sco
     store.recall_for_task(task, limit)
 }
 
-/// Redact well-known credential shapes from text bound for the
-/// memory store: cloud access keys, private-key blocks, bearer
-/// tokens, and common API-key prefixes. Deliberately narrow —
-/// shapes with near-zero false positives, never prose.
+/// The marker that replaces a redacted secret value. The key
+/// name (and, for URLs, the user and host) stays visible so the
+/// text remains readable; only the value is gone.
+pub const REDACTED_SECRET: &str = "[redacted-secret]";
+
+/// Split a config key into lowercase word components on `_`, `-`,
+/// `.`, and camelCase transitions: `AWS_SECRET_ACCESS_KEY` →
+/// `[aws, secret, access, key]`, `clientSecret` →
+/// `[client, secret]`, `secretary` → `[secretary]`.
+fn key_components(key: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in key.chars() {
+        if c == '_' || c == '-' || c == '.' {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        } else if c.is_ascii_uppercase() && prev_lower {
+            out.push(std::mem::take(&mut cur));
+            cur.push(c.to_ascii_lowercase());
+            prev_lower = false;
+        } else {
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            cur.push(c.to_ascii_lowercase());
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Is this key name one whose assigned value is a secret? The
+/// secret word must be a whole component in the deciding
+/// position — the last component (`DB_PASSWORD`, `access_token`,
+/// `clientSecret`), a known `*_key` pair (`api_key`,
+/// `AWS_SECRET_ACCESS_KEY`, `private_key`), or either of those
+/// with a trailing `hash`/`value` (`password_hash`). That is
+/// what keeps `token_count`, `password_policy`, `secretary`, and
+/// `tokenizer` out: their secret-looking word is not the thing
+/// being assigned.
+fn is_secret_key(key: &str) -> bool {
+    let comps = key_components(key);
+    let comps: &[String] = match comps.last().map(|s| s.as_str()) {
+        Some("hash") | Some("value") if comps.len() > 1 => &comps[..comps.len() - 1],
+        _ => &comps,
+    };
+    let Some(last) = comps.last().map(|s| s.as_str()) else {
+        return false;
+    };
+    if matches!(
+        last,
+        "password"
+            | "passwd"
+            | "passphrase"
+            | "pwd"
+            | "secret"
+            | "token"
+            | "apikey"
+            | "credential"
+            | "credentials"
+            | "authorization"
+    ) {
+        return true;
+    }
+    if last == "key" && comps.len() >= 2 {
+        return matches!(
+            comps[comps.len() - 2].as_str(),
+            "api" | "access" | "private" | "secret" | "encryption" | "signing" | "auth"
+        );
+    }
+    false
+}
+
+/// Values that are obviously not a live secret: placeholders,
+/// examples, references to where the secret lives (`${VAR}`,
+/// `$VAR`, `<...>`, `{{...}}`), and status words. Redacting
+/// these would only destroy information.
+fn is_placeholder_value(value: &str) -> bool {
+    let v = value.trim();
+    let lower = v.to_ascii_lowercase();
+    if v.is_empty()
+        || v.starts_with('<')
+        || v.starts_with("${")
+        || v.starts_with("{{")
+        || (v.starts_with('$')
+            && v[1..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        || v.chars()
+            .all(|c| c == 'x' || c == 'X' || c == '*' || c == '.')
+    {
+        return true;
+    }
+    const PLACEHOLDERS: &[&str] = &[
+        "example",
+        "changeme",
+        "change-me",
+        "change_me",
+        "placeholder",
+        "redacted",
+        "[redacted",
+        "your-",
+        "your_",
+        "insert",
+        "sample",
+        "dummy",
+        "todo",
+        "tbd",
+        "null",
+        "none",
+        "true",
+        "false",
+        "n/a",
+        "required",
+        "optional",
+        "enabled",
+        "disabled",
+        "provided",
+        "missing",
+        "invalid",
+        "expired",
+        "pass",
+        "password",
+    ];
+    PLACEHOLDERS.iter().any(|p| lower.starts_with(p))
+}
+
+/// Should an assigned value be redacted? `colon_form` is the
+/// weaker `key: value` shape, which also appears in prose
+/// ("token: authentication failed"), so there the value must
+/// also look secret-shaped — a digit, a symbol, mixed case, or
+/// long — unless the key is a password key, where a plain long
+/// word is exactly what a password looks like. The `=` and
+/// quoted forms are assignment shapes, not prose, and need only
+/// length and a non-placeholder value. Short values are never
+/// redacted: below eight characters the false-positive cost
+/// beats the leak.
+fn assignment_value_is_secret(key: &str, value: &str, colon_form: bool) -> bool {
+    let v = value.trim();
+    if v.chars().count() < 8 || is_placeholder_value(v) {
+        return false;
+    }
+    // A time or date (`token: 12:30:45`) is not a secret.
+    if v.chars()
+        .all(|c| c.is_ascii_digit() || c == ':' || c == '.' || c == '-')
+    {
+        return false;
+    }
+    if !colon_form {
+        return true;
+    }
+    let comps = key_components(key);
+    if matches!(
+        comps.last().map(|s| s.as_str()),
+        Some("password") | Some("passwd") | Some("passphrase") | Some("pwd")
+    ) {
+        return true;
+    }
+    v.chars().count() >= 16
+        || v.chars().any(|c| c.is_ascii_digit())
+        || v.chars().any(|c| !c.is_ascii_alphanumeric())
+        || (v.chars().any(|c| c.is_ascii_lowercase()) && v.chars().any(|c| c.is_ascii_uppercase()))
+}
+
+/// Redact well-known credential shapes from text the harness
+/// forwards — memory writes, error messages, summaries, and
+/// tool output on its way to the model, the session file, trace
+/// spans, lifecycle events, and the tool-output index. Covers
+/// cloud access keys, private-key blocks, bearer tokens, common
+/// API-key prefixes, JWTs, `Authorization:` header values,
+/// passwords embedded in URLs (user and host stay visible), and
+/// values assigned to secret-named keys in `KEY=value`,
+/// `KEY: value`, JSON `"key": "value"`, and `--flag value`
+/// forms (the key name stays visible). Deliberately narrow —
+/// shapes with near-zero false positives, never prose: a bare
+/// mention of the word "token", a short value, and placeholders
+/// like `example`/`changeme`/`<redacted>` are left alone. This
+/// only changes what the harness forwards; files on disk are
+/// untouched.
 pub fn redact_secrets(text: &str) -> String {
     use std::sync::OnceLock;
-    static PATTERNS: OnceLock<Vec<regex::Regex>> = OnceLock::new();
-    let patterns = PATTERNS.get_or_init(|| {
+    // Whole-match shapes: the entire match is the secret.
+    static WHOLE: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    let whole = WHOLE.get_or_init(|| {
         [
             r"AKIA[0-9A-Z]{16}",
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
             r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{16,}",
             r"\b(?:sk|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9._-]{16,}",
+            // JWT: three base64url segments, header starting eyJ.
+            r"\beyJ[A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_-]{8,}={0,2}\b",
         ]
         .iter()
         .filter_map(|p| regex::Regex::new(p).ok())
         .collect()
     });
     let mut out = text.to_string();
-    for re in patterns {
-        out = re.replace_all(&out, "[redacted-secret]").into_owned();
+    for re in whole {
+        out = re.replace_all(&out, REDACTED_SECRET).into_owned();
     }
+
+    // Authorization header values (Basic/Digest/Token schemes and
+    // bare long values). Bearer is already handled above; the
+    // header name stays, the credential goes.
+    static AUTH_HEADER: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    let auth_header = AUTH_HEADER.get_or_init(|| {
+        [
+            r"(?i)(authorization\s*:\s*)(?:basic|digest|token)\s+[A-Za-z0-9._~+/=-]{8,}",
+            r"(?im)^([ \t]*authorization\s*:\s*)[A-Za-z0-9._~+/=-]{16,}",
+        ]
+        .iter()
+        .filter_map(|p| regex::Regex::new(p).ok())
+        .collect()
+    });
+    for re in auth_header {
+        out = re
+            .replace_all(&out, |caps: &regex::Captures| {
+                format!("{}{}", &caps[1], REDACTED_SECRET)
+            })
+            .into_owned();
+    }
+
+    // Passwords embedded in URLs: scheme://user:pass@host keeps
+    // the scheme, user, and host. A bare host:port has no `@`
+    // and never matches.
+    static URL_PASSWORD: OnceLock<regex::Regex> = OnceLock::new();
+    let url_password = URL_PASSWORD.get_or_init(|| {
+        regex::Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)")
+            .expect("static regex")
+    });
+    out = url_password
+        .replace_all(&out, |caps: &regex::Captures| {
+            let pass = &caps[2];
+            if pass.chars().count() >= 4 && !is_placeholder_value(pass) {
+                format!("{}{}{}", &caps[1], REDACTED_SECRET, &caps[3])
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
+
+    // Values assigned to secret-named keys. The closure
+    // validates the key name and the value shape, returning the
+    // match unchanged otherwise, so only the value is replaced
+    // and the key name stays visible. (Separate double- and
+    // single-quote patterns: the regex crate has no
+    // backreferences.)
+    static QUOTED_KEY: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    let quoted_key = QUOTED_KEY.get_or_init(|| {
+        [
+            r#"(?i)"([A-Za-z][A-Za-z0-9_.\-]{1,63})"(\s*[:=]\s*)"([^"\n]{1,512})""#,
+            r"(?i)'([A-Za-z][A-Za-z0-9_.\-]{1,63})'(\s*[:=]\s*)'([^'\n]{1,512})'",
+        ]
+        .iter()
+        .filter_map(|p| regex::Regex::new(p).ok())
+        .collect()
+    });
+    for re in quoted_key {
+        out = re
+            .replace_all(&out, |caps: &regex::Captures| {
+                if is_secret_key(&caps[1])
+                    && assignment_value_is_secret(&caps[1], &caps[3], false)
+                {
+                    let q = &caps[0][..1];
+                    format!("{q}{}{q}{}{q}{}{q}", &caps[1], &caps[2], REDACTED_SECRET)
+                } else {
+                    caps[0].to_string()
+                }
+            })
+            .into_owned();
+    }
+
+    static QUOTED_VALUE: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    let quoted_value = QUOTED_VALUE.get_or_init(|| {
+        [
+            r#"(?i)\b([A-Za-z][A-Za-z0-9_.\-]{1,63})(\s*[:=]\s*)"([^"\n]{1,512})""#,
+            r"(?i)\b([A-Za-z][A-Za-z0-9_.\-]{1,63})(\s*[:=]\s*)'([^'\n]{1,512})'",
+        ]
+        .iter()
+        .filter_map(|p| regex::Regex::new(p).ok())
+        .collect()
+    });
+    for re in quoted_value {
+        out = re
+            .replace_all(&out, |caps: &regex::Captures| {
+                if is_secret_key(&caps[1])
+                    && assignment_value_is_secret(&caps[1], &caps[3], false)
+                {
+                    // The quote character sits right before the
+                    // value in the match.
+                    let q = &caps[0][caps[1].len() + caps[2].len()..][..1];
+                    format!("{}{}{q}{}{q}", &caps[1], &caps[2], REDACTED_SECRET)
+                } else {
+                    caps[0].to_string()
+                }
+            })
+            .into_owned();
+    }
+
+    static UNQUOTED: OnceLock<regex::Regex> = OnceLock::new();
+    let unquoted = UNQUOTED.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b([A-Za-z][A-Za-z0-9_.\-]{1,63})(\s*[:=]\s*)([^\s,;"'\]}]{1,512})"#,
+        )
+        .expect("static regex")
+    });
+    out = unquoted
+        .replace_all(&out, |caps: &regex::Captures| {
+            // Trailing sentence punctuation is not part of the
+            // value; keep it.
+            let raw = &caps[3];
+            let core = raw.trim_end_matches(['.', ')', ']', '!', '?']);
+            let trailing = &raw[core.len()..];
+            let colon_form = caps[2].contains(':');
+            if is_secret_key(&caps[1]) && assignment_value_is_secret(&caps[1], core, colon_form) {
+                format!("{}{}{}{}", &caps[1], &caps[2], REDACTED_SECRET, trailing)
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
+
+    // `--api-key value` flag form: the dashes make it an
+    // assignment shape even with a space separator.
+    static FLAG: OnceLock<regex::Regex> = OnceLock::new();
+    let flag = FLAG.get_or_init(|| {
+        regex::Regex::new(r#"(?i)(--[A-Za-z][A-Za-z0-9\-]{1,63})(\s+)([^\s,;"']{1,512})"#)
+            .expect("static regex")
+    });
+    out = flag
+        .replace_all(&out, |caps: &regex::Captures| {
+            let key = caps[1].trim_start_matches('-');
+            let raw = &caps[3];
+            let core = raw.trim_end_matches(['.', ')', ']', '!', '?']);
+            let trailing = &raw[core.len()..];
+            if is_secret_key(key) && assignment_value_is_secret(key, core, false) {
+                format!("{}{}{}{}", &caps[1], &caps[2], REDACTED_SECRET, trailing)
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
+
     out
 }
 
@@ -1346,6 +1670,115 @@ mod tests {
         // Ordinary prose is untouched.
         assert_eq!(redact_secrets("the deploy target is staging"), "the deploy target is staging");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn redact_secrets_covers_assignments_jwt_url_and_auth_header() {
+        // KEY=value: key stays visible, value goes. Namespaced
+        // and camelCase secret keys count too.
+        assert_eq!(
+            redact_secrets("API_KEY=abcd1234efgh5678 done"),
+            "API_KEY=[redacted-secret] done"
+        );
+        assert_eq!(
+            redact_secrets("export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY"),
+            "export AWS_SECRET_ACCESS_KEY=[redacted-secret]"
+        );
+        assert_eq!(
+            redact_secrets("clientSecret: abcdef123456"),
+            "clientSecret: [redacted-secret]"
+        );
+        assert_eq!(
+            redact_secrets("db_password = \"correct horse battery\""),
+            "db_password = \"[redacted-secret]\""
+        );
+        // KEY: value (YAML / log form).
+        assert_eq!(
+            redact_secrets("access_token: abcdef1234567890"),
+            "access_token: [redacted-secret]"
+        );
+        assert_eq!(
+            redact_secrets("password: hunter2hunter2"),
+            "password: [redacted-secret]"
+        );
+        // JSON form.
+        assert_eq!(
+            redact_secrets(r#"{"api_key": "abcd1234efgh5678", "region": "us-east-1"}"#),
+            r#"{"api_key": "[redacted-secret]", "region": "us-east-1"}"#
+        );
+        assert_eq!(
+            redact_secrets(r#"{"authorization": "Basic dXNlcjpwYXNzd29yZA=="}"#),
+            r#"{"authorization": "[redacted-secret]"}"#
+        );
+        // Connection-string form: semicolon ends the value.
+        assert_eq!(
+            redact_secrets("Server=db;Password=abcd1234efgh;Database=app"),
+            "Server=db;Password=[redacted-secret];Database=app"
+        );
+        // Flag form.
+        assert_eq!(
+            redact_secrets("deploy --api-key abcd1234efgh5678 --region us"),
+            "deploy --api-key [redacted-secret] --region us"
+        );
+        // JWT.
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        assert_eq!(
+            redact_secrets(&format!("session {jwt} ok")),
+            "session [redacted-secret] ok"
+        );
+        // Password in a URL: user and host stay.
+        assert_eq!(
+            redact_secrets("postgres://app:s3cretpass@db.internal:5432/app"),
+            "postgres://app:[redacted-secret]@db.internal:5432/app"
+        );
+        assert_eq!(
+            redact_secrets("https://example.com:8080/health"),
+            "https://example.com:8080/health"
+        );
+        // Authorization header values.
+        assert_eq!(
+            redact_secrets("Authorization: Basic dXNlcjpwYXNzd29yZA=="),
+            "Authorization: [redacted-secret]"
+        );
+        assert_eq!(
+            redact_secrets("curl -H 'Authorization: Bearer abcdef1234567890'"),
+            "curl -H 'Authorization: [redacted-secret]'"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_leaves_prose_short_and_placeholder_values() {
+        for untouched in [
+            // Bare mentions, no assignment.
+            "the token expired and the secret rotation finished",
+            "we discussed the password policy at length",
+            // Prose after a colon is not an assignment.
+            "token: authentication failed for this request",
+            "password: required for this endpoint",
+            // Short values.
+            "password=abc123",
+            "api_key: short",
+            // Placeholders and references.
+            "API_KEY=example123456789",
+            "password=changeme123",
+            "api_key=<redacted>",
+            "token=${MY_TOKEN}",
+            "secret=$MY_SECRET",
+            "api_key: your-api-key-here",
+            // Secret-looking words that are not the assigned thing.
+            "token_count=123456789",
+            "password_policy=minimum-length-12",
+            "secretary_name=alexandra-smith",
+            "tokenizer=model-bert-base",
+            // Ordinary config.
+            "region=us-east-1",
+            "timeout: 30000",
+            "{\"name\": \"a fairly long display name\"}",
+            // Placeholder URL password.
+            "postgres://app:password@localhost/app",
+        ] {
+            assert_eq!(redact_secrets(untouched), untouched, "{untouched}");
+        }
     }
 
     #[test]

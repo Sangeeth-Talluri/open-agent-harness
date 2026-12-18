@@ -536,7 +536,10 @@ each credential comes from (never the secret).
   graph in the Agent Graph paper's schema. Active constraints and
   intentions coming due are standing context in every run, whether
   or not they match the task; secret-shaped text is redacted at
-  write time. Every run records its trace and appends a memory;
+  write time, and tool output is secret-redacted before the
+  model, the session file, traces, events, and the tool-output
+  index see it (key names stay visible, values do not). Every
+  run records its trace and appends a memory;
   `oah graph check` verifies the paper's three invariants. A
   `remember` tool lets an agent store a typed fact deliberately, as a
   memory record and a graph node. Local files only — no cloud memory

@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.7.22 — 2026-12-18
+
+Tool output is secret-redacted before the model, the session
+file, and traces see it: a command that prints a credential no
+longer forwards the raw value into the conversation, the
+session record, the trace, the lifecycle events, or the
+tool-output index.
+
+- **Redaction at the one convergence point** (`src/agent.rs`):
+  every tool path — registry tools, subagents, team/context,
+  scratchpad, the output index, context pruning, and the loop's
+  own denials — returns through a single `output` value in the
+  agent loop, and that value is now redacted once, right after
+  execution. Everything downstream (the `ToolResult` the model
+  reads, the session message, the trace span and its error
+  field, the `post_tool` event, the tool-output index record,
+  and the circuit-breaker failure signature) receives the
+  redacted text. Files on disk are untouched; only what the
+  harness forwards changes. The human-only denial marker
+  survives redaction, so structural denial recording and the
+  circuit breakers behave exactly as before.
+- **Wider shapes, same narrow standard** (`src/memory.rs`,
+  `redact_secrets`, shared with memory writes, error messages,
+  and summaries): besides the existing cloud access keys,
+  private-key blocks, bearer tokens, and API-key prefixes, it
+  now covers values assigned to secret-named keys in
+  `KEY=value`, `KEY: value`, JSON `"key": "value"`, quoted,
+  connection-string, and `--flag value` forms (the key name
+  stays visible, only the value becomes `[redacted-secret]`),
+  JWTs, passwords embedded in URLs (user and host stay
+  visible), and `Authorization:` header values. The secret word
+  must be the deciding component of the key name, so
+  `token_count`, `password_policy`, and `secretary_name` are
+  left alone, as are bare prose mentions, short values, and
+  placeholders (`example`, `changeme`, `<redacted>`, `${VAR}`
+  references).
+- Default-on, no toggle: there is no config switch to turn
+  this off, matching the existing memory-write redaction.
+- Honest limits: this is shape matching, not understanding. A
+  secret in an innocuously-named variable, split across lines,
+  encoded, or shorter than eight characters in an assignment
+  can still pass; a value the model itself writes into a tool
+  *input* (a command it composed) is the model's own text and
+  is not rewritten. Redaction protects the forwarding path —
+  it does not make printing credentials safe.
+- 610 tests.
+
 ## 0.7.21 — 2026-12-17
 
 Crash-resume guard: a session that ended mid-turn no longer
