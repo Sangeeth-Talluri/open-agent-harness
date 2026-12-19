@@ -615,6 +615,16 @@ each credential comes from (never the secret).
   commands are still gated first — and it fails closed: a
   requested sandbox with no backend refuses the command instead
   of running it bare.
+- **Tool output that keeps its ending** — a result over the
+  character budget is truncated from the middle: head and tail
+  survive (the error or summary at the end is usually the point),
+  one marker names how much was omitted and says plainly that the
+  middle is not saved anywhere. Shell commands and hooks run
+  non-interactively — stdin closed, `TERM=dumb`, `NO_COLOR=1`,
+  and no credential prompt, editor, or pager opening on a pipe
+  nobody can answer (`GIT_TERMINAL_PROMPT=0`, `GIT_EDITOR=false`,
+  `PAGER=cat`, yielding to values you already set; a per-call
+  `env` on the `bash` tool overrides).
 - **Write-scope enforcement** — declared ownership is now a
   control, not just a report: `oah run --scope 'src/**'`
   (repeatable) or an orchestrate contract's ownership makes the

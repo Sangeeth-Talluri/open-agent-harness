@@ -220,13 +220,22 @@ impl HookRunner {
 /// Err: a spawn failure comes back as an output with
 /// `exit_code: None` and the error in the captured text.
 fn run_one_hook(hook: &HookDef, stdin_json: &str) -> HookOutput {
-    let spawned = Command::new("bash")
-        .arg("-c")
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
         .arg(&hook.command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+    // Pipe-backed like the bash tool: same non-interactive
+    // environment defaults (a hook that shells out to git must
+    // not hang on a credential prompt nobody can answer). Values
+    // the user already set win for the prompt/editor/pager
+    // variables; an assignment inside the hook command itself
+    // wins over everything.
+    for (key, value) in crate::tools::noninteractive_env_defaults() {
+        cmd.env(key, value);
+    }
+    let spawned = cmd.spawn();
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {

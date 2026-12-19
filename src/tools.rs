@@ -1,7 +1,10 @@
 //! The built-in tool set: bash, read, write, edit, grep, glob, ls.
 //!
 //! Every tool result is budget-capped before it goes back to the
-//! model. Every call passes the human-only gate first: actions on the
+//! model — over-budget output is truncated from the middle, head
+//! and tail kept, the omission marked. Shell commands run
+//! non-interactively (stdin closed, pipe-truthful environment
+//! defaults). Every call passes the human-only gate first: actions on the
 //! configured human-only list (e.g. `git push`, `git merge`, `rm -rf`)
 //! are never executed autonomously — they need an approval decision,
 //! and in non-interactive mode the default decision is *deny*.
@@ -340,6 +343,74 @@ fn relative_to(base: &Path, abs: &Path) -> Option<String> {
 
 // ---------------- bash ----------------
 
+/// Environment defaults for pipe-backed shell commands (the `bash`
+/// tool, lifecycle hooks). Their stdout/stderr are pipes and stdin
+/// is closed, so the environment should say so instead of
+/// inheriting a terminal's: no colour codes or progress-bar
+/// redraws in captured output, and no credential prompt, editor,
+/// or pager opening on a stream nobody can answer — those hang
+/// until the timeout instead of failing fast.
+///
+/// `TERM`/`NO_COLOR` describe the pipe itself, so they are set
+/// outright (a `TERM` inherited from the launching terminal would
+/// be a lie about the captured stream). The prompt/editor/pager
+/// variables are only defaulted when the user has not set them:
+/// a value already in the environment is a deliberate choice and
+/// wins. A per-call `env` entry on the `bash` tool, and an
+/// assignment inside the command itself, win over all of these.
+pub fn noninteractive_env_defaults() -> Vec<(&'static str, &'static str)> {
+    noninteractive_env_defaults_with(|key| std::env::var_os(key).is_some())
+}
+
+fn noninteractive_env_defaults_with(
+    is_set: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, &'static str)> {
+    let mut defaults = vec![("TERM", "dumb"), ("NO_COLOR", "1")];
+    for (key, value) in [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_EDITOR", "false"),
+        ("GIT_SEQUENCE_EDITOR", "false"),
+        ("GIT_PAGER", "cat"),
+        ("PAGER", "cat"),
+    ] {
+        if !is_set(key) {
+            defaults.push((key, value));
+        }
+    }
+    defaults
+}
+
+/// Per-call `env` overrides for the `bash` tool: an object of
+/// string values to set, `null` to remove a variable. Anything
+/// else is an error the caller sees, never silently ignored —
+/// a mistyped override that quietly did nothing would leave the
+/// model believing the command ran under an environment it did
+/// not.
+fn parse_env_overrides(input: &Value) -> Result<Vec<(String, Option<String>)>, String> {
+    let Some(env) = input.get("env") else {
+        return Ok(Vec::new());
+    };
+    let Some(map) = env.as_object() else {
+        return Err("bash: `env` must be an object of string values (null removes a variable)".to_string());
+    };
+    let mut overrides = Vec::with_capacity(map.len());
+    for (key, value) in map {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(format!("bash: invalid env variable name '{key}'"));
+        }
+        match value {
+            Value::String(s) => overrides.push((key.clone(), Some(s.clone()))),
+            Value::Null => overrides.push((key.clone(), None)),
+            _ => {
+                return Err(format!(
+                    "bash: env value for '{key}' must be a string or null"
+                ))
+            }
+        }
+    }
+    Ok(overrides)
+}
+
 pub struct BashTool;
 
 #[async_trait]
@@ -347,13 +418,14 @@ impl Tool for BashTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "bash".to_string(),
-            description: "Run a shell command in the working directory and return its combined stdout+stderr and exit code. Prefer the argv form (no shell) when possible; the command form runs under `bash -c`. Commands time out (default 120s) and output is truncated.".to_string(),
+            description: "Run a shell command in the working directory; return combined stdout+stderr and exit code. Prefer argv (no shell); command runs under `bash -c`. Timeout default 120s. Non-interactive: stdin closed, TERM=dumb, NO_COLOR=1, no prompts/editors/pagers; `env` overrides per call. Long output is truncated from the middle.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command (bash -c). Mutually exclusive with argv."},
                     "argv": {"type": "array", "items": {"type": "string"}, "description": "Argument vector executed directly, no shell."},
-                    "timeout_secs": {"type": "integer", "description": "Timeout override in seconds."}
+                    "timeout_secs": {"type": "integer", "description": "Timeout override in seconds."},
+                    "env": {"type": "object", "description": "Env overrides: string sets, null removes.", "additionalProperties": {"type": ["string", "null"]}}
                 }
             }),
         }
@@ -396,6 +468,10 @@ impl Tool for BashTool {
             } else {
                 return ToolOutput::err("bash: provide either `command` or `argv`");
             };
+        let env_overrides = match parse_env_overrides(input) {
+            Ok(overrides) => overrides,
+            Err(e) => return ToolOutput::err(e),
+        };
         // OS sandbox: wrap the command when a policy is active.
         // A wrap error is fail-closed — the command does not run.
         let (program, args) = match ctx.sandbox.wrap(&ctx.cwd, &program, &args) {
@@ -404,7 +480,27 @@ impl Tool for BashTool {
         };
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(&args);
+        // Non-interactive by default (see
+        // `noninteractive_env_defaults`): stdin closed outright,
+        // environment describing the pipe, per-call `env`
+        // overrides applied last so they win. The environment is
+        // set on the (possibly sandbox-wrapped) child and passes
+        // through the wrapper to the command.
+        for (key, value) in noninteractive_env_defaults() {
+            cmd.env(key, value);
+        }
+        for (key, value) in &env_overrides {
+            match value {
+                Some(v) => {
+                    cmd.env(key, v);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+        }
         cmd.current_dir(&ctx.cwd)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -835,14 +931,31 @@ fn glob_inner(p: &[u8], s: &[u8]) -> bool {
 
 /// Cap a tool result to the configured character budget, marking the
 /// truncation honestly (never silently).
+///
+/// Over-budget results are truncated from the *middle*: the first
+/// half of the budget and the last half survive, because the end of
+/// a long output (the error, the summary line, the exit status) is
+/// usually the part that matters and head-only truncation threw it
+/// away. One marker stands where the middle was, naming how much
+/// was omitted and what was kept. There is no full-output store
+/// behind this — the omitted middle is not saved anywhere, and the
+/// marker says so rather than pointing at a file that does not
+/// exist; seeing it means re-running with narrower output. Counts
+/// are characters, and the cuts land on character boundaries.
 pub fn cap_result(content: &str, max_chars: usize) -> String {
-    if content.chars().count() <= max_chars {
+    let total = content.chars().count();
+    if total <= max_chars {
         return content.to_string();
     }
-    let kept: String = content.chars().take(max_chars).collect();
+    let head_chars = max_chars / 2;
+    let tail_chars = max_chars - head_chars;
+    let head: String = content.chars().take(head_chars).collect();
+    let tail: String = content.chars().skip(total - tail_chars).collect();
     format!(
-        "{kept}\n[truncated: result exceeded the {max_chars}-character tool budget; {} characters omitted]",
-        content.chars().count() - max_chars
+        "{head}\n[truncated from the middle: result exceeded the {max_chars}-character budget; \
+         {} of {total} characters omitted (kept the first {head_chars} and last {tail_chars}); \
+         the omitted middle is not saved anywhere]\n{tail}",
+        total - max_chars
     )
 }
 
@@ -1054,8 +1167,125 @@ mod tests {
     fn result_cap_marks_truncation() {
         let long = "x".repeat(100);
         let capped = cap_result(&long, 10);
-        assert!(capped.contains("truncated"));
-        assert!(capped.contains("90 characters omitted"));
+        assert!(capped.contains("truncated from the middle"), "{capped}");
+        assert!(capped.contains("90 of 100 characters omitted"), "{capped}");
+        assert!(capped.contains("not saved anywhere"), "{capped}");
+    }
+
+    #[test]
+    fn result_cap_keeps_head_and_tail() {
+        // The end of a long output — the error, the summary —
+        // survives; only the middle goes.
+        let content = format!("HEAD{}TAIL", "m".repeat(100));
+        let capped = cap_result(&content, 20);
+        assert!(capped.starts_with("HEADmmmmmm"), "{capped}");
+        assert!(capped.ends_with("mmmmmmTAIL"), "{capped}");
+        assert!(
+            capped.contains("88 of 108 characters omitted (kept the first 10 and last 10)"),
+            "{capped}"
+        );
+        assert!(!capped.contains(&"m".repeat(50)), "{capped}");
+    }
+
+    #[test]
+    fn result_cap_leaves_under_budget_content_unchanged() {
+        assert_eq!(cap_result("short", 10), "short");
+        assert_eq!(cap_result("exactly10!", 10), "exactly10!");
+        assert_eq!(cap_result("", 0), "");
+    }
+
+    #[test]
+    fn result_cap_cuts_on_character_boundaries() {
+        // Multi-byte characters at both cut points must not
+        // panic or split.
+        let content = "é".repeat(50);
+        let capped = cap_result(&content, 11);
+        assert!(capped.starts_with(&"é".repeat(5)), "{capped}");
+        assert!(capped.ends_with(&"é".repeat(6)), "{capped}");
+        assert!(capped.contains("39 of 50 characters omitted"), "{capped}");
+    }
+
+    #[test]
+    fn middle_truncation_composes_with_secret_redaction() {
+        // The loop caps first (registry) and redacts second (the
+        // convergence point in agent.rs): a secret kept in the
+        // head or tail must still be redacted, and the marker
+        // must survive redaction untouched.
+        let content = format!(
+            "API_KEY=supersecretvalue1\n{}\nAPI_KEY=supersecretvalue2",
+            "m".repeat(200)
+        );
+        let capped = cap_result(&content, 80);
+        let redacted = crate::memory::redact_secrets(&capped);
+        assert!(!redacted.contains("supersecretvalue"), "{redacted}");
+        assert!(redacted.contains("API_KEY=[redacted-secret]"), "{redacted}");
+        assert!(redacted.contains("truncated from the middle"), "{redacted}");
+    }
+
+    #[test]
+    fn noninteractive_defaults_yield_to_user_environment() {
+        // Nothing set: the full non-interactive set.
+        let defaults = noninteractive_env_defaults_with(|_| false);
+        for pair in [
+            ("TERM", "dumb"),
+            ("NO_COLOR", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_EDITOR", "false"),
+            ("GIT_SEQUENCE_EDITOR", "false"),
+            ("GIT_PAGER", "cat"),
+            ("PAGER", "cat"),
+        ] {
+            assert!(defaults.contains(&pair), "missing {pair:?} in {defaults:?}");
+        }
+        // Prompt/editor/pager values the user set deliberately
+        // are not overridden; TERM/NO_COLOR describe the pipe
+        // and are set regardless.
+        let defaults = noninteractive_env_defaults_with(|_| true);
+        assert_eq!(defaults, vec![("TERM", "dumb"), ("NO_COLOR", "1")]);
+    }
+
+    #[tokio::test]
+    async fn bash_runs_noninteractive_and_env_overrides_win() {
+        let ctx = ToolContext::default();
+        let out = BashTool
+            .run(
+                &ctx,
+                &json!({"command": "printf 'TERM=%s NO_COLOR=%s\\n' \"$TERM\" \"$NO_COLOR\""}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("TERM=dumb NO_COLOR=1"), "{}", out.content);
+
+        // Per-call env wins over the defaults, and null removes.
+        let out = BashTool
+            .run(
+                &ctx,
+                &json!({
+                    "command": "printf 'TERM=%s NO_COLOR=%s CUSTOM=%s\\n' \"$TERM\" \"${NO_COLOR-unset}\" \"$CUSTOM\"",
+                    "env": {"TERM": "xterm-256color", "NO_COLOR": null, "CUSTOM": "yes"}
+                }),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("TERM=xterm-256color NO_COLOR=unset CUSTOM=yes"),
+            "{}",
+            out.content
+        );
+
+        // stdin is closed: a read sees EOF at once instead of
+        // hanging for input nobody can type.
+        let out = BashTool
+            .run(&ctx, &json!({"command": "read line; echo \"read_exit=$?\""}))
+            .await;
+        assert!(out.content.contains("read_exit=1"), "{}", out.content);
+
+        // A mistyped override is an error, never silently ignored.
+        let out = BashTool
+            .run(&ctx, &json!({"command": "true", "env": {"TERM": 42}}))
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("must be a string or null"), "{}", out.content);
     }
 
     #[tokio::test]

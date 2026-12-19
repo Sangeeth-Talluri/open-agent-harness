@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.7.23 — 2026-12-19
+
+Long tool output keeps its ending, and shell commands run
+non-interactively by default: no more head-only truncation
+throwing away the error at the end of a long log, and no more
+credential prompt, editor, or pager hanging on a pipe until the
+timeout.
+
+- **Truncation from the middle** (`src/tools.rs`, `cap_result`,
+  the one budget cap every tool result passes through): an
+  over-budget result now keeps the first half of the budget and
+  the last half, with one marker where the middle was naming
+  how many of how many characters were omitted and what was
+  kept. There is no full-output store behind the cap, so the
+  marker says plainly that the omitted middle is not saved
+  anywhere instead of pointing at a file that does not exist.
+  Under-budget results are byte-identical to before, and cuts
+  land on character boundaries. The cap still runs before the
+  agent loop's secret redaction, so a secret kept in the head
+  or tail is redacted exactly as before and the marker itself
+  survives redaction untouched.
+- **Non-interactive shell defaults** (`src/tools.rs`,
+  `noninteractive_env_defaults`, applied by the `bash` tool and
+  by lifecycle hooks in `src/hooks.rs`): stdin is closed
+  outright, and the environment describes the pipe —
+  `TERM=dumb` and `NO_COLOR=1` outright (a `TERM` inherited
+  from the launching terminal would be a lie about the captured
+  stream), plus `GIT_TERMINAL_PROMPT=0`, `GIT_EDITOR=false`,
+  `GIT_SEQUENCE_EDITOR=false`, `GIT_PAGER=cat`, and `PAGER=cat`
+  defaulted only when the user has not set them, so a deliberate
+  value in the environment wins. The defaults are set on the
+  possibly sandbox-wrapped child and pass through the wrapper;
+  the gate, sandbox, and write-scope behaviour are unchanged.
+- **Per-call `env` overrides** on the `bash` tool: an object of
+  string values to set (`null` removes a variable), applied
+  after the defaults so an explicit override always wins, as
+  does an assignment inside the command itself. A mistyped
+  override (non-string value, bad name) is an error the caller
+  sees, never silently ignored. The tool description stays
+  short enough for the lean surface budget.
+- 616 tests.
+
 ## 0.7.22 — 2026-12-18
 
 Tool output is secret-redacted before the model, the session
