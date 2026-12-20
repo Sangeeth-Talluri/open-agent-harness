@@ -645,7 +645,11 @@ each credential comes from (never the secret).
 - **Context compaction with subagent caps** — deterministic extractive
   compaction (tools used, files touched, commands run) at a configurable
   context cap; subagents spawned via the `task` tool get a smaller cap,
-  their own step limit, and a nested trace.
+  their own step limit, and a nested trace. A compaction governor stops
+  the run when compactions keep happening with no novel tool call
+  between them — compaction discarding what the next step needs, the
+  re-read triggering another compaction — instead of looping
+  (`[compaction] max_without_progress`, default 3; 0 disables it).
 - **Agent teams** — `[team] enabled = true` gives a session a
   persistent team of named agents (own model per agent: pin >
   router > session; own budgets; own transcript): a persisted
@@ -852,12 +856,12 @@ min_checked = 1
   streaming are implemented and mock-tested.)
 - **CI runs per push** (Ubuntu + macOS: build, test, clippy) and
   the release workflow builds the four platform binaries on
-  version tags. `cargo test` is the gate — 590 tests pass.
+  version tags. `cargo test` is the gate — 623 tests pass.
 
 ## Development
 
 ```bash
-cargo test            # 590 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
+cargo test            # 623 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
 cargo run --example demo
 ```
 

@@ -1613,6 +1613,9 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         if let Some(v) = c.summary_max_tokens {
             agent_config.compaction_summary_max_tokens = v;
         }
+        if let Some(v) = c.max_without_progress {
+            agent_config.max_compactions_without_progress = v;
+        }
         if agent_config.compaction_mode == open_agent_harness::agent::CompactionMode::Model {
             eprintln!(
                 "[oah] compaction: model-written summaries enabled (summary output cap {} tokens; failures fall back to extractive)",

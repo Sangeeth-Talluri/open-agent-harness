@@ -198,6 +198,7 @@ impl VerifySection {
 /// [compaction]
 /// mode = "extractive"        # default; or "model"
 /// summary_max_tokens = 1024  # output cap for the summary call
+/// max_without_progress = 3   # governor limit; 0 disables it
 /// ```
 ///
 /// Extractive is the default and the pre-existing behaviour:
@@ -205,6 +206,10 @@ impl VerifySection {
 /// asks the run's own model to summarize the dropped middle; the
 /// call is output-capped and ledgered, and any failure falls back
 /// to extractive for that compaction (recorded, never silent).
+/// `max_without_progress` is the compaction governor: after that
+/// many compactions with no novel tool call between them, the
+/// run stops and reports instead of looping (see
+/// `agent::CompactionGovernor`).
 /// OS sandbox for shell commands (`[sandbox]`). See `sandbox.rs`.
 /// ```toml
 /// [sandbox]
@@ -424,6 +429,11 @@ pub struct CompactionSection {
     pub mode: Option<String>,
     #[serde(default)]
     pub summary_max_tokens: Option<u32>,
+    /// Compaction governor limit (see
+    /// `agent::CompactionGovernor`). Absent = the default (3);
+    /// 0 disables the governor.
+    #[serde(default)]
+    pub max_without_progress: Option<usize>,
 }
 
 impl CompactionSection {
@@ -1127,6 +1137,13 @@ timeout_secs = 5
         let c = cfg.compaction.unwrap();
         assert_eq!(c.mode().unwrap(), CompactionMode::Model);
         assert_eq!(c.summary_max_tokens, Some(512));
+        assert_eq!(c.max_without_progress, None);
+        // Governor limit, including the explicit 0 that disables
+        // it.
+        let cfg: Config = toml::from_str("[compaction]\nmax_without_progress = 5\n").unwrap();
+        assert_eq!(cfg.compaction.unwrap().max_without_progress, Some(5));
+        let cfg: Config = toml::from_str("[compaction]\nmax_without_progress = 0\n").unwrap();
+        assert_eq!(cfg.compaction.unwrap().max_without_progress, Some(0));
         // Explicit extractive; case-insensitive.
         let cfg: Config = toml::from_str("[compaction]\nmode = \"EXTRACTIVE\"\n").unwrap();
         assert_eq!(

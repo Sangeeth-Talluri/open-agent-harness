@@ -8,7 +8,10 @@
 //! - **Context compaction**: when the context passes a configurable
 //!   cap, older messages are replaced by a deterministic extractive
 //!   summary (files touched, commands run, tools used). Subagents get
-//!   a smaller cap than the parent.
+//!   a smaller cap than the parent. A compaction governor stops the
+//!   run when compactions keep happening with no novel tool call
+//!   between them — compaction discarding what the next step needs,
+//!   the re-read triggering another compaction, and so on.
 //! - **Spec gate**: a run can refuse to start without a spec.
 //! - **Cross-family critic**: an optional second-model review whose
 //!   configuration is rejected when builder and critic share a model
@@ -21,7 +24,7 @@
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -61,6 +64,112 @@ pub enum CompactionMode {
     Model,
 }
 
+/// The compaction governor: stops a run whose compactions have
+/// stopped producing novelty. Compaction can discard exactly the
+/// file or result the next step needs; the model re-reads it, the
+/// context passes the cap again, compaction discards it again —
+/// and the loop forwards tokens without getting anywhere. The
+/// governor counts compactions since the last externally visible
+/// progress, where progress is a *novel* tool call: a tool name +
+/// input combination never seen in this run. A novel call resets
+/// the counter; a repeat call (the re-read of the same file with
+/// the same arguments) does not. Past the limit the run stops and
+/// reports instead of compacting again.
+///
+/// Honest limit: signature novelty is a proxy for progress, not
+/// progress itself. A novel-but-useless call resets the counter,
+/// and a genuinely productive repeat (re-running a test after an
+/// edit elsewhere) does not. The limit is small and the stop is
+/// reported, so a false trip costs a restart with a clearer
+/// picture, not silent work.
+///
+/// A limit of 0 disables the governor entirely: nothing is
+/// tracked and it never trips.
+#[derive(Debug, Clone)]
+pub struct CompactionGovernor {
+    limit: usize,
+    seen: HashSet<String>,
+    compactions_since_progress: usize,
+}
+
+impl CompactionGovernor {
+    pub fn new(limit: usize) -> Self {
+        CompactionGovernor {
+            limit,
+            seen: HashSet::new(),
+            compactions_since_progress: 0,
+        }
+    }
+
+    /// The configured limit (0 = disabled).
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Compactions recorded since the last novel tool call.
+    pub fn compactions_since_progress(&self) -> usize {
+        self.compactions_since_progress
+    }
+
+    /// Record a tool call as it executes. Returns true when the
+    /// call is novel (its signature was never seen in this run),
+    /// which resets the compaction counter; a repeat returns
+    /// false and leaves the counter where it was.
+    pub fn record_tool_call(&mut self, name: &str, input: &Value) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        let signature = format!("{name}\0{}", canonical_json(input));
+        if self.seen.insert(signature) {
+            self.compactions_since_progress = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record a compaction that dropped messages. Increments the
+    /// counter and returns true when the limit is reached and
+    /// the run should stop. Never trips when disabled.
+    pub fn record_compaction(&mut self) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        self.compactions_since_progress += 1;
+        self.compactions_since_progress >= self.limit
+    }
+}
+
+/// Canonical JSON for tool-call signatures: object keys sorted
+/// recursively, so the same input written with keys in a
+/// different order is the same signature. (Whether `serde_json`
+/// itself preserves insertion order depends on a cargo feature;
+/// the governor must not.)
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonical_json(&map[*k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
 #[derive(Clone)]
 pub struct CriticConfig {
     pub provider: Arc<dyn Provider>,
@@ -86,6 +195,15 @@ pub struct AgentConfig {
     /// Hard output-token cap for a model-written compaction
     /// summary call (`[compaction] summary_max_tokens`).
     pub compaction_summary_max_tokens: u32,
+    /// Compaction governor (`[compaction] max_without_progress`):
+    /// stop the run after this many compactions with no novel
+    /// tool call (a tool name + input combination never seen in
+    /// this run) since the last one — the loop where compaction
+    /// discards what the next step needs, the re-read triggers
+    /// another compaction, and tokens keep forwarding without
+    /// progress. Default 3. 0 disables the governor, restoring
+    /// the pre-governor behaviour exactly.
+    pub max_compactions_without_progress: usize,
     pub subagent_context_cap_tokens: u64,
     pub subagent_max_steps: usize,
     pub max_subagent_depth: usize,
@@ -192,6 +310,7 @@ impl Default for AgentConfig {
             keep_recent_messages: 6,
             compaction_mode: CompactionMode::Extractive,
             compaction_summary_max_tokens: 1024,
+            max_compactions_without_progress: 3,
             subagent_context_cap_tokens: 100_000,
             subagent_max_steps: 20,
             max_subagent_depth: 1,
@@ -812,6 +931,11 @@ impl Agent {
         let mut error_streak = 0usize;
         let mut failure_sigs: HashMap<String, usize> = HashMap::new();
         let mut compactions = 0usize;
+        // Compaction governor: novel tool calls reset it, repeats
+        // do not; past the limit a compaction stops the run
+        // instead of forwarding more tokens into the same loop.
+        let mut compaction_governor =
+            CompactionGovernor::new(self.config.max_compactions_without_progress);
         let mut stop = AgentStop::Completed;
         let mut final_text = String::new();
         // Subjects the human-only gate denied, first-attempt order
@@ -1274,6 +1398,11 @@ impl Agent {
             let mut step_had_success = false;
             for (id, name, input) in &tool_uses {
                 events.tool_call(name, input);
+                // Governor bookkeeping: a novel tool call is the
+                // progress signal that resets the compaction
+                // counter; a repeat (re-reading what compaction
+                // discarded) is not.
+                compaction_governor.record_tool_call(name, input);
                 if let Some(link) = &self.team_link {
                     link.team
                         .set_progress(&link.name, steps, &format!("tool: {name}"));
@@ -1729,9 +1858,31 @@ impl Agent {
                     let mut span = Span::new("other", "compaction");
                     span.outputs = json!(summary);
                     compaction_meta["dropped_messages"] = json!(dropped);
+                    // Governor state rides in the span meta on
+                    // every compaction, tripped or not, so a
+                    // graded trace shows the counter climbing.
+                    let governor_tripped = compaction_governor.record_compaction();
+                    compaction_meta["compactions_since_progress"] =
+                        json!(compaction_governor.compactions_since_progress());
+                    compaction_meta["limit"] = json!(compaction_governor.limit());
                     span.meta = compaction_meta;
                     builder.push(span);
                     messages = compacted;
+                    if governor_tripped {
+                        // Compaction has stopped producing
+                        // novelty: stop and report rather than
+                        // forwarding more tokens into the loop.
+                        // This only adds a stop; no gate, sandbox,
+                        // or budget behaviour changes.
+                        let msg = format!(
+                            "compaction loop: {} compactions with no novel tool call since last progress — context keeps discarding what the next step needs",
+                            compaction_governor.compactions_since_progress()
+                        );
+                        warnings.push(msg.clone());
+                        events.notice(&msg);
+                        stop = AgentStop::CircuitBreaker(msg);
+                        break;
+                    }
                 }
             }
         }
@@ -3966,6 +4117,76 @@ mod tests {
         assert!(summary.contains("summarized"));
     }
 
+    #[test]
+    fn governor_novel_call_resets_counter() {
+        let mut g = CompactionGovernor::new(3);
+        assert!(g.record_tool_call("read", &json!({"path": "a.rs"})));
+        assert!(!g.record_compaction());
+        assert!(!g.record_compaction());
+        assert_eq!(g.compactions_since_progress(), 2);
+        // A novel call is progress: the counter resets.
+        assert!(g.record_tool_call("read", &json!({"path": "b.rs"})));
+        assert_eq!(g.compactions_since_progress(), 0);
+        assert!(!g.record_compaction());
+        assert_eq!(g.compactions_since_progress(), 1);
+    }
+
+    #[test]
+    fn governor_repeat_calls_do_not_reset() {
+        let mut g = CompactionGovernor::new(3);
+        assert!(g.record_tool_call("read", &json!({"path": "a.rs"})));
+        assert!(!g.record_compaction());
+        // The re-read of what compaction discarded: same tool,
+        // same input — not progress, counter keeps climbing.
+        assert!(!g.record_tool_call("read", &json!({"path": "a.rs"})));
+        assert_eq!(g.compactions_since_progress(), 1);
+        // Same input under a different tool is a different call.
+        assert!(g.record_tool_call("grep", &json!({"path": "a.rs"})));
+        assert_eq!(g.compactions_since_progress(), 0);
+    }
+
+    #[test]
+    fn governor_signature_ignores_key_order() {
+        let mut g = CompactionGovernor::new(3);
+        assert!(g.record_tool_call(
+            "edit",
+            &json!({"path": "a.rs", "opts": {"x": 1, "y": 2}})
+        ));
+        assert!(!g.record_compaction());
+        // Same call, keys written in the other order (nested
+        // too): still a repeat.
+        assert!(!g.record_tool_call(
+            "edit",
+            &json!({"opts": {"y": 2, "x": 1}, "path": "a.rs"})
+        ));
+        assert_eq!(g.compactions_since_progress(), 1);
+    }
+
+    #[test]
+    fn governor_trips_exactly_at_limit() {
+        let mut g = CompactionGovernor::new(3);
+        assert!(g.record_tool_call("read", &json!({"path": "a.rs"})));
+        assert!(!g.record_compaction());
+        assert!(!g.record_compaction());
+        // The third compaction without progress trips it.
+        assert!(g.record_compaction());
+        assert_eq!(g.compactions_since_progress(), 3);
+        assert_eq!(g.limit(), 3);
+    }
+
+    #[test]
+    fn governor_zero_disables_it() {
+        let mut g = CompactionGovernor::new(0);
+        // Nothing is tracked and it never trips, however many
+        // compactions pass — the pre-governor behaviour.
+        assert!(!g.record_tool_call("read", &json!({"path": "a.rs"})));
+        for _ in 0..10 {
+            assert!(!g.record_compaction());
+        }
+        assert_eq!(g.compactions_since_progress(), 0);
+        assert_eq!(g.limit(), 0);
+    }
+
     fn compaction_config(mode: CompactionMode) -> AgentConfig {
         let mut cfg = AgentConfig::default();
         cfg.context_cap_tokens = 100;
@@ -4068,6 +4289,110 @@ mod tests {
             .unwrap();
         assert_eq!(span.meta["mode"], "model");
         assert!(span.meta.get("fell_back").is_none());
+    }
+
+    #[tokio::test]
+    async fn compaction_governor_stops_the_reread_loop() {
+        // The same tool call every step, compaction firing from
+        // the second step on: with a limit of 2 the run stops at
+        // the second compaction instead of looping to max_steps.
+        let provider = Arc::new(FakeProvider::new(vec![
+            echo_step(100, 0.001),
+            echo_step(100, 0.001),
+            echo_step(100, 0.001),
+            echo_step(100, 0.001),
+            echo_step(100, 0.001),
+            plain_step("done", 10, 5, 0.001),
+        ]));
+        let mut cfg = compaction_config(CompactionMode::Extractive);
+        cfg.max_compactions_without_progress = 2;
+        let agent = Agent::new(
+            provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            cfg,
+        );
+        let out = agent
+            .run(
+                "compaction-loop",
+                vec![Message::user_text("zxqw vbnm task")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        match &out.stop {
+            AgentStop::CircuitBreaker(msg) => {
+                assert!(msg.contains("compaction loop: 2 compactions"), "{msg}");
+                assert!(msg.contains("no novel tool call"), "{msg}");
+            }
+            other => panic!("expected circuit breaker, got {other:?}"),
+        }
+        assert_eq!(out.compactions, 2);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("compaction loop")),
+            "the trip is a warning too: {:?}",
+            out.warnings
+        );
+        // The tripping compaction's span carries the governor
+        // state.
+        let spans: Vec<_> = out
+            .trace
+            .spans
+            .iter()
+            .filter(|s| s.name == "compaction")
+            .collect();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].meta["compactions_since_progress"], 1);
+        assert_eq!(spans[1].meta["compactions_since_progress"], 2);
+        assert_eq!(spans[1].meta["limit"], 2);
+    }
+
+    #[tokio::test]
+    async fn compaction_governor_lets_novel_calls_through() {
+        // Compaction fires just as often, but every step makes a
+        // novel call, so the counter keeps resetting and the run
+        // completes — even with a limit of 2.
+        let novel_step = |i: usize| ScriptStep {
+            text: Some("working".into()),
+            tool_calls: vec![ScriptToolCall {
+                name: "bash".into(),
+                input: json!({"argv": ["echo", format!("x{i}")]}),
+            }],
+            input_tokens: 100,
+            output_tokens: 10,
+            cost_usd: Some(0.001),
+        };
+        let provider = Arc::new(FakeProvider::new(vec![
+            novel_step(1),
+            novel_step(2),
+            novel_step(3),
+            novel_step(4),
+            plain_step("done", 10, 5, 0.001),
+        ]));
+        let mut cfg = compaction_config(CompactionMode::Extractive);
+        cfg.max_compactions_without_progress = 2;
+        let agent = Agent::new(
+            provider,
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            cfg,
+        );
+        let out = agent
+            .run(
+                "compaction-progress",
+                vec![Message::user_text("zxqw vbnm task")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert!(out.compactions >= 2, "compactions: {}", out.compactions);
+        for span in out.trace.spans.iter().filter(|s| s.name == "compaction") {
+            assert_eq!(span.meta["compactions_since_progress"], 1);
+            assert_eq!(span.meta["limit"], 2);
+        }
     }
 
     /// Wraps the fake provider and sabotages compaction summary

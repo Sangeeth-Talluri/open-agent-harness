@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.7.24 — 2026-12-20
+
+Compaction governor: a run now stops when compaction stops
+producing novelty, instead of looping — compaction discards
+what the next step needs, the model re-reads it, the context
+passes the cap again, compaction discards it again, and tokens
+keep forwarding without progress.
+
+- **The governor** (`src/agent.rs`, `CompactionGovernor`): a
+  pure counter over the run. Every tool call is recorded as it
+  executes, signed by tool name plus its input as canonical
+  JSON (object keys sorted recursively, so key order cannot
+  disguise a repeat). A novel signature — a tool + input
+  combination never seen in this run — is the progress signal
+  and resets the counter; a repeat call, the re-read of what
+  compaction discarded, does not. Each compaction that drops
+  messages increments the counter, and at the limit the run
+  stops as a circuit breaker: "compaction loop: N compactions
+  with no novel tool call since last progress — context keeps
+  discarding what the next step needs". The trip is a warning
+  and a notice as well as the stop reason, and every compaction
+  span now carries `compactions_since_progress` and `limit` in
+  its meta, tripped or not, so a graded trace shows the counter
+  climbing.
+- **Configuration**: `max_compactions_without_progress` on
+  `AgentConfig`, default 3, settable as `[compaction]
+  max_without_progress` in `oah.toml`. 0 disables the governor
+  entirely — nothing tracked, never trips, exactly the
+  pre-governor behaviour. Subagents inherit the limit through
+  the cloned config and each run governs itself. This only
+  adds a stop: the approval gate, sandbox, write scope, and
+  budgets are untouched.
+- **Honest limits**: signature novelty is a proxy for progress,
+  not progress itself. A novel-but-useless call resets the
+  counter, and a genuinely productive repeat (re-running a
+  test after an edit elsewhere) does not. The limit is small
+  and the stop is reported with its reason, so a false trip
+  costs a restart with a clearer picture, not silent work.
+- 623 tests.
+
 ## 0.7.23 — 2026-12-19
 
 Long tool output keeps its ending, and shell commands run
