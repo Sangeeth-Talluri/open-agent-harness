@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.7.25 — 2026-12-21
+
+File intake is bounded before it is anything else: `read` and
+`grep` no longer load a whole file into memory to look at part
+of it, so a hostile file — one huge line with no newline, an
+endless stream, a giant tree — cannot make the harness
+allocate or scan without limit. Incomplete coverage is marked
+as incomplete, never reported as absence.
+
+- **Bounded linear scan** (`src/tools.rs`,
+  `scan_bounded_lines`): the one intake path both tools now
+  share. It reads in fixed 8 KiB chunks under an 8 MiB
+  per-file budget, keeps only the first 4 KiB of any line,
+  and counts-and-discards the rest of a long line as it
+  streams past, so memory stays bounded by the chunk plus one
+  kept prefix however the input is shaped. A line that ends
+  inside the budget reports its true size; a line cut off by
+  the budget is reported incomplete with a lower-bound size.
+  End of file and budget stop are kept apart throughout, so
+  no caller can mistake "not looked" for "not there".
+  Normal files keep exact `str::lines` semantics (CRLF
+  endings, final line without a newline, no phantom line
+  after a trailing newline).
+- **`read`**: returns the requested range from the bounded
+  scan, at most 2,000 lines whatever `limit` asks for (the
+  cap is noted when it bites). A truncated line carries a
+  marker naming how much was kept of how much; a scan that
+  stops at the budget says the file continues; an offset the
+  budget never reached is an error that says so plainly
+  instead of claiming end of file. Binary content (a NUL
+  byte) in the requested range is refused as text rather
+  than forwarded lossily.
+- **`grep`**: matches run on each line's kept prefix, under
+  the per-file budget plus whole-search caps (10,000 files,
+  64 MiB scanned). A binary file still contributes nothing,
+  including hits found before its first NUL. When coverage
+  was incomplete — a file hit the budget, lines were matched
+  on a prefix only, or the search stopped with files
+  unscanned — the result carries a `[scan incomplete: …]`
+  note naming which, so "no matches" never claims more than
+  was actually searched. The approval gate, sandbox, and
+  write scope are untouched; this only bounds what the
+  read-only tools ingest.
+- **Honest limits**: a match hiding past a line's kept 4 KiB
+  prefix, or past a file's 8 MiB budget, is missed — the
+  incomplete-scan note is the mitigation, not a guarantee of
+  coverage. Kept text is decoded lossily, so invalid UTF-8
+  inside the kept prefix shows as replacement characters
+  instead of failing the whole read as before. `edit` still
+  loads its target whole, because it writes the file back;
+  bounding that path needs a different design and is not
+  claimed here. The standing test case is a long line with
+  no newline, at both the scanner and the tool level.
+- 627 tests.
+
 ## 0.7.24 — 2026-12-20
 
 Compaction governor: a run now stops when compaction stops

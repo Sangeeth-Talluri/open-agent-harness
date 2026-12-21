@@ -625,6 +625,17 @@ each credential comes from (never the secret).
   nobody can answer (`GIT_TERMINAL_PROMPT=0`, `GIT_EDITOR=false`,
   `PAGER=cat`, yielding to values you already set; a per-call
   `env` on the `bash` tool overrides).
+- **Bounded file intake** — `read` and `grep` treat file
+  contents as hostile until bounded: each file is scanned
+  linearly in fixed chunks under an 8 MiB budget, only the
+  first 4 KiB of any line is kept (the rest is counted and
+  discarded as it streams past), and `grep` also caps the
+  whole search (10,000 files / 64 MiB). A single huge line
+  with no newline cannot make the harness allocate or scan
+  without limit. Every truncation and budget stop is marked
+  in the result — a capped scan says coverage was incomplete
+  instead of reporting a clean "no matches" or end of file
+  it never reached.
 - **Write-scope enforcement** — declared ownership is now a
   control, not just a report: `oah run --scope 'src/**'`
   (repeatable) or an orchestrate contract's ownership makes the

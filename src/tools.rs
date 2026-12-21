@@ -1,8 +1,15 @@
 //! The built-in tool set: bash, read, write, edit, grep, glob, ls.
 //!
-//! Every tool result is budget-capped before it goes back to the
-//! model — over-budget output is truncated from the middle, head
-//! and tail kept, the omission marked. Shell commands run
+//! File intake is bounded before it is anything else: `read` and
+//! `grep` scan a file linearly in fixed chunks under a byte
+//! budget, keep only a capped prefix of each line, and mark every
+//! truncation or budget stop in the result — a hostile file (one
+//! huge line with no newline, an endless stream) cannot make the
+//! harness allocate or scan without limit, and an incomplete scan
+//! never reads as a complete one. Every tool result is also
+//! budget-capped before it goes back to the model — over-budget
+//! output is truncated from the middle, head and tail kept, the
+//! omission marked. Shell commands run
 //! non-interactively (stdin closed, pipe-truthful environment
 //! defaults). Every call passes the human-only gate first: actions on the
 //! configured human-only list (e.g. `git push`, `git merge`, `rm -rf`)
@@ -531,6 +538,157 @@ impl Tool for BashTool {
     }
 }
 
+// ---------------- bounded file intake ----------------
+
+/// Most bytes `read`/`grep` will scan in one file. Past this the
+/// scan stops and the result says so; the rest of the file is
+/// unknown, never silently treated as absent.
+pub const MAX_FILE_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+/// Most bytes kept from any one line. The remainder of a longer
+/// line is counted while it is discarded, so the truncation
+/// marker can name the line's true size when the line ends
+/// inside the scan budget.
+pub const MAX_LINE_KEEP_BYTES: usize = 4096;
+/// Most lines one `read` returns, whatever `limit` asks for.
+pub const MAX_READ_LINES: usize = 2000;
+/// `grep` budgets across the whole search, so a huge tree cannot
+/// turn one call into an unbounded walk-and-scan.
+pub const MAX_GREP_FILES: usize = 10_000;
+pub const MAX_GREP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One line as the bounded scanner saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedLine {
+    /// 1-based line number.
+    pub number: usize,
+    /// The kept prefix, lossily decoded. At most
+    /// [`MAX_LINE_KEEP_BYTES`] bytes of the line produced it.
+    pub text: String,
+    /// Bytes in the line (excluding the newline) seen so far.
+    /// Exact when `complete`, a lower bound when the scan budget
+    /// stopped mid-line.
+    pub total_bytes: u64,
+    /// The kept prefix is shorter than the line.
+    pub truncated: bool,
+    /// The line's ending was seen (newline or end of file).
+    /// False only when the scan budget stopped inside the line.
+    pub complete: bool,
+    /// A NUL byte appeared in the line as scanned.
+    pub has_nul: bool,
+}
+
+/// How a bounded scan ended. `reached_eof` and `scan_capped` are
+/// kept apart so callers never report "not there" for "not
+/// looked": a capped scan knows nothing about what follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedScan {
+    pub lines_seen: usize,
+    pub bytes_scanned: u64,
+    pub reached_eof: bool,
+    pub scan_capped: bool,
+}
+
+/// Scan `reader` line by line, linearly, in fixed-size chunks.
+///
+/// At most `max_scan_bytes` are read and at most
+/// `max_line_bytes` of any line are kept; the rest of a long
+/// line is counted and discarded as it streams past, so memory
+/// stays bounded by the chunk plus one kept prefix however the
+/// input is shaped — in particular a single line with no
+/// newline at all. `on_line` returns false to stop early (the
+/// scan then reports neither EOF nor capped: it stopped because
+/// the caller had enough).
+pub fn scan_bounded_lines<R: std::io::Read>(
+    reader: R,
+    max_scan_bytes: u64,
+    max_line_bytes: usize,
+    mut on_line: impl FnMut(&BoundedLine) -> bool,
+) -> std::io::Result<BoundedScan> {
+    use std::io::Read as _;
+    // One byte past the budget, so "exactly at the budget and
+    // done" (EOF) stays distinguishable from "more was coming".
+    let mut limited = reader.take(max_scan_bytes.saturating_add(1));
+    let mut chunk = [0u8; 8192];
+    let mut kept: Vec<u8> = Vec::new();
+    let mut line_bytes: u64 = 0;
+    let mut has_nul = false;
+    let mut prev_was_cr = false;
+    let mut scan = BoundedScan {
+        lines_seen: 0,
+        bytes_scanned: 0,
+        reached_eof: false,
+        scan_capped: false,
+    };
+    // Emit the line accumulated so far. Returns the callback's
+    // continue/stop answer.
+    macro_rules! emit {
+        ($complete:expr) => {{
+            let mut total = std::mem::replace(&mut line_bytes, 0);
+            let line_has_nul = std::mem::replace(&mut has_nul, false);
+            let line_prev_was_cr = std::mem::replace(&mut prev_was_cr, false);
+            let mut text_bytes: &[u8] = &kept;
+            if $complete && line_prev_was_cr {
+                // `str::lines` semantics: a trailing \r is part
+                // of the line ending, not the line.
+                total = total.saturating_sub(1);
+                if text_bytes.last() == Some(&b'\r') {
+                    text_bytes = &text_bytes[..text_bytes.len() - 1];
+                }
+            }
+            scan.lines_seen += 1;
+            let line = BoundedLine {
+                number: scan.lines_seen,
+                text: String::from_utf8_lossy(text_bytes).into_owned(),
+                total_bytes: total,
+                truncated: total > text_bytes.len() as u64,
+                complete: $complete,
+                has_nul: line_has_nul,
+            };
+            kept.clear();
+            on_line(&line)
+        }};
+    }
+    loop {
+        let n = limited.read(&mut chunk)?;
+        if n == 0 {
+            scan.reached_eof = true;
+            // A final line with no trailing newline still counts;
+            // a file ending in a newline has no extra empty line.
+            if line_bytes > 0 {
+                let _ = emit!(true);
+            }
+            return Ok(scan);
+        }
+        for &b in &chunk[..n] {
+            if scan.bytes_scanned >= max_scan_bytes {
+                scan.scan_capped = true;
+                // The partial line is reported as incomplete so
+                // callers can show its kept prefix honestly
+                // instead of dropping it or inventing its end.
+                if line_bytes > 0 {
+                    let _ = emit!(false);
+                }
+                return Ok(scan);
+            }
+            scan.bytes_scanned += 1;
+            if b == b'\n' {
+                if !emit!(true) {
+                    return Ok(scan);
+                }
+            } else {
+                line_bytes += 1;
+                if b == 0 {
+                    has_nul = true;
+                }
+                prev_was_cr = b == b'\r';
+                if kept.len() < max_line_bytes {
+                    kept.push(b);
+                }
+            }
+        }
+    }
+}
+
 // ---------------- read ----------------
 
 pub struct ReadTool;
@@ -540,7 +698,7 @@ impl Tool for ReadTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "read".to_string(),
-            description: "Read a text file, optionally a line range (offset is 1-based).".to_string(),
+            description: "Read a text file, optionally a line range (offset is 1-based). Bounded scan: long lines/files are truncated with a marker.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -558,29 +716,84 @@ impl Tool for ReadTool {
             Some(p) => resolve(ctx, p),
             None => return ToolOutput::err("read: missing `path`"),
         };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let offset = input.get("offset").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
-                let limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(2000) as usize;
-                let lines: Vec<&str> = text.lines().collect();
-                let start = offset - 1;
-                if start >= lines.len() && !lines.is_empty() {
-                    return ToolOutput::err(format!(
-                        "read: offset {offset} is beyond end of file ({} lines)",
-                        lines.len()
+        let offset = input
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1) as usize;
+        let asked_limit = input
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(MAX_READ_LINES as u64) as usize;
+        let limit = asked_limit.min(MAX_READ_LINES);
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => return ToolOutput::err(format!("read: {}: {e}", path.display())),
+        };
+        if limit == 0 {
+            return ToolOutput::ok("");
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut binary = false;
+        let scan = scan_bounded_lines(file, MAX_FILE_SCAN_BYTES, MAX_LINE_KEEP_BYTES, |line| {
+            if line.number < offset {
+                return true;
+            }
+            if line.has_nul {
+                binary = true;
+                return false;
+            }
+            let mut text = format!("{}\t{}", line.number, line.text);
+            if line.truncated {
+                if line.complete {
+                    text.push_str(&format!(
+                        " [line truncated: kept the first {MAX_LINE_KEEP_BYTES} of {} bytes]",
+                        line.total_bytes
+                    ));
+                } else {
+                    text.push_str(&format!(
+                        " [line truncated: kept the first {MAX_LINE_KEEP_BYTES} bytes; the line is at least {} bytes and continues past the scan budget]",
+                        line.total_bytes
                     ));
                 }
-                let slice: Vec<String> = lines
-                    .iter()
-                    .skip(start)
-                    .take(limit)
-                    .enumerate()
-                    .map(|(i, l)| format!("{}\t{}", start + i + 1, l))
-                    .collect();
-                ToolOutput::ok(slice.join("\n"))
             }
-            Err(e) => ToolOutput::err(format!("read: {}: {e}", path.display())),
+            out.push(text);
+            out.len() < limit
+        });
+        let scan = match scan {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::err(format!("read: {}: {e}", path.display())),
+        };
+        if binary {
+            return ToolOutput::err(format!(
+                "read: {}: binary content (NUL byte) in the requested range; not returned as text",
+                path.display()
+            ));
         }
+        if out.is_empty() && scan.reached_eof && scan.lines_seen > 0 && offset > scan.lines_seen {
+            return ToolOutput::err(format!(
+                "read: offset {offset} is beyond end of file ({} lines)",
+                scan.lines_seen
+            ));
+        }
+        if out.is_empty() && scan.scan_capped {
+            return ToolOutput::err(format!(
+                "read: offset {offset} was not reached within the {MAX_FILE_SCAN_BYTES}-byte scan budget ({} lines scanned); the file continues past the budget, so this is not end of file",
+                scan.lines_seen
+            ));
+        }
+        if asked_limit > limit {
+            out.push(format!(
+                "[limit capped at {MAX_READ_LINES} lines; {asked_limit} were asked for]"
+            ));
+        }
+        if scan.scan_capped && out.len() < limit {
+            out.push(format!(
+                "[scan stopped at the {MAX_FILE_SCAN_BYTES}-byte budget after {} lines; the file continues and the rest was not read]",
+                scan.lines_seen
+            ));
+        }
+        ToolOutput::ok(out.join("\n"))
     }
 }
 
@@ -715,7 +928,7 @@ impl Tool for GrepTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "grep".to_string(),
-            description: "Search file contents with a regular expression. Returns matching lines as path:line:text. Skips .git and target directories and binary files.".to_string(),
+            description: "Search file contents with a regular expression. Returns matching lines as path:line:text. Skips .git and target directories and binary files. Bounded scan: incomplete coverage is marked.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -740,38 +953,110 @@ impl Tool for GrepTool {
         };
         let root = resolve(ctx, get_str(input, "path").unwrap_or("."));
         let glob = get_str(input, "glob").unwrap_or("");
-        let max = input.get("max_results").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+        let max = input
+            .get("max_results")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(100) as usize;
         let mut files = Vec::new();
         collect_files(&root, &mut files);
         let mut hits = Vec::new();
-        for f in files {
+        // Incomplete-coverage bookkeeping: a bounded scan must
+        // never report "no matches" as if it had seen everything.
+        let mut capped_files = 0usize;
+        let mut truncated_lines = 0usize;
+        let mut files_scanned = 0usize;
+        let mut total_bytes: u64 = 0;
+        let mut budget_stopped = false;
+        for f in &files {
+            if hits.len() >= max {
+                break;
+            }
             if !glob.is_empty() {
-                let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let name = f
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 if !glob_match(glob, &name) {
                     continue;
                 }
             }
-            if let Ok(text) = std::fs::read_to_string(&f) {
-                if text.contains('\0') {
-                    continue;
-                }
-                for (i, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        hits.push(format!("{}:{}:{}", f.display(), i + 1, line.trim()));
-                        if hits.len() >= max {
-                            break;
-                        }
-                    }
-                }
-            }
-            if hits.len() >= max {
+            if files_scanned >= MAX_GREP_FILES || total_bytes >= MAX_GREP_TOTAL_BYTES {
+                budget_stopped = true;
                 break;
             }
+            let Ok(file) = std::fs::File::open(f) else {
+                continue;
+            };
+            files_scanned += 1;
+            let remaining = MAX_GREP_TOTAL_BYTES - total_bytes;
+            let per_file = MAX_FILE_SCAN_BYTES.min(remaining);
+            let mut file_hits: Vec<String> = Vec::new();
+            let mut binary = false;
+            let scan = scan_bounded_lines(file, per_file, MAX_LINE_KEEP_BYTES, |line| {
+                if line.has_nul {
+                    binary = true;
+                    return false;
+                }
+                if line.truncated {
+                    truncated_lines += 1;
+                }
+                // Matching runs on the kept prefix only; a match
+                // hiding past it in a truncated line is exactly
+                // what the incomplete-scan note below covers.
+                if re.is_match(&line.text) {
+                    let mut shown = line.text.trim().to_string();
+                    if line.truncated {
+                        shown.push_str(&format!(
+                            " [line truncated: kept the first {MAX_LINE_KEEP_BYTES} of {} bytes]",
+                            line.total_bytes
+                        ));
+                    }
+                    file_hits.push(format!("{}:{}:{}", f.display(), line.number, shown));
+                }
+                hits.len() + file_hits.len() < max
+            });
+            if let Ok(scan) = scan {
+                total_bytes += scan.bytes_scanned;
+                if scan.scan_capped {
+                    capped_files += 1;
+                }
+            }
+            // A binary file contributes nothing, including hits
+            // found before the NUL — same as the whole-file check
+            // this replaced, within the scanned budget.
+            if !binary {
+                hits.extend(file_hits);
+            }
         }
-        if hits.is_empty() {
-            ToolOutput::ok("no matches")
+        let mut notes: Vec<String> = Vec::new();
+        if capped_files > 0 {
+            notes.push(format!(
+                "{capped_files} file(s) hit the {MAX_FILE_SCAN_BYTES}-byte per-file scan budget"
+            ));
+        }
+        if truncated_lines > 0 {
+            notes.push(format!(
+                "{truncated_lines} line(s) longer than {MAX_LINE_KEEP_BYTES} bytes were matched on their kept prefix only"
+            ));
+        }
+        if budget_stopped {
+            notes.push(format!(
+                "search stopped at its budget ({MAX_GREP_FILES} files / {MAX_GREP_TOTAL_BYTES} bytes) with files unscanned"
+            ));
+        }
+        let incomplete = if notes.is_empty() {
+            String::new()
         } else {
-            ToolOutput::ok(format!("{} match(es)\n{}", hits.len(), hits.join("\n")))
+            format!("\n[scan incomplete: {}]", notes.join("; "))
+        };
+        if hits.is_empty() {
+            ToolOutput::ok(format!("no matches{incomplete}"))
+        } else {
+            ToolOutput::ok(format!(
+                "{} match(es)\n{}{incomplete}",
+                hits.len(),
+                hits.join("\n")
+            ))
         }
     }
 }
@@ -1220,6 +1505,130 @@ mod tests {
         assert!(!redacted.contains("supersecretvalue"), "{redacted}");
         assert!(redacted.contains("API_KEY=[redacted-secret]"), "{redacted}");
         assert!(redacted.contains("truncated from the middle"), "{redacted}");
+    }
+
+    #[test]
+    fn bounded_scan_caps_a_long_line_with_no_newline() {
+        // The standing hostile case: one line, no newline, far
+        // past both budgets. Memory kept is the prefix cap, the
+        // scan stops at its byte budget, and the partial line is
+        // reported incomplete with a lower-bound size — never as
+        // a whole line or as end of file.
+        let data = vec![b'x'; 1_000_000];
+        let mut lines = Vec::new();
+        let scan = scan_bounded_lines(std::io::Cursor::new(data), 100_000, 4096, |line| {
+            lines.push(line.clone());
+            true
+        })
+        .unwrap();
+        assert!(scan.scan_capped && !scan.reached_eof, "{scan:?}");
+        assert_eq!(scan.bytes_scanned, 100_000);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text.len(), 4096);
+        assert_eq!(lines[0].total_bytes, 100_000);
+        assert!(lines[0].truncated && !lines[0].complete, "{:?}", lines[0]);
+    }
+
+    #[test]
+    fn bounded_scan_counts_a_long_line_that_ends_in_budget() {
+        let mut data = vec![b'y'; 10_000];
+        data.extend_from_slice(b"\ntail\n");
+        let mut lines = Vec::new();
+        let scan = scan_bounded_lines(std::io::Cursor::new(data), MAX_FILE_SCAN_BYTES, 4096, |line| {
+            lines.push(line.clone());
+            true
+        })
+        .unwrap();
+        assert!(scan.reached_eof && !scan.scan_capped, "{scan:?}");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].total_bytes, 10_000);
+        assert!(lines[0].truncated && lines[0].complete);
+        assert_eq!(lines[1].text, "tail");
+        assert_eq!(lines[1].number, 2);
+    }
+
+    #[test]
+    fn bounded_scan_preserves_normal_lines() {
+        // CRLF endings, a final line with no newline, and the
+        // empty / newline-terminated shapes keep `str::lines`
+        // semantics exactly.
+        let collect = |data: &[u8]| {
+            let mut lines = Vec::new();
+            let scan = scan_bounded_lines(std::io::Cursor::new(data.to_vec()), 1_000_000, 4096, |line| {
+                lines.push((line.number, line.text.clone(), line.truncated));
+                true
+            })
+            .unwrap();
+            assert!(scan.reached_eof && !scan.scan_capped, "{scan:?}");
+            lines
+        };
+        assert_eq!(
+            collect(b"a\r\nb\nlast"),
+            vec![(1, "a".to_string(), false), (2, "b".to_string(), false), (3, "last".to_string(), false)]
+        );
+        assert_eq!(collect(b""), Vec::new());
+        assert_eq!(collect(b"a\n"), vec![(1, "a".to_string(), false)]);
+        assert_eq!(collect(b"\n"), vec![(1, "".to_string(), false)]);
+    }
+
+    #[tokio::test]
+    async fn read_and_grep_bound_hostile_files_honestly() {
+        let dir = std::env::temp_dir().join(format!("oah-bounded-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+        let reg = ToolRegistry::new(Arc::new(AllowGate));
+        // One 200k line with no newline: read returns the kept
+        // prefix plus a marker naming the true size.
+        std::fs::write(dir.join("long.txt"), "x".repeat(200_000)).unwrap();
+        let r = reg.execute(&ctx, "read", &json!({"path": "long.txt"})).await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.len() < 6_000, "bounded output, got {}", r.content.len());
+        assert!(
+            r.content.contains("line truncated: kept the first 4096 of 200000 bytes"),
+            "{}",
+            &r.content[r.content.len().saturating_sub(200)..]
+        );
+        // A needle past the kept prefix: grep must not claim a
+        // clean "no matches" over coverage it did not have.
+        std::fs::write(
+            dir.join("hidden.txt"),
+            format!("{}\n", "z".repeat(5_000) + "needle"),
+        )
+        .unwrap();
+        let g = reg
+            .execute(&ctx, "grep", &json!({"pattern": "needle", "path": "hidden.txt"}))
+            .await;
+        assert!(g.content.contains("no matches"), "{}", g.content);
+        assert!(g.content.contains("scan incomplete"), "{}", g.content);
+        // A needle inside the prefix still matches, marked.
+        std::fs::write(
+            dir.join("found.txt"),
+            format!("needle{}\n", "z".repeat(5_000)),
+        )
+        .unwrap();
+        let g2 = reg
+            .execute(&ctx, "grep", &json!({"pattern": "needle", "path": "found.txt"}))
+            .await;
+        assert!(g2.content.contains("1 match(es)"), "{}", g2.content);
+        assert!(g2.content.contains("line truncated"), "{}", g2.content);
+        // Binary content in the requested range is refused as
+        // text, not lossily forwarded.
+        std::fs::write(dir.join("bin.dat"), b"a\0b\n").unwrap();
+        let b = reg.execute(&ctx, "read", &json!({"path": "bin.dat"})).await;
+        assert!(b.is_error && b.content.contains("binary"), "{}", b.content);
+        // Offset past the end of a small file keeps its old,
+        // exact error.
+        std::fs::write(dir.join("small.txt"), "one\ntwo\n").unwrap();
+        let o = reg
+            .execute(&ctx, "read", &json!({"path": "small.txt", "offset": 5}))
+            .await;
+        assert!(o.is_error && o.content.contains("beyond end of file (2 lines)"), "{}", o.content);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
