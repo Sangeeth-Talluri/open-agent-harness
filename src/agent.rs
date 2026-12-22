@@ -2693,6 +2693,7 @@ impl Agent {
                             .to_string(),
                     ),
                     write_scope: ApprovalWriteScope::Unknown,
+                    standing_approval_allowed: true,
                 };
                 if let Some(reason) = request.unestablished_reason() {
                     return Some(format!(

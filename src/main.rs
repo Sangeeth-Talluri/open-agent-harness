@@ -37,7 +37,8 @@ use open_agent_harness::skills::{SkillCatalog, SkillTool};
 use open_agent_harness::spec;
 use open_agent_harness::tools::{
     mcp::{McpClient, McpServerConfig},
-    AllowGate, Approval, ApprovalGate, ApprovalRequest, DenyGate, ToolRegistry,
+    AllowGate, Approval, ApprovalGate, ApprovalRequest, DenyGate, StandingGate,
+    ToolRegistry,
 };
 use open_agent_harness::types::{Message, Usage};
 use open_agent_harness::ui;
@@ -601,6 +602,9 @@ struct RunArgs {
     /// without asking (dangerous; off by default). Without it,
     /// approval is one attempt at a time — each human-only call
     /// asks with its exact scope, and a retry asks again.
+    /// Standing approval never covers a read/grep outside the
+    /// working directory: that always needs a fresh approval
+    /// (asked interactively, denied non-interactively).
     #[arg(long)]
     approve_all: bool,
     /// Ask before human-only actions (default in chat; in `run` the default is deny).
@@ -1294,7 +1298,14 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         })
         .ok_or_else(|| anyhow!("no model given and no default for provider {provider_id}"))?;
 
-    let gate: Arc<dyn ApprovalGate> = if args.approve_all {
+    // Standing approval covers the human-only list only: a
+    // read outside the workspace always needs a fresh
+    // one-attempt decision, so --approve-all with a human
+    // present still prompts for those, and without one they
+    // are denied (AllowGate refuses them).
+    let gate: Arc<dyn ApprovalGate> = if args.approve_all && (interactive || args.ask) {
+        Arc::new(StandingGate::new(Arc::new(PromptGate)))
+    } else if args.approve_all {
         Arc::new(AllowGate)
     } else if interactive || args.ask {
         Arc::new(PromptGate)
@@ -3416,6 +3427,9 @@ struct LoopArgs {
     /// without asking (dangerous; off by default). Without it,
     /// approval is one attempt at a time — each human-only call
     /// asks with its exact scope, and a retry asks again.
+    /// Standing approval never covers a read/grep outside the
+    /// working directory: that always needs a fresh approval
+    /// (asked interactively, denied non-interactively).
     #[arg(long)]
     approve_all: bool,
     /// Ask before human-only actions (default in a loop is deny).
@@ -3496,6 +3510,9 @@ struct AutoArgs {
     /// without asking (dangerous; off by default). Without it,
     /// approval is one attempt at a time — each human-only call
     /// asks with its exact scope, and a retry asks again.
+    /// Standing approval never covers a read/grep outside the
+    /// working directory: that always needs a fresh approval
+    /// (asked interactively, denied non-interactively).
     #[arg(long)]
     approve_all: bool,
     /// Do not attach the tool-output index for this run (auto

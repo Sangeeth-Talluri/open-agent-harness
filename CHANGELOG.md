@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.7.26 — 2026-12-22
+
+Reads outside the workspace are a boundary of their own:
+`read` and `grep` aimed outside the working directory now
+need a fresh human approval for that one attempt, and the
+standing `--approve-all` opt-in does not cover them.
+Standing approval was given for the human-only list, not as
+a blanket licence to read anywhere on disk.
+
+- **Fresh-approval requests** (`src/tools.rs`):
+  `ApprovalRequest` gains `standing_approval_allowed`.
+  Ordinary human-only actions keep `true`; an
+  outside-workspace read carries `false`, its exact target
+  (for `grep`, the pattern and the root), and a scope line
+  saying standing approval does not cover it. `AllowGate`
+  denies such requests instead of silently covering them;
+  the new `StandingGate` delegates them to a fresh
+  per-attempt gate, so `--approve-all` in an interactive
+  front end still prompts for outside reads while the
+  human-only list runs unasked, and `--approve-all` with
+  nobody to ask denies them — the same fail-closed shape as
+  the non-interactive `DenyGate` default. Approval stays
+  one attempt, never cached: a retry asks again.
+- **The boundary check** (registry `execute`, before the
+  human-only list, so one decision covers the call):
+  the `read`/`grep` target is resolved against the working
+  directory and judged by lexical containment after
+  normalization (`../` traversal cannot pose as inside),
+  then by canonical containment when both paths exist, so a
+  symlink inside the workspace pointing out counts as
+  outside. It fails closed: a path spelled through a
+  different alias of the same tree asks even though it lands
+  inside. Inside-workspace reads are unchanged and never
+  reach the gate. The denial names the target and the
+  working directory and leaks no file content.
+- **Honest limits**: only the named `read`/`grep` target is
+  judged. Symlinks nested inside an in-workspace `grep`
+  tree, and `bash`/`glob`/`ls`/`write`/`edit`, keep their
+  existing bounds (sandbox, write scope, human-only list) —
+  this slice does not claim to fence them. A legitimate
+  outside read in a non-interactive run is now denied until
+  a human approves that exact read interactively; that
+  friction is the point of the boundary.
+- 630 tests.
+
 ## 0.7.25 — 2026-12-21
 
 File intake is bounded before it is anything else: `read` and

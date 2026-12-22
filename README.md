@@ -580,6 +580,13 @@ each credential comes from (never the secret).
   re-issued as data through a wrapper tool is still caught — a fix
   made after live testing proved the wrapped form could evade the
   original matcher.
+  Reads are a boundary too: a `read`/`grep` target outside the
+  working directory (including `..` traversal and a symlink
+  pointing out) needs a fresh one-attempt approval — asked
+  interactively, denied non-interactively — and `--approve-all`
+  never covers it, so standing approval for the human-only list
+  is not a blanket licence to read anywhere on disk.
+  Inside-workspace reads are unchanged and never prompt.
 - **Prompt caching** — on the Anthropic API the harness now
   *requests* the caching it already measured: `cache_control`
   breakpoints on the system prompt, the tool schemas, and a

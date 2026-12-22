@@ -25,7 +25,12 @@ change itself. When in doubt, the item stays.
    write scope; unknowns named as unknown) and is never cached —
    a retry asks again. The only standing approval is the user's
    explicit `--approve-all`; an action whose scope cannot be
-   established is denied without asking. Interactive-auth blocks
+   established is denied without asking. Standing approval
+   covers the human-only list only: a `read`/`grep` target
+   outside the working directory always needs a fresh
+   one-attempt approval (asked interactively, denied
+   non-interactively), and `--approve-all` must never be
+   widened to cover it silently. Interactive-auth blocks
    pause for a human (`docs/HUMAN-WAITS.md`); the harness never runs a sign-in
    itself and never touches credential material.
    *Where:* the tool registry's gate (`src/tools.rs` and the

@@ -15,6 +15,9 @@
 //! configured human-only list (e.g. `git push`, `git merge`, `rm -rf`)
 //! are never executed autonomously — they need an approval decision,
 //! and in non-interactive mode the default decision is *deny*.
+//! Reads are a boundary too: a `read`/`grep` target outside the
+//! working directory needs a fresh one-attempt approval, and the
+//! standing `--approve-all` opt-in does not cover it.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -124,12 +127,15 @@ impl ApprovalWriteScope {
     }
 }
 
-/// One human-only action, with the exact scope an approval would
+/// One gated action, with the exact scope an approval would
 /// cover. Approval is one attempt: the gate is consulted fresh
-/// for every human-only call, nothing is cached, and approving
+/// for every gated call, nothing is cached, and approving
 /// this request approves nothing else — a retry, even of the
 /// identical call, asks again. The only standing approval is
-/// the explicit `--approve-all` opt-in ([`AllowGate`]).
+/// the explicit `--approve-all` opt-in ([`AllowGate`]), and it
+/// covers only requests that allow it: a request with
+/// `standing_approval_allowed: false` (a read outside the
+/// workspace) always needs a fresh decision for that attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
     /// The tool making the call (e.g. `bash`, `write`, `team`).
@@ -149,6 +155,14 @@ pub struct ApprovalRequest {
     pub sandbox: Option<String>,
     /// Declared write scope, as far as the call site knows it.
     pub write_scope: ApprovalWriteScope,
+    /// Whether the standing `--approve-all` opt-in may cover
+    /// this request without asking. `true` for ordinary
+    /// human-only actions. `false` marks a boundary the user
+    /// never pre-approved in bulk — currently a `read`/`grep`
+    /// target outside the working directory — so [`AllowGate`]
+    /// denies it and [`StandingGate`] delegates it to a fresh
+    /// per-attempt decision instead of allowing it silently.
+    pub standing_approval_allowed: bool,
 }
 
 impl ApprovalRequest {
@@ -183,8 +197,13 @@ impl ApprovalRequest {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("unknown — not established at this call site");
+        let standing = if self.standing_approval_allowed {
+            ""
+        } else {
+            "\n  standing approval (--approve-all) does not cover this — it needs a fresh approval for this attempt"
+        };
         format!(
-            "  tool: {}\n  action: {}\n  matched human-only pattern: {}\n  working directory: {cwd}\n  sandbox: {sandbox}\n  write scope: {}\n  approval covers this one attempt only — a retry asks again",
+            "  tool: {}\n  action: {}\n  matched human-only pattern: {}\n  working directory: {cwd}\n  sandbox: {sandbox}\n  write scope: {}\n  approval covers this one attempt only — a retry asks again{standing}",
             self.tool,
             self.subject,
             self.pattern,
@@ -212,11 +231,46 @@ impl ApprovalGate for DenyGate {
 /// Standing approval: every human-only action is allowed
 /// without asking. Only constructed for the explicit
 /// `--approve-all` opt-in; the default paths ask per attempt
-/// or deny.
+/// or deny. A request that forbids standing approval (a read
+/// outside the workspace) is denied here, never silently
+/// covered: `--approve-all` was given for the human-only
+/// list, not as a blanket licence to read anywhere on disk.
 pub struct AllowGate;
 impl ApprovalGate for AllowGate {
-    fn approve(&self, _request: &ApprovalRequest) -> Approval {
-        Approval::Allow
+    fn approve(&self, request: &ApprovalRequest) -> Approval {
+        if request.standing_approval_allowed {
+            Approval::Allow
+        } else {
+            Approval::Deny
+        }
+    }
+}
+
+/// Standing approval with a fresh-decision fallback: requests
+/// standing approval may cover are allowed without asking;
+/// requests it may not cover are delegated to the wrapped
+/// gate for a one-attempt decision. This is `--approve-all`
+/// in an interactive front end — the human-only list runs
+/// unasked, but an outside-workspace read still prompts.
+/// Without a human to delegate to, the front end uses plain
+/// [`AllowGate`] and such reads are denied.
+pub struct StandingGate {
+    fresh: Arc<dyn ApprovalGate>,
+}
+
+impl StandingGate {
+    pub fn new(fresh: Arc<dyn ApprovalGate>) -> Self {
+        StandingGate { fresh }
+    }
+}
+
+impl ApprovalGate for StandingGate {
+    fn approve(&self, request: &ApprovalRequest) -> Approval {
+        if request.standing_approval_allowed {
+            Approval::Allow
+        } else {
+            self.fresh.approve(request)
+        }
     }
 }
 
@@ -346,6 +400,59 @@ fn relative_to(base: &Path, abs: &Path) -> Option<String> {
     let abs_n = crate::checkpoints::normalize_lexical(&abs_abs);
     let rel = abs_n.strip_prefix(&base_n).ok()?;
     Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Is `abs` outside the workspace rooted at `base`? Lexical
+/// containment first (normalized, so `src/../../etc` cannot
+/// pose as inside), then — when both paths exist — canonical
+/// containment, so a symlink inside the workspace pointing
+/// out of it counts as outside: the read would follow it
+/// there. A target that does not exist keeps its lexical
+/// verdict; the tool itself reports the missing file. The
+/// check fails closed: a path spelled through a different
+/// alias of the workspace (another symlink to the same tree)
+/// is lexically outside and asks, even though it lands inside.
+fn path_is_outside_workspace(base: &Path, abs: &Path) -> bool {
+    if relative_to(base, abs).is_none() {
+        return true;
+    }
+    if let (Ok(base_c), Ok(abs_c)) = (
+        std::fs::canonicalize(base),
+        std::fs::canonicalize(abs),
+    ) {
+        return abs_c.strip_prefix(&base_c).is_err();
+    }
+    false
+}
+
+/// The resolved target when a `read`/`grep` call aims outside
+/// the working directory, `None` otherwise (inside target, a
+/// different tool, or no path to judge — the tool reports its
+/// own missing-path error). `grep` without a path searches
+/// the working directory itself, which is inside by
+/// definition. Only the named target is judged: symlinks
+/// nested inside an in-workspace `grep` tree, and the other
+/// tools (`bash`, `glob`, `ls`, `write`, `edit`), keep their
+/// existing bounds — this slice gates the direct read target.
+fn outside_workspace_read_target(
+    ctx: &ToolContext,
+    name: &str,
+    input: &Value,
+) -> Option<PathBuf> {
+    let path_str = match name {
+        "read" => get_str(input, "path")?,
+        "grep" => get_str(input, "path").unwrap_or("."),
+        _ => return None,
+    };
+    if path_str.trim().is_empty() {
+        return None;
+    }
+    let abs = resolve(ctx, path_str);
+    if path_is_outside_workspace(&ctx.cwd, &abs) {
+        Some(abs)
+    } else {
+        None
+    }
 }
 
 // ---------------- bash ----------------
@@ -698,7 +805,7 @@ impl Tool for ReadTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "read".to_string(),
-            description: "Read a text file, optionally a line range (offset is 1-based). Bounded scan: long lines/files are truncated with a marker.".to_string(),
+            description: "Read a text file, optionally a line range (offset is 1-based). Bounded scan: long lines/files are truncated with a marker. A path outside the working directory needs fresh human approval for that attempt; --approve-all does not cover it.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -928,7 +1035,7 @@ impl Tool for GrepTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "grep".to_string(),
-            description: "Search file contents with a regular expression. Returns matching lines as path:line:text. Skips .git and target directories and binary files. Bounded scan: incomplete coverage is marked.".to_string(),
+            description: "Search file contents with a regular expression. Returns matching lines as path:line:text. Skips .git and target directories and binary files. Bounded scan: incomplete coverage is marked. A path outside the working directory needs fresh human approval for that attempt; --approve-all does not cover it.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1340,36 +1447,89 @@ impl ToolRegistry {
         None
     }
 
+    /// The exact scope of one gated attempt, as this registry
+    /// can honestly state it. The sandbox wraps shell commands
+    /// only, so for any other tool the request says so plainly
+    /// instead of implying the policy bounds it.
+    fn approval_request(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        subject: String,
+        pattern: String,
+        standing_approval_allowed: bool,
+    ) -> ApprovalRequest {
+        let sandbox = if name == "bash" {
+            ctx.sandbox.approval_description()
+        } else {
+            format!(
+                "not applied to the '{name}' tool — the OS sandbox wraps shell commands only (policy: {}); this tool runs outside it",
+                ctx.sandbox.describe()
+            )
+        };
+        ApprovalRequest {
+            tool: name.to_string(),
+            subject,
+            pattern,
+            cwd: Some(ctx.cwd.clone()),
+            sandbox: Some(sandbox),
+            write_scope: match &self.write_scope {
+                Some(patterns) => ApprovalWriteScope::Declared(patterns.clone()),
+                None => ApprovalWriteScope::Undeclared,
+            },
+            standing_approval_allowed,
+        }
+    }
+
     pub async fn execute(&self, ctx: &ToolContext, name: &str, input: &Value) -> ToolOutput {
         let tool = match self.tools.iter().find(|t| t.def().name == name) {
             Some(t) => t,
             None => return ToolOutput::err(format!("unknown tool '{name}'")),
         };
-        if let Some(pat) = self.human_only_match(name, input) {
-            let subject = tool.gate_subject(input);
-            // The exact scope of this one attempt. The sandbox
-            // wraps shell commands only, so for any other tool
-            // the request says so plainly instead of implying
-            // the policy bounds it.
-            let sandbox = if name == "bash" {
-                ctx.sandbox.approval_description()
-            } else {
+        // Reads outside the workspace are a boundary of their
+        // own, checked before (and stricter than) the
+        // human-only list: the target must be approved fresh
+        // for this one attempt, and standing approval
+        // (--approve-all) does not cover it. Inside-workspace
+        // reads never reach the gate. One decision covers the
+        // call — an outside read that also matched a
+        // human-only pattern is not asked about twice.
+        if let Some(target) = outside_workspace_read_target(ctx, name, input) {
+            let subject = if name == "grep" {
                 format!(
-                    "not applied to the '{name}' tool — the OS sandbox wraps shell commands only (policy: {}); this tool runs outside it",
-                    ctx.sandbox.describe()
+                    "grep: pattern '{}' in {}",
+                    get_str(input, "pattern").unwrap_or(""),
+                    target.display()
                 )
+            } else {
+                format!("read: {}", target.display())
             };
-            let request = ApprovalRequest {
-                tool: name.to_string(),
-                subject: subject.clone(),
-                pattern: pat.clone(),
-                cwd: Some(ctx.cwd.clone()),
-                sandbox: Some(sandbox),
-                write_scope: match &self.write_scope {
-                    Some(patterns) => ApprovalWriteScope::Declared(patterns.clone()),
-                    None => ApprovalWriteScope::Undeclared,
-                },
-            };
+            let request = self.approval_request(
+                ctx,
+                name,
+                subject,
+                "outside-workspace read (boundary rule, not the human-only list)"
+                    .to_string(),
+                false,
+            );
+            if let Some(reason) = request.unestablished_reason() {
+                return ToolOutput::err(format!(
+                    "outside-workspace read blocked: the approval scope cannot be established ({reason}), so there is nothing exact for a human to approve. It was not executed."
+                ));
+            }
+            // Consulted fresh for this attempt; no approval is
+            // cached, so an identical retry asks again.
+            if self.gate.approve(&request) == Approval::Deny {
+                return ToolOutput::err(format!(
+                    "outside-workspace read blocked: '{}' is outside the working directory '{}'. Reading outside the workspace needs a fresh human approval for this one attempt — standing approval (--approve-all) does not cover it, and non-interactive runs deny by default. It was not executed; work inside the workspace, or have the human approve this exact read.",
+                    target.display(),
+                    ctx.cwd.display()
+                ));
+            }
+        } else if let Some(pat) = self.human_only_match(name, input) {
+            let subject = tool.gate_subject(input);
+            let request =
+                self.approval_request(ctx, name, subject.clone(), pat.clone(), true);
             if let Some(reason) = request.unestablished_reason() {
                 return ToolOutput::err(format!(
                     "human-only action blocked: the approval scope cannot be established ({reason}), so there is nothing exact for a human to approve. It was not executed."
@@ -1802,6 +1962,7 @@ mod tests {
             cwd: None,
             sandbox: None,
             write_scope: ApprovalWriteScope::Unknown,
+            standing_approval_allowed: true,
         };
         let shown = request.describe_scope();
         assert!(shown.contains("working directory: unknown"), "{shown}");
@@ -1813,6 +1974,223 @@ mod tests {
         };
         let shown = undeclared.describe_scope();
         assert!(shown.contains("write scope: none declared"), "{shown}");
+    }
+
+    /// A workspace with one file inside it and one outside it,
+    /// for the outside-workspace read boundary tests.
+    fn read_boundary_fixture() -> (PathBuf, PathBuf, ToolContext) {
+        let root =
+            std::env::temp_dir().join(format!("oah-read-boundary-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("inside.txt"), "inside needle\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside needle\n").unwrap();
+        let ctx = ToolContext {
+            cwd: ws.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+        (root, outside, ctx)
+    }
+
+    #[tokio::test]
+    async fn outside_workspace_read_asks_fresh_and_approve_all_does_not_cover() {
+        let (root, outside, ctx) = read_boundary_fixture();
+        let secret = outside.join("secret.txt");
+        let secret_arg = secret.to_string_lossy().to_string();
+
+        // Inside the workspace: unchanged — even the deny gate
+        // is never consulted for an ordinary read.
+        let deny = ToolRegistry::new(Arc::new(DenyGate));
+        let inside = deny
+            .execute(&ctx, "read", &json!({"path": "inside.txt"}))
+            .await;
+        assert!(!inside.is_error, "{}", inside.content);
+        assert!(inside.content.contains("inside needle"), "{}", inside.content);
+        let inside_grep = deny
+            .execute(&ctx, "grep", &json!({"pattern": "needle"}))
+            .await;
+        assert!(!inside_grep.is_error, "{}", inside_grep.content);
+        assert!(
+            inside_grep.content.contains("inside.txt"),
+            "{}",
+            inside_grep.content
+        );
+
+        // Outside, non-interactive default: denied, and the
+        // content does not leak into the denial.
+        let blocked = deny
+            .execute(&ctx, "read", &json!({"path": secret_arg}))
+            .await;
+        assert!(blocked.is_error, "{}", blocked.content);
+        assert!(
+            blocked.content.contains("outside-workspace read blocked"),
+            "{}",
+            blocked.content
+        );
+        assert!(!blocked.content.contains("outside needle"), "{}", blocked.content);
+
+        // Standing approval (--approve-all) does not silently
+        // cover it either — absolute path, `..` traversal, and
+        // grep alike.
+        let allow = ToolRegistry::new(Arc::new(AllowGate));
+        for (name, input) in [
+            ("read", json!({"path": secret_arg})),
+            ("read", json!({"path": "../outside/secret.txt"})),
+            (
+                "grep",
+                json!({"pattern": "needle", "path": outside.to_string_lossy()}),
+            ),
+        ] {
+            let out = allow.execute(&ctx, name, &input).await;
+            assert!(out.is_error, "{name} {input}: {}", out.content);
+            assert!(
+                out.content.contains("outside-workspace read blocked"),
+                "{name} {input}: {}",
+                out.content
+            );
+            assert!(
+                out.content.contains("--approve-all) does not cover it"),
+                "{name} {input}: {}",
+                out.content
+            );
+            assert!(!out.content.contains("outside needle"), "{}", out.content);
+        }
+
+        // A gate that decides fresh (the interactive prompt)
+        // can approve exactly this attempt — and a retry asks
+        // again; nothing is cached.
+        let gate = Arc::new(CountingGate {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let asking = ToolRegistry::new(gate.clone());
+        for _ in 0..2 {
+            let out = asking
+                .execute(&ctx, "read", &json!({"path": secret_arg}))
+                .await;
+            assert!(!out.is_error, "{}", out.content);
+            assert!(out.content.contains("outside needle"), "{}", out.content);
+        }
+        let requests = gate.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "a retry must ask again");
+        for request in requests.iter() {
+            assert_eq!(request.tool, "read");
+            assert!(
+                request.subject.contains(&secret.display().to_string()),
+                "{}",
+                request.subject
+            );
+            assert!(!request.standing_approval_allowed, "{request:?}");
+            let shown = request.describe_scope();
+            assert!(
+                shown.contains("standing approval (--approve-all) does not cover this"),
+                "{shown}"
+            );
+            assert!(shown.contains("this one attempt only"), "{shown}");
+        }
+        drop(requests);
+
+        // Approved fresh, grep outside works too.
+        let grep_out = asking
+            .execute(
+                &ctx,
+                "grep",
+                &json!({"pattern": "needle", "path": outside.to_string_lossy()}),
+            )
+            .await;
+        assert!(!grep_out.is_error, "{}", grep_out.content);
+        assert!(
+            grep_out.content.contains("outside needle"),
+            "{}",
+            grep_out.content
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn standing_gate_delegates_only_fresh_approval_requests() {
+        // --approve-all with a human present: human-only
+        // actions run unasked, outside reads still ask.
+        let (root, outside, ctx) = read_boundary_fixture();
+        let fresh = Arc::new(CountingGate {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let reg = ToolRegistry::new(Arc::new(StandingGate::new(fresh.clone())));
+        let human_only = reg
+            .execute(&ctx, "bash", &json!({"command": "echo git push"}))
+            .await;
+        assert!(!human_only.is_error, "{}", human_only.content);
+        assert_eq!(
+            fresh.requests.lock().unwrap().len(),
+            0,
+            "standing approval must not ask about human-only actions"
+        );
+        let secret = outside.join("secret.txt");
+        let read = reg
+            .execute(
+                &ctx,
+                "read",
+                &json!({"path": secret.to_string_lossy()}),
+            )
+            .await;
+        assert!(!read.is_error, "{}", read.content);
+        assert_eq!(
+            fresh.requests.lock().unwrap().len(),
+            1,
+            "an outside read must reach the fresh gate"
+        );
+
+        // --approve-all with nobody to ask: the fresh gate
+        // denies, so the outside read is blocked while the
+        // human-only action still runs.
+        let reg = ToolRegistry::new(Arc::new(StandingGate::new(Arc::new(DenyGate))));
+        let read = reg
+            .execute(
+                &ctx,
+                "read",
+                &json!({"path": secret.to_string_lossy()}),
+            )
+            .await;
+        assert!(read.is_error, "{}", read.content);
+        assert!(
+            read.content.contains("outside-workspace read blocked"),
+            "{}",
+            read.content
+        );
+        let human_only = reg
+            .execute(&ctx, "bash", &json!({"command": "echo git push"}))
+            .await;
+        assert!(!human_only.is_error, "{}", human_only.content);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_read_out_of_the_workspace_asks_fresh() {
+        // A symlink inside the workspace pointing out of it is
+        // an outside read: the file the read would actually
+        // open is what counts, not the spelling of the path.
+        let (root, outside, ctx) = read_boundary_fixture();
+        std::os::unix::fs::symlink(
+            outside.join("secret.txt"),
+            ctx.cwd.join("link.txt"),
+        )
+        .unwrap();
+        let allow = ToolRegistry::new(Arc::new(AllowGate));
+        let out = allow
+            .execute(&ctx, "read", &json!({"path": "link.txt"}))
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("outside-workspace read blocked"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("outside needle"), "{}", out.content);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// A tool whose gate subject is empty: matched by name, but
