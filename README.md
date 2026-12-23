@@ -437,6 +437,11 @@ each credential comes from (never the secret).
   (`[mcp] auto_discover = false` opts out; see
   [docs/DISCOVERY.md](docs/DISCOVERY.md)).
   Discovery fails closed; a broken server warns and is skipped.
+  Tool definitions are untrusted instruction text, so invisible
+  Unicode (zero-width characters, bidirectional controls, tag
+  characters) is stripped from descriptions and input schemas at
+  discovery, with the stripped count logged; a tool name carrying
+  invisible characters fails discovery outright.
   No OAuth flow for MCP yet. `oah mcp serve` exposes the built-in
   tools over stdio. A browser is just another server — see
   "Browser access via Playwright MCP" in
@@ -879,7 +884,7 @@ min_checked = 1
 ## Development
 
 ```bash
-cargo test            # 623 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
+cargo test            # 635 tests: loop, tools, gate, verify, providers (mock), auth, SigV4, orchestrator, economics, MCP, memory/graph, evals, skills, discovery, lessons, routing + outcome-fed routing, hooks, UI, prompt caching, checkpoints/rewind, sandbox, write scope, plan mode
 cargo run --example demo
 ```
 

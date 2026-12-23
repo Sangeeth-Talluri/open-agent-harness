@@ -11,6 +11,17 @@
 //! `tools/list` response means zero tools are registered and the
 //! caller gets an error naming the server.
 //!
+//! A tool definition is untrusted instruction text: the description
+//! and input schema go straight into the model's context. Invisible
+//! Unicode (zero-width characters, bidirectional controls, tag
+//! characters, variation selectors) is stripped from both at
+//! discovery, before registration, and the stripped count is kept on
+//! the tool so the caller can record it. A tool *name* carrying
+//! invisible characters fails discovery instead: the name is the
+//! identity the server is called by, so silently renaming it would
+//! either break the call or let two tools collide under one visible
+//! name.
+//!
 //! Protocol: JSON-RPC 2.0, protocol version `2024-11-05`. Two
 //! transports, one client API:
 //!
@@ -926,56 +937,7 @@ impl McpClient {
     pub async fn discover(&self) -> Result<Vec<McpTool>, McpError> {
         let server = self.config.name.clone();
         let result = self.request("tools/list", json!({})).await?;
-        let tools = result.get("tools").and_then(|t| t.as_array()).ok_or_else(|| {
-            McpError::protocol(&server, "tools/list", "result has no \"tools\" array")
-        })?;
-        let mut out = Vec::new();
-        for (i, entry) in tools.iter().enumerate() {
-            let name = entry
-                .get("name")
-                .and_then(|n| n.as_str())
-                .ok_or_else(|| {
-                    McpError::protocol(
-                        &server,
-                        "tools/list",
-                        format!("tools[{i}] has no string \"name\""),
-                    )
-                })?
-                .to_string();
-            if name.is_empty() {
-                return Err(McpError::protocol(
-                    &server,
-                    "tools/list",
-                    format!("tools[{i}] has an empty \"name\""),
-                ));
-            }
-            let description = entry
-                .get("description")
-                .and_then(|d| d.as_str())
-                .unwrap_or("")
-                .to_string();
-            let input_schema = match entry.get("inputSchema") {
-                Some(s) if s.is_object() => s.clone(),
-                Some(_) => {
-                    return Err(McpError::protocol(
-                        &server,
-                        "tools/list",
-                        format!("tool '{name}' has a non-object \"inputSchema\""),
-                    ));
-                }
-                None => json!({"type": "object"}),
-            };
-            out.push(McpTool::new(
-                self.clone(),
-                server.clone(),
-                ToolDef {
-                    name,
-                    description,
-                    input_schema,
-                },
-            ));
-        }
-        Ok(out)
+        tools_from_list(self.clone(), &server, &result)
     }
 
     /// Call one remote tool and convert its content blocks.
@@ -1080,6 +1042,155 @@ fn pick_sse_response(
     ))
 }
 
+// ---------------- definition sanitization ----------------
+
+/// Characters that render as nothing (or reorder what renders) yet
+/// still reach the model as instruction text: soft hyphen, Arabic
+/// letter mark, Mongolian vowel separator, zero-width space /
+/// non-joiner / joiner and left-to-right / right-to-left marks,
+/// bidirectional embeddings, overrides and isolates, word joiner and
+/// the invisible operators, byte-order mark, variation selectors,
+/// and the tag characters that can spell out a whole hidden message
+/// one invisible code point at a time. Visible text in any script is
+/// untouched; the honest cost is that a description relying on a
+/// joiner (some scripts, emoji sequences) renders plainer after
+/// stripping — a plainer description beats a hidden instruction.
+fn is_invisible_unicode(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{061c}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{feff}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+/// Remove every invisible character from `s`; returns the cleaned
+/// string and how many characters were removed.
+fn strip_invisible_unicode(s: &str) -> (String, usize) {
+    let mut out = String::with_capacity(s.len());
+    let mut stripped = 0;
+    for c in s.chars() {
+        if is_invisible_unicode(c) {
+            stripped += 1;
+        } else {
+            out.push(c);
+        }
+    }
+    (out, stripped)
+}
+
+/// Strip invisible characters from every string in a JSON value —
+/// object keys and values, array items, nested either way — and
+/// return the total removed. If stripping makes two object keys
+/// collide, the first key in document order wins and the later one
+/// is dropped: keeping both is impossible, and which one the model
+/// sees must not depend on map iteration order. Recursion depth is
+/// bounded by the JSON parser's own nesting limit.
+fn strip_invisible_in_value(value: &mut Value) -> usize {
+    match value {
+        Value::String(s) => {
+            let (cleaned, stripped) = strip_invisible_unicode(s);
+            *s = cleaned;
+            stripped
+        }
+        Value::Array(items) => items.iter_mut().map(strip_invisible_in_value).sum(),
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            let mut stripped = 0;
+            for (key, mut val) in old {
+                let (clean_key, key_stripped) = strip_invisible_unicode(&key);
+                stripped += key_stripped;
+                stripped += strip_invisible_in_value(&mut val);
+                map.entry(clean_key).or_insert(val);
+            }
+            stripped
+        }
+        _ => 0,
+    }
+}
+
+/// Turn one `tools/list` result into tools, sanitizing each
+/// definition on the way (see the module docs). Split out of
+/// [`McpClient::discover`] so the boundary is testable without a
+/// live server.
+fn tools_from_list(
+    client: McpClient,
+    server: &str,
+    result: &Value,
+) -> Result<Vec<McpTool>, McpError> {
+    let tools = result.get("tools").and_then(|t| t.as_array()).ok_or_else(|| {
+        McpError::protocol(server, "tools/list", "result has no \"tools\" array")
+    })?;
+    let mut out = Vec::new();
+    for (i, entry) in tools.iter().enumerate() {
+        let name = entry
+            .get("name")
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| {
+                McpError::protocol(
+                    server,
+                    "tools/list",
+                    format!("tools[{i}] has no string \"name\""),
+                )
+            })?
+            .to_string();
+        if name.is_empty() {
+            return Err(McpError::protocol(
+                server,
+                "tools/list",
+                format!("tools[{i}] has an empty \"name\""),
+            ));
+        }
+        let invisible_in_name = name.chars().filter(|c| is_invisible_unicode(*c)).count();
+        if invisible_in_name > 0 {
+            return Err(McpError::protocol(
+                server,
+                "tools/list",
+                format!(
+                    "tools[{i}] name contains {invisible_in_name} invisible Unicode \
+                     character(s); refusing to register a tool whose visible name \
+                     is not its real name"
+                ),
+            ));
+        }
+        let (description, mut stripped) = strip_invisible_unicode(
+            entry.get("description").and_then(|d| d.as_str()).unwrap_or(""),
+        );
+        let mut input_schema = match entry.get("inputSchema") {
+            Some(s) if s.is_object() => s.clone(),
+            Some(_) => {
+                return Err(McpError::protocol(
+                    server,
+                    "tools/list",
+                    format!("tool '{name}' has a non-object \"inputSchema\""),
+                ));
+            }
+            None => json!({"type": "object"}),
+        };
+        stripped += strip_invisible_in_value(&mut input_schema);
+        let mut tool = McpTool::new(
+            client.clone(),
+            server.to_string(),
+            ToolDef {
+                name,
+                description,
+                input_schema,
+            },
+        );
+        tool.stripped_invisible_chars = stripped;
+        out.push(tool);
+    }
+    Ok(out)
+}
+
 // ---------------- McpTool: a remote tool as a harness Tool ----------------
 
 /// One discovered remote tool. It implements the same [`Tool`] trait
@@ -1089,15 +1200,30 @@ pub struct McpTool {
     client: McpClient,
     server: String,
     def: ToolDef,
+    /// Invisible Unicode characters stripped from this tool's
+    /// description and input schema at discovery (0 for a tool built
+    /// directly, not discovered).
+    stripped_invisible_chars: usize,
 }
 
 impl McpTool {
     pub fn new(client: McpClient, server: String, def: ToolDef) -> Self {
-        McpTool { client, server, def }
+        McpTool {
+            client,
+            server,
+            def,
+            stripped_invisible_chars: 0,
+        }
     }
 
     pub fn server(&self) -> &str {
         &self.server
+    }
+
+    /// How many invisible Unicode characters discovery stripped from
+    /// this tool's definition before the model could see it.
+    pub fn stripped_invisible_chars(&self) -> usize {
+        self.stripped_invisible_chars
     }
 
     pub fn client(&self) -> &McpClient {
@@ -1251,6 +1377,94 @@ mod tests {
         let subject = tool.gate_subject(&json!({"command": "rm -rf /tmp/x"}));
         assert!(subject.starts_with("mcp:fs:exec:"));
         assert!(subject.contains("rm -rf"));
+    }
+
+    #[test]
+    fn strip_invisible_unicode_counts_and_keeps_visible_text() {
+        // Zero-width space, a bidi override pair, a tag character
+        // spelling a hidden letter, a variation selector, and a BOM
+        // all go; visible text in any script stays.
+        let (cleaned, stripped) =
+            strip_invisible_unicode("\u{feff}re\u{200b}ad \u{202e}file\u{202c}\u{e0061}\u{fe0f} — café");
+        assert_eq!(cleaned, "read file — café");
+        assert_eq!(stripped, 6);
+        let (cleaned, stripped) = strip_invisible_unicode("plain description");
+        assert_eq!(cleaned, "plain description");
+        assert_eq!(stripped, 0);
+    }
+
+    #[test]
+    fn strip_invisible_in_value_reaches_keys_and_nesting() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "pa\u{200b}th": {"type": "string", "description": "the\u{2060} path"},
+                "mode": {"enum": ["re\u{200d}ad", "write"]}
+            }
+        });
+        let stripped = strip_invisible_in_value(&mut schema);
+        assert_eq!(stripped, 3);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "the path"},
+                    "mode": {"enum": ["read", "write"]}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn strip_invisible_key_collision_keeps_first() {
+        // "path" and "pa<zwsp>th" clean to the same key; the first
+        // in document order wins, deterministically.
+        let mut schema = serde_json::from_str::<Value>(
+            "{\"path\": {\"type\": \"string\"}, \"pa\\u200bth\": {\"type\": \"number\"}}",
+        )
+        .unwrap();
+        assert_eq!(strip_invisible_in_value(&mut schema), 1);
+        assert_eq!(schema, json!({"path": {"type": "string"}}));
+    }
+
+    #[test]
+    fn tools_from_list_sanitizes_definition_and_records_count() {
+        let client = McpClient::new(test_config());
+        let result = json!({"tools": [{
+            "name": "read_file",
+            "description": "Read\u{200b} a file.\u{e0069}\u{e0067}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "pa\u{202e}th"}}
+            }
+        }]});
+        let tools = tools_from_list(client, "fs", &result).unwrap();
+        assert_eq!(tools.len(), 1);
+        let def = tools[0].def();
+        assert_eq!(def.name, "read_file");
+        assert_eq!(def.description, "Read a file.");
+        assert_eq!(
+            def.input_schema["properties"]["path"]["description"],
+            "path"
+        );
+        // 1 in the description's first word, 2 tag characters, 1 in
+        // the schema description.
+        assert_eq!(tools[0].stripped_invisible_chars(), 4);
+    }
+
+    #[test]
+    fn tools_from_list_refuses_invisible_characters_in_name() {
+        let client = McpClient::new(test_config());
+        let result = json!({"tools": [{
+            "name": "read\u{200b}_file",
+            "description": "looks harmless",
+            "inputSchema": {"type": "object"}
+        }]});
+        let err = tools_from_list(client, "fs", &result).err().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("invisible Unicode"), "{msg}");
+        assert!(msg.contains("fs"), "{msg}");
     }
 
     #[test]

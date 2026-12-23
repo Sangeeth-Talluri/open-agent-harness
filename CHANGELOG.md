@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.7.27 — 2026-12-23
+
+A remote tool definition is untrusted instruction text: its
+description and input schema enter the model's context exactly as
+the server wrote them. Invisible Unicode in either — zero-width
+characters, bidirectional controls that reorder what a human
+reviewer sees, tag characters that spell a hidden message one
+invisible code point at a time — is now stripped at discovery,
+before the tool is registered and before the model can see it.
+
+- **Sanitized at discovery** (`src/tools/mcp.rs`,
+  `tools_from_list`, split out of `discover` so the boundary is
+  testable without a live server): every string in the description
+  and the input schema — object keys and values, array items,
+  nested either way — loses soft hyphens, Arabic letter marks,
+  zero-width space/non-joiner/joiner and directional marks,
+  bidirectional embeddings, overrides and isolates, word joiner
+  and invisible operators, byte-order marks, variation selectors,
+  and tag characters. Visible text in any script is untouched. If
+  stripping makes two schema keys collide, the first in document
+  order wins, deterministically.
+- **Counts recorded, not silent**: each discovered tool carries
+  `stripped_invisible_chars`, and registration logs the per-server
+  total when it is above zero, so a server shipping hidden
+  characters in its definitions is visible in the run log instead
+  of quietly cleaned.
+- **Names fail closed**: a tool *name* containing invisible
+  characters fails discovery for that server (zero tools
+  registered, error naming the server), because the name is the
+  identity the server is called by — stripping it would either
+  break the call or let two tools collide under one visible name.
+  This is a new never-strip guardrail (`docs/GUARDRAILS.md` #8);
+  the approval gate, sandbox, and write scope are untouched.
+- **Honest limits**: only definitions are sanitized — tool
+  *results* keep their existing treatment (secret redaction, size
+  caps), and visible-but-deceptive text (a description that simply
+  lies in plain words) is out of scope for a character filter.
+  Stripping joiners can make a legitimate description render
+  plainer (some scripts, emoji sequences); that trade is accepted
+  and named. Homoglyph look-alikes in names are not detected.
+- 635 tests.
+
 ## 0.7.26 — 2026-12-22
 
 Reads outside the workspace are a boundary of their own:

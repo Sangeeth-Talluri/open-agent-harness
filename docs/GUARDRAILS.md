@@ -87,6 +87,17 @@ change itself. When in doubt, the item stays.
    around, and not reported as a failure or a success.
    *Where:* `src/humanwait.rs`, `src/autonomous.rs` (`AutoAsk`).
 
+8. **Untrusted tool definitions are sanitized at discovery.** A
+   remote tool's description and input schema are instruction text
+   written by someone else, and they enter the model's context
+   verbatim unless the harness cleans them. Invisible Unicode —
+   zero-width characters, bidirectional controls, tag characters,
+   variation selectors — is stripped from both before registration,
+   the stripped count is recorded and logged, and a tool name
+   carrying invisible characters fails discovery instead of being
+   silently renamed. *Where:* `src/tools/mcp.rs`
+   (`tools_from_list`), registration log in `src/main.rs`.
+
 ## What a simplification pass MAY remove
 
 Prompt wording that prescribes *how* to work rather than what

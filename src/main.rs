@@ -1438,10 +1438,20 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
             Ok(client) => match client.discover().await {
                 Ok(tools) => {
                     let n = tools.len();
+                    let stripped: usize =
+                        tools.iter().map(|t| t.stripped_invisible_chars()).sum();
                     for t in tools {
                         registry.register_external(Box::new(t));
                     }
                     eprintln!("[oah] mcp: registered {n} tools from '{}'", srv.name);
+                    if stripped > 0 {
+                        eprintln!(
+                            "[oah] mcp: stripped {stripped} invisible Unicode \
+                             character(s) from tool definitions from '{}' \
+                             before the model sees them",
+                            srv.name
+                        );
+                    }
                 }
                 Err(e) => eprintln!(
                     "[oah] mcp: server '{}' (from {origin}) discovery failed, skipping: {e}",
