@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.28 — 2026-12-23
+
+Memory now has a consolidation view: `oah memory consolidate`
+reports the store's two tiers and what periodic tidying would
+look at — without touching a single record.
+
+- **Hot vs cold tiers** (`src/memory.rs`,
+  `consolidation_report_at`): active records recall serves are
+  the hot tier; superseded records kept as history are the cold
+  archive. The report counts both.
+- **Pending work, three kinds**: raw captures still tagged
+  `inbox` (awaiting promotion into a typed record or retirement
+  by superseding), active records whose summaries duplicate each
+  other once case, punctuation, and whitespace are normalized
+  away (normalized-exact only — fuzzy near-duplicate judgement is
+  left to a human, so two different claims are never guessed to
+  be one), and active episodic records older than `--stale-days`
+  (default 90), candidates to distill or retire. Superseded
+  records are already cold and never count as pending; typed
+  records are standing knowledge and never count as stale.
+- **Advisory only, fast-exit**: the report never edits, archives,
+  or deletes — acting on it means appending a record that
+  supersedes, per the write-history discipline. `--dry-run` is
+  accepted for schedulers (the report is always a dry run),
+  `--json` emits the serializable `ConsolidationReport`, and
+  when nothing is pending the command says so plainly so a
+  periodic job can exit fast. Guardrails untouched.
+- 637 tests.
+
 ## 0.7.27 — 2026-12-23
 
 A remote tool definition is untrusted instruction text: its

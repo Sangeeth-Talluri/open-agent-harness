@@ -348,6 +348,8 @@ oah run --eval "Find the TODO comments in src/"
 oah memory search "cargo test failure"
 oah memory search "auth" --kind decision
 oah memory list --kind constraint
+oah memory consolidate             # advisory: hot/cold tiers, inbox, duplicates, stale episodic
+oah memory consolidate --json --stale-days 30
 oah graph file src/verify.rs
 oah graph check                   # the paper's three invariants
 

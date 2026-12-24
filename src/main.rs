@@ -468,6 +468,23 @@ enum MemoryAction {
         #[arg(long)]
         scope: Option<String>,
     },
+    /// Consolidation report (read-only, advisory): hot (active)
+    /// vs cold (superseded) counts, pending `inbox` captures,
+    /// duplicate active summaries, and stale episodic records.
+    /// Never edits or deletes — acting on it means appending a
+    /// record that supersedes. `--dry-run` is accepted for
+    /// schedulers; the report is always a dry run.
+    Consolidate {
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Episodic records older than this many days are stale
+        /// candidates (default 90).
+        #[arg(long, default_value_t = 90)]
+        stale_days: u64,
+    },
 }
 
 /// Subcommands for `oah graph`.
@@ -9387,6 +9404,60 @@ fn cmd_skills_lint() -> Result<i32> {
 
 fn cmd_memory(action: MemoryAction) -> Result<i32> {
     match action {
+        MemoryAction::Consolidate {
+            dry_run,
+            json,
+            stale_days,
+        } => {
+            let store = MemoryStore::open()?;
+            let report = store.consolidation_report(stale_days);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(0);
+            }
+            // Advisory only, with or without --dry-run: nothing
+            // here edits or deletes a record.
+            let _ = dry_run;
+            println!(
+                "memory consolidate: {} record(s) — {} active (hot), {} superseded (cold archive); advisory only, nothing edited or deleted",
+                report.total, report.active, report.superseded_cold
+            );
+            if report.nothing_pending {
+                println!(
+                    "nothing pending: no inbox captures, duplicate summaries, or stale episodic records (older than {} days) — consolidation fast-exit",
+                    report.stale_days
+                );
+                return Ok(0);
+            }
+            if !report.pending_inbox.is_empty() {
+                println!(
+                    "pending inbox: {} capture(s) awaiting consolidation ({})",
+                    report.pending_inbox.len(),
+                    report.pending_inbox.join(", ")
+                );
+            }
+            if !report.duplicate_groups.is_empty() {
+                println!(
+                    "duplicate active summaries: {} group(s)",
+                    report.duplicate_groups.len()
+                );
+                for group in &report.duplicate_groups {
+                    println!("- \"{}\" ({})", group.summary, group.ids.join(", "));
+                }
+            }
+            if !report.stale_episodic.is_empty() {
+                println!(
+                    "stale episodic (older than {} days): {} record(s) ({})",
+                    report.stale_days,
+                    report.stale_episodic.len(),
+                    report.stale_episodic.join(", ")
+                );
+            }
+            println!(
+                "act by appending a record that supersedes the ones to retire or merge — history is written, never rewritten"
+            );
+            Ok(0)
+        }
         MemoryAction::Audit => {
             let store = MemoryStore::open()?;
             let findings = store.audit();

@@ -803,6 +803,173 @@ impl MemoryStore {
         }
         out
     }
+
+    /// Consolidation report at the current time (see
+    /// `consolidation_report_at`).
+    pub fn consolidation_report(&self, stale_days: u64) -> ConsolidationReport {
+        self.consolidation_report_at(now_secs(), stale_days)
+    }
+
+    /// Two-tier view of the store plus what periodic consolidation
+    /// would look at, as an **advisory, read-only report** — it
+    /// never edits, archives, or deletes a record. The hot tier is
+    /// the active records recall serves; the cold tier is the
+    /// superseded records kept as history. Pending work is:
+    /// raw captures still tagged `inbox` (awaiting promotion into
+    /// a typed record or retirement by superseding), active
+    /// records whose summaries duplicate each other once case,
+    /// punctuation, and whitespace are normalized away, and active
+    /// episodic records older than `stale_days` (candidates to
+    /// distill into a fact/procedure or retire). Superseded
+    /// records are already cold, so they never count as pending.
+    /// When nothing is pending the caller can fast-exit:
+    /// consolidation has nothing to do.
+    pub fn consolidation_report_at(&self, now: f64, stale_days: u64) -> ConsolidationReport {
+        let superseded = self.superseded_ids();
+        let active: Vec<&MemoryRecord> = self
+            .records
+            .iter()
+            .filter(|r| !superseded.contains(&r.id))
+            .collect();
+        let cold = self.records.len() - active.len();
+
+        let mut pending_inbox: Vec<&MemoryRecord> = active
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.tags
+                    .iter()
+                    .any(|t| t.trim().eq_ignore_ascii_case(INBOX_TAG))
+            })
+            .collect();
+        pending_inbox.sort_by(|a, b| {
+            a.created_at
+                .partial_cmp(&b.created_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.id.cmp(&b.id))
+        });
+
+        // Normalized-exact duplicates among active summaries.
+        // Deliberately exact after normalization, not fuzzy: a
+        // near-duplicate judgement is the operator's (or a future
+        // model's), and this report must not guess two different
+        // claims are one.
+        let mut by_summary: std::collections::BTreeMap<String, Vec<&MemoryRecord>> =
+            std::collections::BTreeMap::new();
+        for rec in &active {
+            let key = normalize_summary(&rec.summary);
+            if !key.is_empty() {
+                by_summary.entry(key).or_default().push(rec);
+            }
+        }
+        let duplicate_groups: Vec<DuplicateGroup> = by_summary
+            .into_iter()
+            .filter(|(_, recs)| recs.len() > 1)
+            .map(|(summary, mut recs)| {
+                recs.sort_by(|a, b| {
+                    a.created_at
+                        .partial_cmp(&b.created_at)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.id.cmp(&b.id))
+                });
+                DuplicateGroup {
+                    summary,
+                    ids: recs.iter().map(|r| r.id.clone()).collect(),
+                }
+            })
+            .collect();
+
+        let stale_before = now - stale_days as f64 * 86_400.0;
+        let mut stale: Vec<&MemoryRecord> = active
+            .iter()
+            .copied()
+            .filter(|r| r.kind == MemoryKind::Episodic && r.created_at < stale_before)
+            .collect();
+        stale.sort_by(|a, b| {
+            a.created_at
+                .partial_cmp(&b.created_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.id.cmp(&b.id))
+        });
+
+        let pending_inbox: Vec<String> = pending_inbox.iter().map(|r| r.id.clone()).collect();
+        let stale_episodic: Vec<String> = stale.iter().map(|r| r.id.clone()).collect();
+        let nothing_pending =
+            pending_inbox.is_empty() && duplicate_groups.is_empty() && stale_episodic.is_empty();
+        ConsolidationReport {
+            total: self.records.len(),
+            active: active.len(),
+            superseded_cold: cold,
+            stale_days,
+            pending_inbox,
+            duplicate_groups,
+            stale_episodic,
+            nothing_pending,
+            advisory_only: true,
+        }
+    }
+}
+
+/// Tag marking a raw capture that has not been consolidated yet:
+/// an observation dropped in the inbox, awaiting promotion into a
+/// typed record (fact, decision, procedure, …) or retirement by a
+/// record that supersedes it. Active `inbox` records are the
+/// pending queue `consolidation_report_at` surfaces.
+pub const INBOX_TAG: &str = "inbox";
+
+/// One set of active records sharing a normalized summary.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct DuplicateGroup {
+    /// The normalized summary the records share.
+    pub summary: String,
+    /// The duplicate record ids, oldest first.
+    pub ids: Vec<String>,
+}
+
+/// The read-only consolidation report (see
+/// `MemoryStore::consolidation_report_at`). Serializable so
+/// `oah memory consolidate --json` can hand it to a scheduler or
+/// a script unchanged.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ConsolidationReport {
+    pub total: usize,
+    /// Hot tier: active records recall serves.
+    pub active: usize,
+    /// Cold tier: superseded records kept as history.
+    pub superseded_cold: usize,
+    /// Age threshold (days) the stale-episodic list used.
+    pub stale_days: u64,
+    /// Active records still tagged `inbox`, oldest first.
+    pub pending_inbox: Vec<String>,
+    pub duplicate_groups: Vec<DuplicateGroup>,
+    /// Active episodic records older than `stale_days`, oldest
+    /// first.
+    pub stale_episodic: Vec<String>,
+    /// True when there is no pending consolidation work at all.
+    pub nothing_pending: bool,
+    /// Always true: consolidation reports, it never edits or
+    /// deletes. Acting on it means appending a record that
+    /// supersedes — write history, do not rewrite it.
+    pub advisory_only: bool,
+}
+
+/// Normalize a summary for duplicate detection: lowercase, every
+/// run of non-alphanumeric characters becomes one space, trimmed.
+/// "Deploy:  STAGING!" and "deploy staging" are the same claim
+/// recorded twice; anything subtler is left to a human judgement.
+fn normalize_summary(summary: &str) -> String {
+    let mut out = String::with_capacity(summary.len());
+    let mut last_was_space = true; // trims the leading edge too
+    for c in summary.chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+            last_was_space = false;
+        } else if !last_was_space {
+            out.push(' ');
+            last_was_space = true;
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Free-function form of `MemoryStore::recall_for_task`, for call
@@ -1905,6 +2072,82 @@ mod tests {
         let via_fn = recall_for_task(&store, "revert test", 5);
         assert_eq!(via_method, via_fn);
         assert_eq!(via_method.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn consolidation_report_tiers_inbox_duplicates_and_stale() {
+        let (mut store, dir) = tmp_store();
+        let now = 1_700_000_000.0;
+        let day = 86_400.0;
+        // Cold tier: superseded history, however old or inbox-y,
+        // is never pending work.
+        let mut old_inbox = rec("cold", "raw note from long ago", now - 400.0 * day);
+        old_inbox.tags = vec!["inbox".into()];
+        store.append(old_inbox).unwrap();
+        let mut promoted = rec("promoted", "the raw note, distilled", now - day);
+        promoted.kind = MemoryKind::Fact;
+        promoted.supersedes = vec!["cold".into()];
+        store.append(promoted).unwrap();
+        // Pending inbox (tag match is case/space-insensitive).
+        let mut inbox = rec("in1", "saw the cache stampede again", now - 2.0 * day);
+        inbox.tags = vec![" Inbox ".into()];
+        store.append(inbox).unwrap();
+        // Normalized-exact duplicates: case/punctuation/whitespace
+        // differences are the same claim recorded twice.
+        store.append(rec("dup1", "Deploy target: STAGING!", now - 3.0 * day)).unwrap();
+        store.append(rec("dup2", "deploy  target staging", now - 2.0 * day)).unwrap();
+        store.append(rec("solo", "deploy target is production", now - day)).unwrap();
+        // Stale episodic candidate; an equally old fact is not one
+        // (typed records are standing knowledge, not run residue).
+        store.append(rec("stale1", "ran the migration rehearsal", now - 91.0 * day)).unwrap();
+        let mut old_fact = rec("fact1", "the API is versioned by path", now - 400.0 * day);
+        old_fact.kind = MemoryKind::Fact;
+        store.append(old_fact).unwrap();
+
+        let before = std::fs::read_to_string(store.path()).unwrap();
+        let report = store.consolidation_report_at(now, 90);
+        assert_eq!(report.total, 8);
+        assert_eq!(report.active, 7);
+        assert_eq!(report.superseded_cold, 1);
+        assert_eq!(report.pending_inbox, vec!["in1".to_string()]);
+        assert_eq!(report.duplicate_groups.len(), 1);
+        assert_eq!(report.duplicate_groups[0].summary, "deploy target staging");
+        assert_eq!(
+            report.duplicate_groups[0].ids,
+            vec!["dup1".to_string(), "dup2".to_string()]
+        );
+        assert_eq!(report.stale_episodic, vec!["stale1".to_string()]);
+        assert!(!report.nothing_pending);
+        assert!(report.advisory_only);
+        // Advisory means advisory: the store file is byte-identical.
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), before);
+        assert_eq!(store.all().len(), 8);
+        // The report serializes for --json consumers.
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["superseded_cold"], 1);
+        assert_eq!(json["nothing_pending"], false);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn consolidation_nothing_pending_fast_exit_and_stale_boundary() {
+        let (mut store, dir) = tmp_store();
+        let now = 1_700_000_000.0;
+        let day = 86_400.0;
+        // Empty store: nothing pending.
+        let report = store.consolidation_report_at(now, 90);
+        assert_eq!(report.total, 0);
+        assert!(report.nothing_pending);
+        // Exactly at the threshold is not stale yet; a day past is.
+        store.append(rec("edge", "boundary run", now - 90.0 * day)).unwrap();
+        assert!(store.consolidation_report_at(now, 90).nothing_pending);
+        store.append(rec("past", "older run", now - 91.0 * day)).unwrap();
+        let report = store.consolidation_report_at(now, 90);
+        assert_eq!(report.stale_episodic, vec!["past".to_string()]);
+        assert!(!report.nothing_pending);
+        // A wider threshold clears it again.
+        assert!(store.consolidation_report_at(now, 365).nothing_pending);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
