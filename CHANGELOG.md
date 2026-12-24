@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.7.29 — 2026-12-24
+
+A successful provider response no longer vouches for its own
+tool calls. If the response stopped for a reason the harness
+does not recognize, or hit the output-token limit, any tool
+calls it carries are now refused — none of them execute.
+
+- **Stop-reason gate before tool execution** (`src/agent.rs`):
+  the loop checks the stop reason before budgets and before any
+  tool runs. An unrecognized stop reason or the token limit,
+  combined with tool blocks, refuses every call in that
+  response: the input may be partial, or may have failed a
+  provider-side check the harness cannot see, and executing it
+  would act on input nobody validated. The run stops with the
+  new `provider_stop` stop (trace status `failed`, never
+  `completed`), a warning and a `tool_calls_refused` lifecycle
+  event name the stop reason, the refused count, and the tool
+  names — never tool input contents. The provider-supplied
+  reason string is stripped of control/invisible characters
+  and capped before it is recorded. Usage and cost for the
+  refused response stay counted: a billed refusal is a real
+  cost line, and the warning says what it cost when the price
+  is known.
+- **Unknown stop reasons survive parsing**: two streaming
+  paths folded an unrecognized stop/finish reason into a clean
+  finish, which would have hidden exactly the responses the
+  gate exists for. Streamed and non-streamed parsing now share
+  one mapping per wire format, and an incomplete response
+  carrying a tool call is reported as hitting the token limit
+  rather than as a clean tool-use finish.
+- **Honest limits**: a normal finish carrying complete tool
+  blocks still executes — some providers report that shape, so
+  refusing it would break working providers. The gate fires
+  only when tool calls are present; a text-only response under
+  an unrecognized or token-limit stop ends as it did before.
+  Refused tool blocks remain in the recorded conversation with
+  no synthetic tool results, the same shape a budget stop
+  leaves. Guardrails untouched.
+- 644 tests (1 ignored).
+
 ## 0.7.28 — 2026-12-23
 
 Memory now has a consolidation view: `oah memory consolidate`

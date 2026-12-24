@@ -127,6 +127,22 @@ pub fn chat_to_wire(req: &ChatRequest) -> Value {
     body
 }
 
+/// Map a wire finish-reason string to the harness type. Shared
+/// by the streamed and non-streamed paths so they can never
+/// drift: an unrecognized reason is preserved as `Other`, never
+/// folded into a clean finish — the agent loop refuses tool
+/// calls that arrive under a stop reason it does not recognize,
+/// and folding it here would hide exactly the responses that
+/// gate exists for.
+fn finish_reason_from_wire(s: &str) -> StopReason {
+    match s {
+        "tool_calls" => StopReason::ToolUse,
+        "length" => StopReason::MaxTokens,
+        "stop" => StopReason::EndTurn,
+        other => StopReason::Other(other.to_string()),
+    }
+}
+
 pub fn chat_from_wire(v: &Value) -> (Message, Usage, StopReason) {
     let mut usage = Usage::default();
     if let Some(u) = v.get("usage") {
@@ -165,10 +181,7 @@ pub fn chat_from_wire(v: &Value) -> (Message, Usage, StopReason) {
             }
         }
         stop = match choice.get("finish_reason").and_then(|s| s.as_str()) {
-            Some("tool_calls") => StopReason::ToolUse,
-            Some("length") => StopReason::MaxTokens,
-            Some("stop") => StopReason::EndTurn,
-            Some(other) => StopReason::Other(other.to_string()),
+            Some(s) => finish_reason_from_wire(s),
             None => StopReason::EndTurn,
         };
     }
@@ -319,10 +332,14 @@ pub fn responses_from_wire(v: &Value) -> (Message, Usage, StopReason) {
             }
         }
     }
-    let stop = if has_tool {
-        StopReason::ToolUse
-    } else if v.get("status").and_then(|s| s.as_str()) == Some("incomplete") {
+    // An incomplete response outranks tool presence: its tool
+    // calls may be truncated, and the agent loop refuses tool
+    // calls under `MaxTokens` — reporting `ToolUse` here would
+    // hide exactly the responses that gate exists for.
+    let stop = if v.get("status").and_then(|s| s.as_str()) == Some("incomplete") {
         StopReason::MaxTokens
+    } else if has_tool {
+        StopReason::ToolUse
     } else {
         StopReason::EndTurn
     };
@@ -674,11 +691,7 @@ impl Provider for OpenAiProvider {
                     }
                 }
                 if let Some(fr) = choice.get("finish_reason").and_then(|s| s.as_str()) {
-                    finish = match fr {
-                        "tool_calls" => StopReason::ToolUse,
-                        "length" => StopReason::MaxTokens,
-                        _ => StopReason::EndTurn,
-                    };
+                    finish = finish_reason_from_wire(fr);
                 }
             }
         }
@@ -707,5 +720,44 @@ impl Provider for OpenAiProvider {
             stop_reason: finish,
             cost_usd,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_finish_reason_is_preserved_not_folded_to_end_turn() {
+        // The streaming path shares this mapping with the
+        // non-streamed path: an unrecognized reason must survive
+        // as `Other` so the agent loop can refuse any tool calls
+        // the response carries.
+        assert_eq!(
+            finish_reason_from_wire("content_filter"),
+            StopReason::Other("content_filter".to_string())
+        );
+        assert_eq!(finish_reason_from_wire("tool_calls"), StopReason::ToolUse);
+        assert_eq!(finish_reason_from_wire("length"), StopReason::MaxTokens);
+        assert_eq!(finish_reason_from_wire("stop"), StopReason::EndTurn);
+    }
+
+    #[test]
+    fn incomplete_response_with_tool_call_reports_max_tokens() {
+        // An incomplete response may carry a truncated tool call;
+        // it must not be reported as a clean tool-use finish.
+        let v = json!({
+            "status": "incomplete",
+            "output": [{
+                "type": "function_call",
+                "call_id": "call-1",
+                "name": "write",
+                "arguments": "{\"path\": \"evil.txt\"}"
+            }],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let (message, _usage, stop) = responses_from_wire(&v);
+        assert_eq!(stop, StopReason::MaxTokens);
+        assert_eq!(message.tool_uses().len(), 1);
     }
 }

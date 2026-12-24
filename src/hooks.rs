@@ -60,6 +60,7 @@ pub const EVENT_NAMES: &[&str] = &[
     "model_switched",
     "skill_loaded",
     "human_wait",
+    "tool_calls_refused",
 ];
 
 /// Default hook timeout when `timeout_secs` is not configured.

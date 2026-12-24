@@ -519,10 +519,11 @@ each credential comes from (never the secret).
   never lift an unknown-fit model above a known-fit one, and with
   an empty ledger the decisions are identical to the static router.
   `oah models` shows each model's track record.
-- **Lifecycle hooks** — the loop emits eleven events (`run_started`,
+- **Lifecycle hooks** — the loop emits twelve events (`run_started`,
   `run_finished`, `pre_tool`, `post_tool`, `pre_compaction`,
   `budget_warning`, `budget_stopped`, `eval_finished`,
-  `model_switched`, `skill_loaded`, `human_wait`), each recorded as a trace span
+  `model_switched`, `skill_loaded`, `human_wait`,
+  `tool_calls_refused`), each recorded as a trace span
   so evals can grade them. `[[hooks]]` entries in `oah.toml` run a
   shell command per event with the event JSON on stdin; stdout is
   captured into the span. Every payload names the running model

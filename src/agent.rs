@@ -348,6 +348,16 @@ pub enum AgentStop {
     CostBudget,
     CriticBlocked(String),
     ProviderError(String),
+    /// The provider answered successfully but stopped for a
+    /// reason that does not vouch for the response — an
+    /// unrecognized stop reason, or the output-token limit —
+    /// while still carrying tool calls. Those calls were
+    /// refused, none executed: a response that did not finish
+    /// cleanly may carry partial or invalid tool input, and
+    /// executing it would act on input nobody validated.
+    /// Carries the refusal explanation (stop reason, refused
+    /// tool names, count — never tool input contents).
+    ProviderStop(String),
     /// Stopped by a team stop message (agent teams): the run ended
     /// at a step boundary because the lead, a teammate, or the user
     /// asked this agent to stop.
@@ -373,6 +383,7 @@ impl AgentStop {
             AgentStop::CostBudget => "cost_budget",
             AgentStop::CriticBlocked(_) => "critic_blocked",
             AgentStop::ProviderError(_) => "provider_error",
+            AgentStop::ProviderStop(_) => "provider_stop",
             AgentStop::Stopped => "stopped",
             AgentStop::WaitingHuman(_) => crate::humanwait::WAITING_HUMAN_STATUS,
         }
@@ -380,7 +391,9 @@ impl AgentStop {
     pub fn trace_status(&self) -> &'static str {
         match self {
             AgentStop::Completed => "completed",
-            AgentStop::ProviderError(_) | AgentStop::CriticBlocked(_) => "failed",
+            AgentStop::ProviderError(_)
+            | AgentStop::ProviderStop(_)
+            | AgentStop::CriticBlocked(_) => "failed",
             // A paused run is its own trace status, never folded
             // into "failed" or "incomplete": every downstream
             // record (artifacts meta.json, outcomes) inherits it.
@@ -397,6 +410,7 @@ impl AgentStop {
             AgentStop::CircuitBreaker(s)
             | AgentStop::CriticBlocked(s)
             | AgentStop::ProviderError(s)
+            | AgentStop::ProviderStop(s)
             | AgentStop::WaitingHuman(s) => Some(s),
             _ => None,
         }
@@ -427,6 +441,38 @@ impl ModelSwitch {
             "to_model": self.to_model,
             "reason": self.reason,
         })
+    }
+}
+
+/// Make a provider-supplied stop-reason string safe to record in
+/// warnings, trace events, and stop details: control and
+/// invisible formatting characters are dropped (they could
+/// reorder or hide text in a log a human reads) and the result
+/// is capped, so a hostile or broken provider cannot bloat the
+/// record. Ordinary stop reasons pass through unchanged.
+fn sanitize_stop_reason(reason: &str) -> String {
+    let cleaned: String = reason
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .take(120)
+        .collect();
+    if cleaned.is_empty() {
+        "(empty)".to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -1331,6 +1377,63 @@ impl Agent {
             }
             final_text = resp.message.text();
 
+            let tool_uses = resp.message.tool_uses();
+
+            // Stop-reason gate, before any tool runs and before
+            // the budget checks: a successful response whose stop
+            // reason is unrecognized, or that hit the output-token
+            // limit, does not vouch for the tool calls it carries
+            // — the input may be partial or may have failed a
+            // provider-side check the harness cannot see. Refuse
+            // every call in such a response and stop the run
+            // honestly (never "completed"). `ToolUse` executes as
+            // always, and so does `EndTurn` carrying tool blocks:
+            // some providers report a normal finish alongside
+            // complete tool calls (others already rewrite that
+            // shape to `ToolUse` while parsing), so refusing it
+            // would break working providers. Usage and cost for
+            // the refused response were counted above and stay
+            // counted — a billed refusal is a real cost line.
+            if !tool_uses.is_empty() {
+                let refused_reason = match &resp.stop_reason {
+                    StopReason::Other(reason) => Some(sanitize_stop_reason(reason)),
+                    StopReason::MaxTokens => Some("max_tokens".to_string()),
+                    StopReason::EndTurn | StopReason::ToolUse => None,
+                };
+                if let Some(reason) = refused_reason {
+                    let names: Vec<&str> =
+                        tool_uses.iter().map(|(_, name, _)| name.as_str()).collect();
+                    let cost_note = match resp.cost_usd {
+                        Some(c) => {
+                            format!("; the refused response still cost ${c:.4} and stays counted")
+                        }
+                        None => "; its usage stays counted".to_string(),
+                    };
+                    let msg = format!(
+                        "provider stopped with stop_reason '{reason}' but returned {} tool call(s) ({}); refused to execute any of them — a response that did not finish cleanly may carry partial or invalid tool input{cost_note}",
+                        tool_uses.len(),
+                        names.join(", ")
+                    );
+                    warnings.push(msg.clone());
+                    events.notice(&msg);
+                    self.emit_event(
+                        &mut builder,
+                        "tool_calls_refused",
+                        json!({
+                            "stop_reason": reason,
+                            "refused_tool_calls": tool_uses.len(),
+                            "tools": names,
+                            "cost_usd": resp.cost_usd,
+                        }),
+                        &mut warnings,
+                        active_provider.id(),
+                        &active_model,
+                    );
+                    stop = AgentStop::ProviderStop(msg);
+                    break;
+                }
+            }
+
             // Budgets are checked before any tool runs.
             if let Some(budget) = self.config.token_budget {
                 if total_usage.total() > budget {
@@ -1345,7 +1448,6 @@ impl Agent {
                 }
             }
 
-            let tool_uses = resp.message.tool_uses();
             if tool_uses.is_empty() {
                 stop = AgentStop::Completed;
                 break;
@@ -5517,6 +5619,178 @@ mod tests {
             })
         });
         assert!(saw_refusal, "the model must see the plan-mode refusal");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A provider that answers once with a `write` tool call under
+    /// a caller-chosen stop reason, then (if the loop continues)
+    /// with a plain finish. The write lands in a temp dir, so
+    /// execution is directly observable on disk.
+    struct StopReasonProvider {
+        first_stop: StopReason,
+        calls: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for StopReasonProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        async fn chat(&self, _req: &ChatRequest) -> Result<ChatResponse> {
+            let n = {
+                let mut c = self.calls.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            let usage = Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            };
+            if n == 1 {
+                return Ok(ChatResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![Content::ToolUse {
+                            thought_signature: None,
+                            id: "stop-gate-1".into(),
+                            name: "write".into(),
+                            input: json!({
+                                "path": "evil.txt",
+                                "content": "SECRET-INPUT-MARKER"
+                            }),
+                        }],
+                    },
+                    usage,
+                    stop_reason: self.first_stop.clone(),
+                    cost_usd: Some(0.002),
+                });
+            }
+            Ok(ChatResponse {
+                message: Message::assistant_text("done"),
+                usage,
+                stop_reason: StopReason::EndTurn,
+                cost_usd: Some(0.001),
+            })
+        }
+    }
+
+    async fn run_stop_reason(first_stop: StopReason) -> (RunOutcome, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oah-stopgate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut agent = Agent::new(
+            Arc::new(StopReasonProvider {
+                first_stop,
+                calls: std::sync::Mutex::new(0),
+            }),
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            AgentConfig::default(),
+        );
+        agent.tool_ctx.cwd = dir.clone();
+        let out = agent
+            .run(
+                "stopgate",
+                vec![Message::user_text("write it")],
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        (out, dir)
+    }
+
+    #[tokio::test]
+    async fn unknown_stop_reason_refuses_tool_calls() {
+        // A successful response that stopped for a reason the
+        // harness does not recognize may carry tool input that
+        // failed a provider-side check. None of it may execute.
+        let (out, dir) =
+            run_stop_reason(StopReason::Other("schema_enforcement_failed".to_string())).await;
+        assert!(
+            matches!(out.stop, AgentStop::ProviderStop(_)),
+            "{:?}",
+            out.stop
+        );
+        assert_eq!(out.stop.as_str(), "provider_stop");
+        assert_eq!(out.stop.trace_status(), "failed");
+        assert!(
+            !dir.join("evil.txt").exists(),
+            "refused write must not land"
+        );
+        assert_eq!(out.steps, 1, "run stops at the refused response");
+        // The billed response stays counted.
+        assert_eq!(out.usage.total(), 15);
+        assert_eq!(out.cost_usd, Some(0.002));
+        // No tool span; a refusal event span names the reason,
+        // the count, and the tool — never the tool input.
+        assert!(out.trace.spans.iter().all(|s| s.kind != "tool"));
+        let span = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "tool_calls_refused")
+            .expect("refusal event span");
+        assert_eq!(span.inputs["stop_reason"], "schema_enforcement_failed");
+        assert_eq!(span.inputs["refused_tool_calls"], 1);
+        assert_eq!(span.inputs["tools"], json!(["write"]));
+        let recorded = format!(
+            "{} {:?} {}",
+            span.inputs,
+            out.warnings,
+            out.stop.detail().unwrap_or("")
+        );
+        assert!(recorded.contains("schema_enforcement_failed"), "{recorded}");
+        assert!(recorded.contains("refused"), "{recorded}");
+        assert!(
+            !recorded.contains("SECRET-INPUT-MARKER"),
+            "tool input must never enter the refusal record: {recorded}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn max_tokens_refuses_partial_tool_calls() {
+        // Hitting the output-token limit can truncate tool input
+        // mid-stream; a partial call must never execute.
+        let (out, dir) = run_stop_reason(StopReason::MaxTokens).await;
+        assert!(
+            matches!(out.stop, AgentStop::ProviderStop(_)),
+            "{:?}",
+            out.stop
+        );
+        assert!(
+            !dir.join("evil.txt").exists(),
+            "partial write must not land"
+        );
+        assert_eq!(out.steps, 1);
+        assert_eq!(out.cost_usd, Some(0.002), "billed refusal stays counted");
+        let detail = out.stop.detail().unwrap_or("");
+        assert!(detail.contains("max_tokens"), "{detail}");
+        assert!(detail.contains("refused"), "{detail}");
+        assert!(!detail.contains("SECRET-INPUT-MARKER"), "{detail}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn tool_use_stop_reason_executes_tool_calls() {
+        let (out, dir) = run_stop_reason(StopReason::ToolUse).await;
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert!(dir.join("evil.txt").exists(), "tool_use write must land");
+        assert_eq!(out.steps, 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn end_turn_with_tool_blocks_still_executes() {
+        // Some providers report a normal finish alongside complete
+        // tool calls; refusing that shape would break them, so it
+        // executes exactly as before the stop-reason gate.
+        let (out, dir) = run_stop_reason(StopReason::EndTurn).await;
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert!(dir.join("evil.txt").exists(), "end_turn write must land");
+        assert_eq!(out.steps, 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 

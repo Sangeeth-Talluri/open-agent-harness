@@ -2094,6 +2094,11 @@ fn print_outcome(
     if let open_agent_harness::agent::AgentStop::ProviderError(detail) = &outcome.stop {
         eprintln!("[oah] provider error: {detail}");
     }
+    // A provider_stop refused tool calls the response carried;
+    // say so plainly (the same text is in the warnings below).
+    if let open_agent_harness::agent::AgentStop::ProviderStop(detail) = &outcome.stop {
+        eprintln!("[oah] provider stop: {detail}");
+    }
     // A waiting_human stop must say WHAT the human should do —
     // the pause is only useful if the action is right there.
     if let Some(block) = &outcome.human_wait {
@@ -2154,7 +2159,9 @@ fn print_outcome_styled(
     }
     let stop_role = match &outcome.stop {
         AgentStop::Completed => ui::Role::Success,
-        AgentStop::ProviderError(_) | AgentStop::CircuitBreaker(_) => ui::Role::Danger,
+        AgentStop::ProviderError(_) | AgentStop::ProviderStop(_) | AgentStop::CircuitBreaker(_) => {
+            ui::Role::Danger
+        }
         _ => ui::Role::Warn,
     };
     let mut rows: Vec<(String, String)> = vec![

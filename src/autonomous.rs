@@ -411,6 +411,7 @@ pub fn classify_harness_issue(text: &str) -> Option<HarnessIssueKind> {
     // "provider_error" label matched nothing here.)
     if has(&[
         "provider_error",
+        "provider_stop",
         "provider error",
         "resource_exhausted",
         "quota",

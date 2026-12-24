@@ -117,6 +117,21 @@ pub fn to_wire_messages(messages: &[Message]) -> Vec<Value> {
     out
 }
 
+/// Map a wire stop-reason string to the harness type. Shared by
+/// the streamed and non-streamed paths so they can never drift:
+/// an unrecognized reason is preserved as `Other`, never folded
+/// into a clean finish — the agent loop refuses tool calls that
+/// arrive under a stop reason it does not recognize, and folding
+/// it here would hide exactly the responses that gate exists for.
+fn stop_reason_from_wire(s: &str) -> StopReason {
+    match s {
+        "tool_use" => StopReason::ToolUse,
+        "max_tokens" => StopReason::MaxTokens,
+        "end_turn" | "stop_sequence" => StopReason::EndTurn,
+        other => StopReason::Other(other.to_string()),
+    }
+}
+
 pub fn from_wire_message(v: &Value) -> (Message, Usage, StopReason) {
     let mut content = Vec::new();
     let mut usage = Usage::default();
@@ -153,10 +168,7 @@ pub fn from_wire_message(v: &Value) -> (Message, Usage, StopReason) {
             .unwrap_or(0);
     }
     let stop = match v.get("stop_reason").and_then(|s| s.as_str()) {
-        Some("tool_use") => StopReason::ToolUse,
-        Some("max_tokens") => StopReason::MaxTokens,
-        Some("end_turn") | Some("stop_sequence") => StopReason::EndTurn,
-        Some(other) => StopReason::Other(other.to_string()),
+        Some(s) => stop_reason_from_wire(s),
         None => StopReason::EndTurn,
     };
     (
@@ -366,11 +378,7 @@ impl Provider for AnthropicProvider {
                             u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                     }
                     if let Some(s) = v.get("delta").and_then(|d| d.get("stop_reason")).and_then(|s| s.as_str()) {
-                        stop = match s {
-                            "tool_use" => StopReason::ToolUse,
-                            "max_tokens" => StopReason::MaxTokens,
-                            _ => StopReason::EndTurn,
-                        };
+                        stop = stop_reason_from_wire(s);
                     }
                 }
                 _ => {}
@@ -474,5 +482,21 @@ mod tests {
         let system = body["system"].as_array().unwrap();
         assert_eq!(system[0]["text"], json!(OAUTH_SYSTEM_IDENTITY));
         assert!(marked(system.last().unwrap()));
+    }
+
+    #[test]
+    fn unknown_stop_reason_is_preserved_not_folded_to_end_turn() {
+        // The streaming path shares this mapping with the
+        // non-streamed path: an unrecognized reason must survive
+        // as `Other` so the agent loop can refuse any tool calls
+        // the response carries.
+        assert_eq!(
+            stop_reason_from_wire("schema_enforcement_failed"),
+            StopReason::Other("schema_enforcement_failed".to_string())
+        );
+        assert_eq!(stop_reason_from_wire("tool_use"), StopReason::ToolUse);
+        assert_eq!(stop_reason_from_wire("max_tokens"), StopReason::MaxTokens);
+        assert_eq!(stop_reason_from_wire("end_turn"), StopReason::EndTurn);
+        assert_eq!(stop_reason_from_wire("stop_sequence"), StopReason::EndTurn);
     }
 }

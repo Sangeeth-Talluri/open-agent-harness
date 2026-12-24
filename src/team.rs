@@ -1170,7 +1170,7 @@ impl Team {
                 match stop {
                     S::Completed => AgentState::WaitingInput,
                     S::Stopped => AgentState::Stopped,
-                    S::ProviderError(_) => AgentState::Failed,
+                    S::ProviderError(_) | S::ProviderStop(_) => AgentState::Failed,
                     _ => AgentState::Done,
                 }
             };
