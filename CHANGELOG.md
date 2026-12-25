@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.7.30 — 2026-12-25
+
+Compaction accounting now counts the incoming prompt. A large
+new prompt on top of a long conversation used to go out
+uncounted — the only compaction check read the provider's
+usage after a step was already sent — so the turn could
+overflow and need recovery instead of compacting first.
+
+- **Preventive compaction before the step** (`src/agent.rs`):
+  when a prompt just arrived for a turn or step (the trailing
+  user message at run start, plus any team inbox messages
+  drained at a step boundary), its estimated size is counted
+  alongside the existing conversation before the model call.
+  When the counted total crosses the same cap × threshold rule,
+  compaction runs first, through the exact same path as the
+  post-step check — checkpoint, `pre_compaction` event,
+  extractive or model-written summary with recorded fallback,
+  governor bookkeeping (the execution was extracted into one
+  shared helper so the two checks cannot drift). The incoming
+  prompt itself is never summarized away: the recent tail keeps
+  at least the incoming messages, even when `keep_recent` is
+  configured smaller.
+- **Accounting recorded, counts only**: every compaction now
+  carries its accounting — existing tokens, incoming prompt
+  tokens, whether an incoming prompt was counted, total, cap,
+  threshold, preventive or post-step — in the `pre_compaction`
+  event payload and the compaction span meta. Never prompt
+  content.
+- **Honest limits**: the incoming size is the same chars/4
+  estimate used elsewhere, not a provider count, so a prompt
+  near the boundary can still land on the wrong side of it; the
+  post-step check remains as the backstop. No incoming prompt,
+  or a small one that keeps the total under the threshold,
+  changes nothing — behaviour is exactly as before, including
+  the guard that a conversation too short to summarize is left
+  alone (a single huge first prompt still cannot be compacted
+  away; it is the task). Guardrails untouched.
+- 648 tests (1 ignored).
+
 ## 0.7.29 — 2026-12-24
 
 A successful provider response no longer vouches for its own

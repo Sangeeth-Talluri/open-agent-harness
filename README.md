@@ -670,7 +670,12 @@ each credential comes from (never the secret).
   family `anthropic`) — unless explicitly overridden.
 - **Context compaction with subagent caps** — deterministic extractive
   compaction (tools used, files touched, commands run) at a configurable
-  context cap; subagents spawned via the `task` tool get a smaller cap,
+  context cap. The accounting counts an incoming prompt's estimated
+  size before the step it arrived for, so a large prompt on a long
+  conversation compacts preventively instead of overflowing first;
+  the counts (never prompt content) ride in the `pre_compaction`
+  event and the compaction span. Subagents spawned via the `task`
+  tool get a smaller cap,
   their own step limit, and a nested trace. A compaction governor stops
   the run when compactions keep happening with no novel tool call
   between them — compaction discarding what the next step needs, the

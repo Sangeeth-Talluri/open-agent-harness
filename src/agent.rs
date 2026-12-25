@@ -7,7 +7,11 @@
 //! - **Budgets**: per-run token and cost caps that stop the loop.
 //! - **Context compaction**: when the context passes a configurable
 //!   cap, older messages are replaced by a deterministic extractive
-//!   summary (files touched, commands run, tools used). Subagents get
+//!   summary (files touched, commands run, tools used). The
+//!   accounting counts an incoming prompt's estimated size before
+//!   the step it arrived for, so a large prompt on a long
+//!   conversation compacts preventively instead of overflowing
+//!   first. Subagents get
 //!   a smaller cap than the parent. A compaction governor stops the
 //!   run when compactions keep happening with no novel tool call
 //!   between them — compaction discarding what the next step needs,
@@ -137,6 +141,94 @@ impl CompactionGovernor {
         }
         self.compactions_since_progress += 1;
         self.compactions_since_progress >= self.limit
+    }
+}
+
+/// The numbers behind one compaction decision, split so the
+/// incoming prompt is visible in the accounting instead of
+/// arriving uncounted. A large new prompt on top of a long
+/// conversation can push a turn past the cap before the
+/// post-step check (which reads the provider's usage for the
+/// step just sent) ever sees it — the overflow then surfaces as
+/// a provider error to recover from, instead of a compaction
+/// that could have prevented it. So before a step whose prompt
+/// just arrived, the decision counts existing conversation and
+/// incoming prompt separately and compacts preventively when
+/// their sum crosses the threshold.
+///
+/// Counts only, never content: this struct is recorded in the
+/// `pre_compaction` event and the compaction span meta, and it
+/// must never carry prompt text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompactionAccounting {
+    /// Estimated tokens of the conversation before the incoming
+    /// prompt (for the post-step check: the context size the
+    /// provider reported, or the estimate).
+    pub existing_tokens: u64,
+    /// Estimated tokens of the prompt that just arrived for this
+    /// turn/step. Zero when no prompt arrived (the post-step
+    /// check, or a step with nothing new incoming).
+    pub incoming_prompt_tokens: u64,
+    /// The context cap the threshold applies to (the subagent
+    /// cap at depth > 0).
+    pub cap_tokens: u64,
+    /// Compact when the counted total exceeds cap * threshold.
+    pub threshold: f64,
+    /// True when this accounting drove a preventive, pre-step
+    /// compaction (the incoming prompt was counted before the
+    /// model call); false for the post-step check.
+    pub preventive: bool,
+}
+
+impl CompactionAccounting {
+    pub fn new(
+        existing_tokens: u64,
+        incoming_prompt_tokens: u64,
+        cap_tokens: u64,
+        threshold: f64,
+        preventive: bool,
+    ) -> Self {
+        CompactionAccounting {
+            existing_tokens,
+            incoming_prompt_tokens,
+            cap_tokens,
+            threshold,
+            preventive,
+        }
+    }
+
+    /// Everything the next model call would carry, as counted.
+    pub fn total_tokens(&self) -> u64 {
+        self.existing_tokens
+            .saturating_add(self.incoming_prompt_tokens)
+    }
+
+    /// The token count past which compaction fires.
+    pub fn threshold_tokens(&self) -> f64 {
+        self.cap_tokens as f64 * self.threshold
+    }
+
+    /// Whether the counted total crosses the threshold. With no
+    /// incoming prompt this is exactly the pre-existing
+    /// post-step rule; a small incoming prompt that keeps the
+    /// total under the threshold changes nothing.
+    pub fn should_compact(&self) -> bool {
+        self.total_tokens() as f64 > self.threshold_tokens()
+    }
+
+    /// Counts-only JSON for the trace/event record. The
+    /// `incoming_prompt_counted` flag states plainly whether an
+    /// incoming prompt's size was part of this decision.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "existing_tokens": self.existing_tokens,
+            "incoming_prompt_tokens": self.incoming_prompt_tokens,
+            "incoming_prompt_counted": self.preventive,
+            "total_tokens": self.total_tokens(),
+            "cap_tokens": self.cap_tokens,
+            "threshold_tokens": self.threshold_tokens(),
+            "preventive": self.preventive,
+        })
     }
 }
 
@@ -887,6 +979,24 @@ impl Agent {
             .find(|m| m.role == Role::User)
             .map(|m| m.text())
             .unwrap_or_default();
+        // The prompt that just arrived for this turn: the
+        // trailing user message, when there is one. Its size is
+        // counted separately in the preventive compaction
+        // accounting before the first step (see
+        // CompactionAccounting); team inbox messages drained
+        // before a step add to the count for that step. A run
+        // resumed with no new prompt (trailing assistant
+        // message) counts zero incoming and behaves exactly as
+        // before.
+        let mut incoming_prompt_messages = if messages
+            .last()
+            .map(|m| m.role == Role::User)
+            .unwrap_or(false)
+        {
+            1
+        } else {
+            0
+        };
 
         // Auto-decision (model router): decide which model STARTS
         // this run before anything is recorded, so the session
@@ -1077,6 +1187,9 @@ impl Agent {
         if let (Some(team), None) = (&self.team, &self.team_link) {
             for m in team.lead_inbox_drain() {
                 messages.push(Message::user_text(m.render()));
+                // Incoming for the first step, counted with the
+                // prompt in the preventive accounting.
+                incoming_prompt_messages += 1;
             }
         }
 
@@ -1136,6 +1249,9 @@ impl Agent {
                     }
                     let rendered = Message::user_text(m.render());
                     messages.push(rendered.clone());
+                    // Incoming for this step, counted in the
+                    // preventive accounting below.
+                    incoming_prompt_messages += 1;
                     if let Some(w) = session.as_deref_mut() {
                         let _ = w.write_event(&SessionEvent::Message {
                             message: rendered,
@@ -1146,6 +1262,68 @@ impl Agent {
                     stop = AgentStop::Stopped;
                     break;
                 }
+            }
+            // Preventive compaction: when a prompt just arrived
+            // for this turn/step, count its estimated size
+            // alongside the existing conversation BEFORE the
+            // model call. Without this, a large incoming prompt
+            // on a long conversation goes out uncounted — the
+            // post-step check only reads usage for a step
+            // already sent — and the turn can overflow instead
+            // of compacting first. No incoming prompt (or a
+            // small one that keeps the total under the
+            // threshold) changes nothing: the post-step check
+            // remains the only compaction path, as before.
+            if incoming_prompt_messages > 0 {
+                let incoming_count = incoming_prompt_messages.min(messages.len());
+                let split = messages.len() - incoming_count;
+                let cap = if self.depth > 0 {
+                    self.config.subagent_context_cap_tokens
+                } else {
+                    self.config.context_cap_tokens
+                };
+                let accounting = CompactionAccounting::new(
+                    crate::types::estimate_tokens(&messages[..split]),
+                    crate::types::estimate_tokens(&messages[split..]),
+                    cap,
+                    self.config.compact_threshold,
+                    true,
+                );
+                // The incoming prompt itself is never summarized
+                // away: keep at least the incoming messages in
+                // the recent tail, even when keep_recent is
+                // configured smaller.
+                let keep_recent = self.config.keep_recent_messages.max(incoming_count);
+                if accounting.should_compact() && messages.len() > keep_recent + 2 {
+                    let governor_tripped = self
+                        .run_compaction(
+                            &mut messages,
+                            &accounting,
+                            keep_recent,
+                            &mut session,
+                            &mut builder,
+                            &mut warnings,
+                            events,
+                            &mut ledger,
+                            &mut total_usage,
+                            &mut total_cost,
+                            &mut compactions,
+                            &mut compaction_governor,
+                            &active_provider,
+                            &active_model,
+                        )
+                        .await;
+                    if governor_tripped {
+                        stop = AgentStop::CircuitBreaker(format!(
+                            "compaction loop: {} compactions with no novel tool call since last progress — context keeps discarding what the next step needs",
+                            compaction_governor.compactions_since_progress()
+                        ));
+                        break;
+                    }
+                }
+                // Counted for this step; later steps start from
+                // zero unless new messages arrive.
+                incoming_prompt_messages = 0;
             }
             // Thinking level follows the task class (the recorded
             // decision's, or a fresh classification in manual
@@ -1839,7 +2017,10 @@ impl Agent {
             }
 
             // Compaction: use the provider's own input-token count
-            // when available, else the estimate.
+            // when available, else the estimate. No prompt arrived
+            // for this check — the tool results are already part
+            // of the conversation — so the incoming count is zero
+            // and the rule is exactly the pre-existing one.
             let context_tokens = if resp.usage.input_tokens > 0 {
                 resp.usage.input_tokens + resp.usage.output_tokens
             } else {
@@ -1850,141 +2031,40 @@ impl Agent {
             } else {
                 self.config.context_cap_tokens
             };
-            if (context_tokens as f64) > (cap as f64) * self.config.compact_threshold
+            let accounting = CompactionAccounting::new(
+                context_tokens,
+                0,
+                cap,
+                self.config.compact_threshold,
+                false,
+            );
+            if accounting.should_compact()
                 && messages.len() > self.config.keep_recent_messages + 2
             {
-                // Checkpoint before compaction (orchestrator slice):
-                // persist where the run stands before older messages
-                // are summarized away.
-                if let Some(w) = session.as_deref_mut() {
-                    let _ = w.write_event(&SessionEvent::Checkpoint {
-                        checkpoint: checkpoint_from_messages(&messages),
-                    });
-                }
-                // Lifecycle event: about to compact the context.
-                self.emit_event(
-                    &mut builder,
-                    "pre_compaction",
-                    json!({
-                        "messages": messages.len(),
-                        "context_tokens": context_tokens,
-                    }),
-                    &mut warnings,
-                    active_provider.id(),
-                    &active_model,
-                );
-                // Compaction strategy: extractive by default. In
-                // model mode the run's own model writes the summary
-                // (output-capped, ledgered like any other call);
-                // a failed, errored, or empty summary falls back
-                // to extractive for this compaction — recorded in
-                // the span meta and the warnings, never silent, and
-                // the run is never blocked by it.
-                let mut compaction_meta = json!({
-                    "mode": match self.config.compaction_mode {
-                        CompactionMode::Extractive => "extractive",
-                        CompactionMode::Model => "model",
-                    },
-                });
-                let (compacted, summary, dropped) =
-                    if self.config.compaction_mode == CompactionMode::Model {
-                        match model_compact_messages(
-                            &active_provider,
-                            &active_model,
-                            &messages,
-                            self.config.keep_recent_messages,
-                            self.config.compaction_summary_max_tokens,
-                        )
-                        .await
-                        {
-                            Ok((compacted, summary, dropped, usage, cost, latency_ms)) => {
-                                if dropped > 0 {
-                                    total_usage.add(&usage);
-                                    match (total_cost, cost) {
-                                        (Some(acc), Some(c)) => {
-                                            total_cost = Some(acc + c)
-                                        }
-                                        _ => total_cost = None,
-                                    }
-                                    ledger.record(SpendEntry::new(
-                                        active_provider.id(),
-                                        &active_model,
-                                        StepKind::Compaction,
-                                        &usage,
-                                        cost,
-                                        latency_ms,
-                                    ));
-                                }
-                                (compacted, summary, dropped)
-                            }
-                            Err(e) => {
-                                // The fallback is recorded in the
-                                // span meta below; the failed
-                                // request itself is recorded typed
-                                // in the session, like any other.
-                                if let Some(w) = session.as_deref_mut() {
-                                    let _ = w.write_event(
-                                        &SessionEvent::request_error(
-                                            active_provider.id(),
-                                            &active_model,
-                                            "compaction",
-                                            &e.to_string(),
-                                        ),
-                                    );
-                                }
-                                warnings.push(format!(
-                                    "model compaction failed ({e}); fell back to extractive compaction"
-                                ));
-                                compaction_meta["fell_back"] = json!(true);
-                                compaction_meta["fallback_reason"] = json!(e.to_string());
-                                compact_messages(
-                                    &messages,
-                                    self.config.keep_recent_messages,
-                                )
-                            }
-                        }
-                    } else {
-                        compact_messages(&messages, self.config.keep_recent_messages)
-                    };
-                if dropped > 0 {
-                    compactions += 1;
-                    events.notice(&format!(
-                        "context compacted: {dropped} messages summarized"
+                let governor_tripped = self
+                    .run_compaction(
+                        &mut messages,
+                        &accounting,
+                        self.config.keep_recent_messages,
+                        &mut session,
+                        &mut builder,
+                        &mut warnings,
+                        events,
+                        &mut ledger,
+                        &mut total_usage,
+                        &mut total_cost,
+                        &mut compactions,
+                        &mut compaction_governor,
+                        &active_provider,
+                        &active_model,
+                    )
+                    .await;
+                if governor_tripped {
+                    stop = AgentStop::CircuitBreaker(format!(
+                        "compaction loop: {} compactions with no novel tool call since last progress — context keeps discarding what the next step needs",
+                        compaction_governor.compactions_since_progress()
                     ));
-                    if let Some(w) = session.as_deref_mut() {
-                        let _ = w.write_event(&SessionEvent::Compaction {
-                            dropped_messages: dropped,
-                            summary: summary.clone(),
-                        });
-                    }
-                    let mut span = Span::new("other", "compaction");
-                    span.outputs = json!(summary);
-                    compaction_meta["dropped_messages"] = json!(dropped);
-                    // Governor state rides in the span meta on
-                    // every compaction, tripped or not, so a
-                    // graded trace shows the counter climbing.
-                    let governor_tripped = compaction_governor.record_compaction();
-                    compaction_meta["compactions_since_progress"] =
-                        json!(compaction_governor.compactions_since_progress());
-                    compaction_meta["limit"] = json!(compaction_governor.limit());
-                    span.meta = compaction_meta;
-                    builder.push(span);
-                    messages = compacted;
-                    if governor_tripped {
-                        // Compaction has stopped producing
-                        // novelty: stop and report rather than
-                        // forwarding more tokens into the loop.
-                        // This only adds a stop; no gate, sandbox,
-                        // or budget behaviour changes.
-                        let msg = format!(
-                            "compaction loop: {} compactions with no novel tool call since last progress — context keeps discarding what the next step needs",
-                            compaction_governor.compactions_since_progress()
-                        );
-                        warnings.push(msg.clone());
-                        events.notice(&msg);
-                        stop = AgentStop::CircuitBreaker(msg);
-                        break;
-                    }
+                    break;
                 }
             }
         }
@@ -2218,6 +2298,164 @@ impl Agent {
         }
         builder.push(span);
         outcome
+    }
+
+    /// Execute one compaction the accounting already decided on:
+    /// checkpoint, `pre_compaction` event, extractive or
+    /// model-written summary (fallback recorded, never silent),
+    /// session record, trace span, governor bookkeeping. Shared
+    /// by the post-step check and the preventive pre-step check
+    /// so both compact identically; only the accounting differs.
+    /// Returns true when the compaction governor tripped and the
+    /// caller must stop the run.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_compaction(
+        &self,
+        messages: &mut Vec<Message>,
+        accounting: &CompactionAccounting,
+        keep_recent: usize,
+        session: &mut Option<&mut SessionWriter>,
+        builder: &mut TraceBuilder,
+        warnings: &mut Vec<String>,
+        events: &mut dyn EventSink,
+        ledger: &mut SpendLedger,
+        total_usage: &mut Usage,
+        total_cost: &mut Option<f64>,
+        compactions: &mut usize,
+        compaction_governor: &mut CompactionGovernor,
+        provider: &Arc<dyn Provider>,
+        model: &str,
+    ) -> bool {
+        // Checkpoint before compaction (orchestrator slice):
+        // persist where the run stands before older messages
+        // are summarized away.
+        if let Some(w) = session.as_deref_mut() {
+            let _ = w.write_event(&SessionEvent::Checkpoint {
+                checkpoint: checkpoint_from_messages(messages),
+            });
+        }
+        // Lifecycle event: about to compact the context. The
+        // accounting rides along — counts only, never prompt
+        // content — so a hook or a graded trace can see whether
+        // an incoming prompt's size was part of the decision.
+        self.emit_event(
+            builder,
+            "pre_compaction",
+            json!({
+                "messages": messages.len(),
+                "context_tokens": accounting.total_tokens(),
+                "accounting": accounting.to_json(),
+            }),
+            warnings,
+            provider.id(),
+            model,
+        );
+        // Compaction strategy: extractive by default. In model
+        // mode the run's own model writes the summary
+        // (output-capped, ledgered like any other call); a
+        // failed, errored, or empty summary falls back to
+        // extractive for this compaction — recorded in the
+        // span meta and the warnings, never silent, and the run
+        // is never blocked by it.
+        let mut compaction_meta = json!({
+            "mode": match self.config.compaction_mode {
+                CompactionMode::Extractive => "extractive",
+                CompactionMode::Model => "model",
+            },
+            "accounting": accounting.to_json(),
+        });
+        let (compacted, summary, dropped) =
+            if self.config.compaction_mode == CompactionMode::Model {
+                match model_compact_messages(
+                    provider,
+                    model,
+                    messages,
+                    keep_recent,
+                    self.config.compaction_summary_max_tokens,
+                )
+                .await
+                {
+                    Ok((compacted, summary, dropped, usage, cost, latency_ms)) => {
+                        if dropped > 0 {
+                            total_usage.add(&usage);
+                            match (*total_cost, cost) {
+                                (Some(acc), Some(c)) => *total_cost = Some(acc + c),
+                                _ => *total_cost = None,
+                            }
+                            ledger.record(SpendEntry::new(
+                                provider.id(),
+                                model,
+                                StepKind::Compaction,
+                                &usage,
+                                cost,
+                                latency_ms,
+                            ));
+                        }
+                        (compacted, summary, dropped)
+                    }
+                    Err(e) => {
+                        // The fallback is recorded in the span
+                        // meta below; the failed request itself
+                        // is recorded typed in the session, like
+                        // any other.
+                        if let Some(w) = session.as_deref_mut() {
+                            let _ = w.write_event(&SessionEvent::request_error(
+                                provider.id(),
+                                model,
+                                "compaction",
+                                &e.to_string(),
+                            ));
+                        }
+                        warnings.push(format!(
+                            "model compaction failed ({e}); fell back to extractive compaction"
+                        ));
+                        compaction_meta["fell_back"] = json!(true);
+                        compaction_meta["fallback_reason"] = json!(e.to_string());
+                        compact_messages(messages, keep_recent)
+                    }
+                }
+            } else {
+                compact_messages(messages, keep_recent)
+            };
+        if dropped == 0 {
+            return false;
+        }
+        *compactions += 1;
+        events.notice(&format!(
+            "context compacted: {dropped} messages summarized"
+        ));
+        if let Some(w) = session.as_deref_mut() {
+            let _ = w.write_event(&SessionEvent::Compaction {
+                dropped_messages: dropped,
+                summary: summary.clone(),
+            });
+        }
+        let mut span = Span::new("other", "compaction");
+        span.outputs = json!(summary);
+        compaction_meta["dropped_messages"] = json!(dropped);
+        // Governor state rides in the span meta on every
+        // compaction, tripped or not, so a graded trace shows
+        // the counter climbing.
+        let governor_tripped = compaction_governor.record_compaction();
+        compaction_meta["compactions_since_progress"] =
+            json!(compaction_governor.compactions_since_progress());
+        compaction_meta["limit"] = json!(compaction_governor.limit());
+        span.meta = compaction_meta;
+        builder.push(span);
+        *messages = compacted;
+        if governor_tripped {
+            // Compaction has stopped producing novelty: stop and
+            // report rather than forwarding more tokens into the
+            // loop. This only adds a stop; no gate, sandbox, or
+            // budget behaviour changes.
+            let msg = format!(
+                "compaction loop: {} compactions with no novel tool call since last progress — context keeps discarding what the next step needs",
+                compaction_governor.compactions_since_progress()
+            );
+            warnings.push(msg.clone());
+            events.notice(&msg);
+        }
+        governor_tripped
     }
 
     /// Human waits (see `humanwait.rs`): inspect one registry
@@ -4496,6 +4734,191 @@ mod tests {
             assert_eq!(span.meta["compactions_since_progress"], 1);
             assert_eq!(span.meta["limit"], 2);
         }
+    }
+
+    #[test]
+    fn accounting_counts_incoming_prompt_toward_threshold() {
+        // Existing conversation alone is under the threshold
+        // (cap 1000 * 0.5 = 500); a large incoming prompt pushes
+        // the counted total over it.
+        let large = CompactionAccounting::new(400, 200, 1000, 0.5, true);
+        assert_eq!(large.total_tokens(), 600);
+        assert!(large.should_compact());
+        // A small incoming prompt keeps the total under: no
+        // compaction, exactly as before.
+        let small = CompactionAccounting::new(400, 50, 1000, 0.5, true);
+        assert!(!small.should_compact());
+        // No incoming prompt: the pre-existing post-step rule.
+        assert!(!CompactionAccounting::new(400, 0, 1000, 0.5, false).should_compact());
+        assert!(CompactionAccounting::new(600, 0, 1000, 0.5, false).should_compact());
+        // The recorded accounting is counts only.
+        let recorded = large.to_json();
+        assert_eq!(recorded["existing_tokens"], 400);
+        assert_eq!(recorded["incoming_prompt_tokens"], 200);
+        assert_eq!(recorded["incoming_prompt_counted"], true);
+        assert_eq!(recorded["total_tokens"], 600);
+        assert_eq!(recorded["preventive"], true);
+    }
+
+    fn preventive_config() -> AgentConfig {
+        let mut cfg = compaction_config(CompactionMode::Extractive);
+        // Threshold 500 tokens: the small history below is far
+        // under it alone, so only the incoming prompt's size
+        // decides.
+        cfg.context_cap_tokens = 1000;
+        cfg
+    }
+
+    fn history_with_incoming(incoming: String) -> Vec<Message> {
+        let mut msgs = vec![Message::user_text("zxqw vbnm task")];
+        for i in 0..5 {
+            msgs.push(Message::assistant_text(format!("note {i}")));
+        }
+        msgs.push(Message::user_text(incoming));
+        msgs
+    }
+
+    #[tokio::test]
+    async fn large_incoming_prompt_compacts_before_first_call() {
+        let marker = "INCOMING-PROMPT-MARKER";
+        let incoming = format!("{marker} {}", "x".repeat(2400));
+        let provider = Arc::new(FakeProvider::new(vec![plain_step("done", 10, 5, 0.001)]));
+        let agent = Agent::new(
+            provider.clone(),
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            preventive_config(),
+        );
+        let out = agent
+            .run(
+                "preventive-large",
+                history_with_incoming(incoming),
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        // One compaction, and it happened before the first (only)
+        // model call: that call already carries the summary and
+        // the incoming prompt, and the dropped middle is gone.
+        assert_eq!(out.compactions, 1);
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let sent = calls[0]
+            .messages
+            .iter()
+            .map(|m| m.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sent.contains("harness context compaction"), "{sent}");
+        assert!(sent.contains(marker), "incoming prompt kept: {sent}");
+        assert!(!sent.contains("note 1"), "middle dropped: {sent}");
+        drop(calls);
+        // The accounting is recorded in the compaction span and
+        // the pre_compaction event — counts only, never the
+        // prompt's content.
+        let span = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "compaction")
+            .unwrap();
+        let accounting = &span.meta["accounting"];
+        assert_eq!(accounting["preventive"], true);
+        assert_eq!(accounting["incoming_prompt_counted"], true);
+        assert!(
+            accounting["incoming_prompt_tokens"].as_u64().unwrap()
+                > accounting["existing_tokens"].as_u64().unwrap(),
+            "{accounting}"
+        );
+        assert_eq!(
+            accounting["total_tokens"].as_u64().unwrap(),
+            accounting["existing_tokens"].as_u64().unwrap()
+                + accounting["incoming_prompt_tokens"].as_u64().unwrap()
+        );
+        assert!(!span.meta.to_string().contains(marker));
+        let event = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "pre_compaction")
+            .unwrap();
+        assert_eq!(event.inputs["accounting"]["preventive"], true);
+        assert_eq!(
+            event.inputs["accounting"]["incoming_prompt_tokens"],
+            accounting["incoming_prompt_tokens"]
+        );
+        assert!(!event.inputs.to_string().contains(marker));
+    }
+
+    #[tokio::test]
+    async fn small_incoming_prompt_does_not_compact() {
+        let provider = Arc::new(FakeProvider::new(vec![plain_step("done", 10, 5, 0.001)]));
+        let agent = Agent::new(
+            provider.clone(),
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            preventive_config(),
+        );
+        let out = agent
+            .run(
+                "preventive-small",
+                history_with_incoming("hi".to_string()),
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.compactions, 0);
+        assert!(out.trace.spans.iter().all(|s| s.name != "compaction"));
+        // Nothing was dropped: the first call carries the whole
+        // history, as it did before preventive accounting.
+        let calls = provider.calls.lock().unwrap();
+        let sent = calls[0]
+            .messages
+            .iter()
+            .map(|m| m.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sent.contains("note 1"), "{sent}");
+        assert!(!sent.contains("harness context compaction"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn preventive_compaction_never_drops_the_incoming_prompt() {
+        // keep_recent = 0 would normally let the tail be
+        // summarized away; the incoming prompt is kept anyway.
+        let marker = "INCOMING-PROMPT-MARKER";
+        let incoming = format!("{marker} {}", "x".repeat(2400));
+        let mut cfg = preventive_config();
+        cfg.keep_recent_messages = 0;
+        let provider = Arc::new(FakeProvider::new(vec![plain_step("done", 10, 5, 0.001)]));
+        let agent = Agent::new(
+            provider.clone(),
+            "fake-1",
+            Arc::new(ToolRegistry::new(Arc::new(AllowGate))),
+            cfg,
+        );
+        let out = agent
+            .run(
+                "preventive-keep",
+                history_with_incoming(incoming),
+                None,
+                &mut NullEvents,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.compactions, 1);
+        let calls = provider.calls.lock().unwrap();
+        let sent = calls[0]
+            .messages
+            .iter()
+            .map(|m| m.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sent.contains(marker), "incoming prompt kept: {sent}");
     }
 
     /// Wraps the fake provider and sabotages compaction summary
