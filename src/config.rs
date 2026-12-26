@@ -20,6 +20,10 @@ pub struct Config {
     pub api_key: Option<String>,
     pub max_steps: Option<usize>,
     pub max_consecutive_errors: Option<usize>,
+    /// Degenerate-output breaker limit: stop after this many
+    /// consecutive identical tool calls returning identical
+    /// output. Default 3; 0 disables it.
+    pub max_same_output: Option<usize>,
     pub token_budget: Option<u64>,
     pub cost_budget_usd: Option<f64>,
     pub context_cap_tokens: Option<u64>,
@@ -796,6 +800,9 @@ impl Config {
         if let Some(v) = self.max_consecutive_errors {
             agent.max_consecutive_errors = v;
         }
+        if let Some(v) = self.max_same_output {
+            agent.max_same_output = v;
+        }
         if let Some(v) = self.token_budget {
             agent.token_budget = Some(v);
         }
@@ -1213,6 +1220,26 @@ timeout_secs = 5
         // Explicitly disabled.
         let cfg: Config = toml::from_str("[skills]\nenabled = false\n").unwrap();
         assert!(!cfg.skills_settings().enabled);
+    }
+
+    #[test]
+    fn max_same_output_parses_and_applies() {
+        // Absent: the AgentConfig default (3) stands.
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.max_same_output, None);
+        let mut agent = AgentConfig::default();
+        cfg.apply_to(&mut agent);
+        assert_eq!(agent.max_same_output, 3);
+        // Configured, including 0 = disabled.
+        let cfg: Config = toml::from_str("max_same_output = 5\n").unwrap();
+        assert_eq!(cfg.max_same_output, Some(5));
+        let mut agent = AgentConfig::default();
+        cfg.apply_to(&mut agent);
+        assert_eq!(agent.max_same_output, 5);
+        let cfg: Config = toml::from_str("max_same_output = 0\n").unwrap();
+        let mut agent = AgentConfig::default();
+        cfg.apply_to(&mut agent);
+        assert_eq!(agent.max_same_output, 0);
     }
 
     #[test]

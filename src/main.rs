@@ -7096,6 +7096,9 @@ model = "fake-1"
 
 # Budgets: the loop stops before the next tool runs when either is exceeded.
 max_steps = 50
+# Degenerate-output breaker: stop when the same tool call returns
+# identical output this many times in a row (default 3; 0 disables).
+# max_same_output = 3
 token_budget = 100000
 # cost_budget_usd = 5.0
 
@@ -7207,7 +7210,8 @@ human_only = [
 
 # Lifecycle hooks: shell commands fired on loop events (run_started,
 # run_finished, pre_tool, post_tool, pre_compaction, budget_warning,
-# budget_stopped, eval_finished, model_switched, skill_loaded). The
+# budget_stopped, eval_finished, model_switched, skill_loaded,
+# human_wait, tool_calls_refused, degenerate_output_breaker). The
 # event arrives as JSON on stdin; stdout is captured into the trace.
 # A failing or slow hook never crashes the run — except a pre_tool
 # hook exiting with code 2, which denies that tool call.

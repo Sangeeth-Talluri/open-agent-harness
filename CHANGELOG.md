@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.7.31 — 2026-12-26
+
+The loop now stops when it is going in circles successfully.
+The same-failure breaker only saw failures; a model re-reading
+the same file, re-running the same passing command, or polling
+something that never changes burned turns until the step cap.
+
+- **Degenerate-output breaker** (`src/agent.rs`): consecutive
+  identical tool calls returning identical output — same tool
+  name, same input (canonical JSON, so key order does not
+  matter), same output and error flag, success or failure —
+  trip a deterministic breaker at the limit instead of
+  forwarding more turns into the same circle. The run stops as
+  a circuit breaker (never completed), with a
+  `degenerate_output_breaker` lifecycle event, a warning, and a
+  stop reason carrying counts, the tool name, and a signature
+  hash prefix only — only the signature's SHA-256 is kept, and
+  input/output content is never stored or echoed in the event
+  or stop reason. The first breaker to trip in a step owns the
+  stop reason; the step's remaining calls still execute and are
+  recorded, exactly as with the same-failure breaker.
+- **Configuration**: `max_same_output` on `AgentConfig` and in
+  `oah.toml`, default 3; 0 disables the breaker, restoring the
+  pre-breaker behaviour exactly. Subagents and team members
+  inherit it with the rest of the config.
+- **Honest limits**: identical output is a proxy for no
+  progress, not proof of it. Only consecutive repeats count —
+  a different call, or the same call returning changed output
+  (polling a value that is actually moving), resets the count,
+  and different inputs returning the same output never
+  accumulate. A deliberate wait loop polling a value that
+  stays put for the whole limit will trip it; raise the limit
+  or set 0 for such runs. The same-failure and
+  consecutive-error breakers behave exactly as before.
+  Guardrails untouched.
+- 655 tests (1 ignored).
+
 ## 0.7.30 — 2026-12-25
 
 Compaction accounting now counts the incoming prompt. A large

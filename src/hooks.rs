@@ -61,6 +61,7 @@ pub const EVENT_NAMES: &[&str] = &[
     "skill_loaded",
     "human_wait",
     "tool_calls_refused",
+    "degenerate_output_breaker",
 ];
 
 /// Default hook timeout when `timeout_secs` is not configured.

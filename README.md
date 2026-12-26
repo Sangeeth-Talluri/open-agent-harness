@@ -405,7 +405,17 @@ each credential comes from (never the secret).
 
 - **Attempt limits + circuit breaker** — max steps, max consecutive
   failing steps, and a same-failure breaker (the same tool failure
-  signature N times stops the run).
+  signature N times stops the run). A degenerate-output breaker
+  covers the success-shaped loop too: the same tool call (same name,
+  same input) returning identical output N times in a row, success
+  or failure, stops the run as a circuit breaker instead of burning
+  turns to the step cap (`max_same_output` in `oah.toml`, default 3;
+  0 disables it). A different call, or the same call returning
+  changed output — polling a value that is actually moving — resets
+  the count; different inputs returning the same output never
+  accumulate. The `degenerate_output_breaker` event and the stop
+  reason carry counts, the tool name, and a signature hash prefix
+  only, never input or output content.
 - **Budgets** — per-run token and cost caps, checked before tools run.
   Costs come from a published-price table; an unknown model's cost is
   reported as **unknown**, never as $0. A per-step spend ledger records
@@ -519,12 +529,12 @@ each credential comes from (never the secret).
   never lift an unknown-fit model above a known-fit one, and with
   an empty ledger the decisions are identical to the static router.
   `oah models` shows each model's track record.
-- **Lifecycle hooks** — the loop emits twelve events (`run_started`,
+- **Lifecycle hooks** — the loop emits thirteen events (`run_started`,
   `run_finished`, `pre_tool`, `post_tool`, `pre_compaction`,
   `budget_warning`, `budget_stopped`, `eval_finished`,
   `model_switched`, `skill_loaded`, `human_wait`,
-  `tool_calls_refused`), each recorded as a trace span
-  so evals can grade them. `[[hooks]]` entries in `oah.toml` run a
+  `tool_calls_refused`, `degenerate_output_breaker`), each recorded
+  as a trace span so evals can grade them. `[[hooks]]` entries in `oah.toml` run a
   shell command per event with the event JSON on stdin; stdout is
   captured into the span. Every payload names the running model
   (`provider`, `model`, `canonical_model`, `context_window_size`
@@ -794,6 +804,7 @@ each credential comes from (never the secret).
 provider = "anthropic"
 model = "claude-sonnet-4-5"
 max_steps = 50
+max_same_output = 3   # degenerate-output breaker; 0 disables it
 token_budget = 200000
 require_spec = true
 human_only_extra = ["make deploy"]

@@ -3,7 +3,11 @@
 //!
 //! - **Attempt limits**: a hard cap on steps.
 //! - **Circuit breaker**: stops after N consecutive failing steps, or
-//!   when the *same* failure signature occurs N times in a run.
+//!   when the *same* failure signature occurs N times in a run. A
+//!   degenerate-output breaker also stops the run when the same tool
+//!   call (same name, same input) returns the identical output N
+//!   times in a row, success or failure — the loop is going in
+//!   circles and further turns only burn budget.
 //! - **Budgets**: per-run token and cost caps that stop the loop.
 //! - **Context compaction**: when the context passes a configurable
 //!   cap, older messages are replaced by a deterministic extractive
@@ -144,6 +148,109 @@ impl CompactionGovernor {
     }
 }
 
+/// The degenerate-output breaker: stops a run that keeps making
+/// the identical tool call and getting the identical result back.
+/// The same-failure breaker only sees failures, and only by their
+/// first output line; a model stuck re-reading the same file,
+/// re-running the same passing command, or polling something that
+/// never changes sails past it and burns turns until the step cap.
+/// This breaker counts *consecutive* repeats of one signature —
+/// tool name + canonical input + output + error flag — success or
+/// failure. Any different call, or the same call returning
+/// different output (legitimate polling of a changing value),
+/// resets the count to one. Different inputs that happen to return
+/// the same output never accumulate: the input is part of the
+/// signature.
+///
+/// Only the signature's SHA-256 hash is kept, never the input or
+/// output content, and the trip record carries the tool name, the
+/// count, and a short hash prefix — enough to correlate with the
+/// trace spans, which already hold the call itself, without
+/// echoing content into events or stop reasons.
+///
+/// Honest limit: identical output is a proxy for no progress, not
+/// proof of it. A deliberate wait loop (poll until a value flips)
+/// trips this breaker if the value stays put for the whole limit;
+/// raise the limit or set it to 0 for such runs. A limit of 0
+/// disables the breaker entirely: nothing is tracked and it never
+/// trips, restoring the pre-breaker behaviour exactly.
+#[derive(Debug, Clone)]
+pub struct DegenerateOutputBreaker {
+    limit: usize,
+    last_signature_hash: Option<String>,
+    consecutive: usize,
+}
+
+/// One trip of the [`DegenerateOutputBreaker`]: counts, the tool
+/// name, and a hash prefix only — never input or output content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DegenerateOutputTrip {
+    pub tool: String,
+    pub consecutive: usize,
+    pub limit: usize,
+    pub signature_hash_prefix: String,
+    pub is_error: bool,
+}
+
+impl DegenerateOutputBreaker {
+    pub fn new(limit: usize) -> Self {
+        DegenerateOutputBreaker {
+            limit,
+            last_signature_hash: None,
+            consecutive: 0,
+        }
+    }
+
+    /// The configured limit (0 = disabled).
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Consecutive repeats of the current signature so far.
+    pub fn consecutive(&self) -> usize {
+        self.consecutive
+    }
+
+    /// Record one executed tool call and its (redacted) output.
+    /// Returns the trip record when this call reaches the limit
+    /// of consecutive identical signatures; `None` otherwise,
+    /// and always `None` when disabled.
+    pub fn record(
+        &mut self,
+        name: &str,
+        input: &Value,
+        output: &str,
+        is_error: bool,
+    ) -> Option<DegenerateOutputTrip> {
+        if self.limit == 0 {
+            return None;
+        }
+        let signature = format!(
+            "{name}\0{}\0{}\0{output}",
+            canonical_json(input),
+            if is_error { "error" } else { "ok" }
+        );
+        let hash = crate::agentfiles::sha256_hex(signature.as_bytes());
+        if self.last_signature_hash.as_deref() == Some(hash.as_str()) {
+            self.consecutive += 1;
+        } else {
+            self.last_signature_hash = Some(hash.clone());
+            self.consecutive = 1;
+        }
+        if self.consecutive >= self.limit {
+            Some(DegenerateOutputTrip {
+                tool: name.to_string(),
+                consecutive: self.consecutive,
+                limit: self.limit,
+                signature_hash_prefix: hash.chars().take(12).collect(),
+                is_error,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// The numbers behind one compaction decision, split so the
 /// incoming prompt is visible in the accounting instead of
 /// arriving uncounted. A large new prompt on top of a long
@@ -275,6 +382,15 @@ pub struct AgentConfig {
     pub max_steps: usize,
     pub max_consecutive_errors: usize,
     pub max_same_failure: usize,
+    /// Degenerate-output breaker (`max_same_output` in
+    /// `oah.toml`): stop the run after this many *consecutive*
+    /// identical tool calls returning identical output (same
+    /// tool name, same input, same output and error flag),
+    /// success or failure. A different call or a changed output
+    /// resets the count, so polling a changing value never
+    /// trips it. Default 3. 0 disables the breaker, restoring
+    /// the pre-breaker behaviour exactly.
+    pub max_same_output: usize,
     pub token_budget: Option<u64>,
     pub cost_budget_usd: Option<f64>,
     pub context_cap_tokens: u64,
@@ -395,6 +511,7 @@ impl Default for AgentConfig {
             max_steps: 50,
             max_consecutive_errors: 3,
             max_same_failure: 3,
+            max_same_output: 3,
             token_budget: None,
             cost_budget_usd: None,
             context_cap_tokens: 200_000,
@@ -1092,6 +1209,11 @@ impl Agent {
         // instead of forwarding more tokens into the same loop.
         let mut compaction_governor =
             CompactionGovernor::new(self.config.max_compactions_without_progress);
+        // Degenerate-output breaker: consecutive identical tool
+        // calls returning identical output (success or failure)
+        // stop the run instead of burning turns to the step cap.
+        let mut degenerate_breaker =
+            DegenerateOutputBreaker::new(self.config.max_same_output);
         let mut stop = AgentStop::Completed;
         let mut final_text = String::new();
         // Subjects the human-only gate denied, first-attempt order
@@ -1950,6 +2072,41 @@ impl Agent {
                         crate::toolindex::record(index_path, name, input, &output, is_error);
                     }
                 }
+                // Degenerate-output breaker: the identical call
+                // returning the identical (redacted) output,
+                // success or failure, this many times in a row
+                // means the loop is going in circles. The event
+                // and stop reason carry counts, the tool name,
+                // and a signature hash prefix only — never input
+                // or output content. The first breaker to trip
+                // in a step owns the stop reason; the step's
+                // remaining calls still execute and are recorded,
+                // exactly as with the same-failure breaker below,
+                // and the run breaks after the step's results.
+                if let Some(trip) = degenerate_breaker.record(name, input, &output, is_error) {
+                    if !matches!(stop, AgentStop::CircuitBreaker(_)) {
+                        let msg = format!(
+                            "degenerate output: tool '{}' returned identical output for the same input {} times in a row (max_same_output={}, signature {}) — stopping instead of burning more turns",
+                            trip.tool, trip.consecutive, trip.limit, trip.signature_hash_prefix
+                        );
+                        warnings.push(msg.clone());
+                        self.emit_event(
+                            &mut builder,
+                            "degenerate_output_breaker",
+                            json!({
+                                "tool": trip.tool,
+                                "consecutive_same_output": trip.consecutive,
+                                "max_same_output": trip.limit,
+                                "signature_hash_prefix": trip.signature_hash_prefix,
+                                "is_error": trip.is_error,
+                            }),
+                            &mut warnings,
+                            active_provider.id(),
+                            &active_model,
+                        );
+                        stop = AgentStop::CircuitBreaker(msg);
+                    }
+                }
                 if is_error {
                     step_had_error = true;
                     let sig = format!("{}:{}", name, output.lines().next().unwrap_or(""));
@@ -1958,7 +2115,9 @@ impl Agent {
                         *e += 1;
                         *e
                     };
-                    if count >= self.config.max_same_failure {
+                    if count >= self.config.max_same_failure
+                        && !matches!(stop, AgentStop::CircuitBreaker(_))
+                    {
                         stop = AgentStop::CircuitBreaker(format!(
                             "same failure occurred {count} times: {name}"
                         ));
@@ -3983,6 +4142,10 @@ mod tests {
         };
         let mut cfg = AgentConfig::default();
         cfg.max_steps = 3;
+        // Isolate the step cap: the repeated identical call
+        // would otherwise trip the degenerate-output breaker
+        // on the same step.
+        cfg.max_same_output = 0;
         let agent = agent_with(vec![step.clone(), step.clone(), step.clone(), step], cfg);
         let out = agent
             .run("t2", vec![Message::user_text("loop")], None, &mut NullEvents)
@@ -4031,12 +4194,206 @@ mod tests {
         let mut cfg = AgentConfig::default();
         cfg.max_same_failure = 3;
         cfg.max_consecutive_errors = 10;
+        // Isolate the same-failure breaker: the identical
+        // failing call would otherwise trip the
+        // degenerate-output breaker first.
+        cfg.max_same_output = 0;
         let agent = agent_with(vec![step.clone(), step.clone(), step], cfg);
         let out = agent
             .run("t4", vec![Message::user_text("x")], None, &mut NullEvents)
             .await
             .unwrap();
         assert!(matches!(out.stop, AgentStop::CircuitBreaker(_)), "{:?}", out.stop);
+    }
+
+    fn bash_step(argv: Vec<&str>) -> ScriptStep {
+        ScriptStep {
+            text: None,
+            tool_calls: vec![ScriptToolCall {
+                name: "bash".into(),
+                input: json!({"argv": argv}),
+            }],
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: None,
+        }
+    }
+
+    fn done_step() -> ScriptStep {
+        ScriptStep {
+            text: Some("done".into()),
+            tool_calls: vec![],
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: None,
+        }
+    }
+
+    #[test]
+    fn degenerate_breaker_counts_only_consecutive_identical_signatures() {
+        assert_eq!(AgentConfig::default().max_same_output, 3);
+        let input = json!({"path": "a.txt"});
+        let mut b = DegenerateOutputBreaker::new(3);
+        assert!(b.record("read", &input, "same", false).is_none());
+        assert!(b.record("read", &input, "same", false).is_none());
+        // Same input, changed output (polling a changing value):
+        // resets instead of tripping.
+        assert!(b.record("read", &input, "changed", false).is_none());
+        assert_eq!(b.consecutive(), 1);
+        assert!(b.record("read", &input, "same", false).is_none());
+        // Different input, same output: never accumulates.
+        assert!(b
+            .record("read", &json!({"path": "b.txt"}), "same", false)
+            .is_none());
+        assert_eq!(b.consecutive(), 1);
+        // Different tool, same input and output: also a reset.
+        assert!(b.record("grep", &json!({"path": "b.txt"}), "same", false).is_none());
+        // Same text as an error is a different result: reset.
+        assert!(b.record("grep", &json!({"path": "b.txt"}), "same", true).is_none());
+        assert_eq!(b.consecutive(), 1);
+        assert!(b.record("grep", &json!({"path": "b.txt"}), "same", true).is_none());
+        let trip = b
+            .record("grep", &json!({"path": "b.txt"}), "same", true)
+            .expect("third consecutive identical signature trips");
+        assert_eq!(trip.tool, "grep");
+        assert_eq!(trip.consecutive, 3);
+        assert_eq!(trip.limit, 3);
+        assert!(trip.is_error);
+        assert_eq!(trip.signature_hash_prefix.len(), 12);
+        // Input key order does not change the signature.
+        let mut b = DegenerateOutputBreaker::new(2);
+        assert!(b.record("read", &json!({"a": 1, "b": 2}), "x", false).is_none());
+        assert!(b.record("read", &json!({"b": 2, "a": 1}), "x", false).is_some());
+        // 0 disables: nothing tracked, never trips.
+        let mut b = DegenerateOutputBreaker::new(0);
+        for _ in 0..5 {
+            assert!(b.record("read", &input, "same", false).is_none());
+        }
+        assert_eq!(b.consecutive(), 0);
+    }
+
+    #[tokio::test]
+    async fn degenerate_output_breaker_trips_on_identical_success() {
+        let marker = "degenerate-marker-7f3a";
+        let step = bash_step(vec!["echo", marker]);
+        let agent = agent_with(
+            vec![step.clone(), step.clone(), step, done_step()],
+            AgentConfig::default(),
+        );
+        let out = agent
+            .run("deg1", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert!(matches!(out.stop, AgentStop::CircuitBreaker(_)), "{:?}", out.stop);
+        assert_eq!(out.steps, 3, "the done step is never reached");
+        let detail = out.stop.detail().unwrap();
+        assert!(detail.contains("degenerate output"), "{detail}");
+        assert!(detail.contains("3 times in a row"), "{detail}");
+        assert!(detail.contains("max_same_output=3"), "{detail}");
+        // Counts, tool name, hash prefix only — never content.
+        assert!(!detail.contains(marker), "{detail}");
+        let event = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "degenerate_output_breaker")
+            .expect("breaker event recorded");
+        assert_eq!(event.inputs["tool"], json!("bash"));
+        assert_eq!(event.inputs["consecutive_same_output"], json!(3));
+        assert_eq!(event.inputs["max_same_output"], json!(3));
+        assert_eq!(event.inputs["is_error"], json!(false));
+        assert_eq!(
+            event.inputs["signature_hash_prefix"].as_str().unwrap().len(),
+            12
+        );
+        assert!(!event.inputs.to_string().contains(marker));
+        assert!(out.warnings.iter().any(|w| w.contains("degenerate output")));
+    }
+
+    #[tokio::test]
+    async fn degenerate_output_breaker_resets_on_a_different_call() {
+        let a = bash_step(vec!["echo", "a"]);
+        let b = bash_step(vec!["echo", "b"]);
+        let agent = agent_with(
+            vec![a.clone(), a.clone(), b, a.clone(), a, done_step()],
+            AgentConfig::default(),
+        );
+        let out = agent
+            .run("deg2", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.steps, 6);
+    }
+
+    #[tokio::test]
+    async fn degenerate_output_breaker_ignores_polling_with_changing_output() {
+        // The identical call, but the value it reads changes
+        // every time — legitimate polling must not trip.
+        let counter = std::env::temp_dir().join(format!(
+            "oah-degenerate-counter-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let script = format!(
+            "n=$(cat {0} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {0}; echo $n",
+            counter.display()
+        );
+        let step = bash_step(vec!["sh", "-c", &script]);
+        let agent = agent_with(
+            vec![step.clone(), step.clone(), step.clone(), step, done_step()],
+            AgentConfig::default(),
+        );
+        let out = agent
+            .run("deg3", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&counter);
+        assert_eq!(out.stop, AgentStop::Completed, "{:?}", out.stop);
+        assert_eq!(out.steps, 5);
+    }
+
+    #[tokio::test]
+    async fn degenerate_output_breaker_disabled_at_zero() {
+        let step = bash_step(vec!["echo", "same"]);
+        let mut cfg = AgentConfig::default();
+        cfg.max_same_output = 0;
+        let agent = agent_with(
+            vec![step.clone(), step.clone(), step.clone(), step, done_step()],
+            cfg,
+        );
+        let out = agent
+            .run("deg4", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        assert_eq!(out.steps, 5);
+    }
+
+    #[tokio::test]
+    async fn degenerate_output_breaker_trips_on_identical_failure() {
+        // Failures count too, and this breaker fires even when
+        // the same-failure and consecutive-error breakers are
+        // configured far away.
+        let step = bash_step(vec!["false"]);
+        let mut cfg = AgentConfig::default();
+        cfg.max_same_failure = 10;
+        cfg.max_consecutive_errors = 10;
+        let agent = agent_with(vec![step.clone(), step.clone(), step, done_step()], cfg);
+        let out = agent
+            .run("deg5", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert!(matches!(out.stop, AgentStop::CircuitBreaker(_)), "{:?}", out.stop);
+        assert_eq!(out.steps, 3);
+        let detail = out.stop.detail().unwrap();
+        assert!(detail.contains("degenerate output"), "{detail}");
+        let event = out
+            .trace
+            .spans
+            .iter()
+            .find(|s| s.name == "degenerate_output_breaker")
+            .expect("breaker event recorded");
+        assert_eq!(event.inputs["is_error"], json!(true));
     }
 
     #[tokio::test]
@@ -4647,6 +5004,11 @@ mod tests {
         ]));
         let mut cfg = compaction_config(CompactionMode::Extractive);
         cfg.max_compactions_without_progress = 2;
+        // Isolate the governor: the identical repeated call
+        // would otherwise trip the degenerate-output breaker
+        // on the same step, before the governor's second
+        // compaction is recorded.
+        cfg.max_same_output = 0;
         let agent = Agent::new(
             provider,
             "fake-1",

@@ -67,8 +67,11 @@ enforced. Only SWE-agent documents hard limits.
 
 **Closed by** `AgentConfig` (`src/agent.rs`): `max_steps`,
 `max_consecutive_errors`, a same-failure circuit breaker (the same tool
-failure signature occurring N times stops the run — the Cowork rule), and
-per-run **token and cost budgets** that stop the loop *before* the next
+failure signature occurring N times stops the run), a
+degenerate-output breaker (`max_same_output`, default 3, 0 disables:
+the same tool call returning identical output N times in a row,
+success or failure, stops the run; a different call or changed
+output resets the count), and per-run **token and cost budgets** that stop the loop *before* the next
 tool executes. Every stop reason is recorded in the session and trace.
 
 ## 6. Auth is fragmented — OAuth here, keys there, cloud chains almost nowhere
