@@ -620,8 +620,11 @@ struct RunArgs {
     /// approval is one attempt at a time — each human-only call
     /// asks with its exact scope, and a retry asks again.
     /// Standing approval never covers a read/grep outside the
-    /// working directory: that always needs a fresh approval
-    /// (asked interactively, denied non-interactively).
+    /// working directory, or a deletion whose target is not
+    /// literally visible (glob, variable, substitution,
+    /// search/stdin-selected): those always need a fresh
+    /// approval (asked interactively, denied
+    /// non-interactively).
     #[arg(long)]
     approve_all: bool,
     /// Ask before human-only actions (default in chat; in `run` the default is deny).
@@ -1316,7 +1319,8 @@ async fn setup(args: &RunArgs, interactive: bool) -> Result<Setup> {
         .ok_or_else(|| anyhow!("no model given and no default for provider {provider_id}"))?;
 
     // Standing approval covers the human-only list only: a
-    // read outside the workspace always needs a fresh
+    // read outside the workspace and a deletion whose target
+    // is not literally visible always need a fresh
     // one-attempt decision, so --approve-all with a human
     // present still prompts for those, and without one they
     // are denied (AllowGate refuses them).
@@ -3462,8 +3466,11 @@ struct LoopArgs {
     /// approval is one attempt at a time — each human-only call
     /// asks with its exact scope, and a retry asks again.
     /// Standing approval never covers a read/grep outside the
-    /// working directory: that always needs a fresh approval
-    /// (asked interactively, denied non-interactively).
+    /// working directory, or a deletion whose target is not
+    /// literally visible (glob, variable, substitution,
+    /// search/stdin-selected): those always need a fresh
+    /// approval (asked interactively, denied
+    /// non-interactively).
     #[arg(long)]
     approve_all: bool,
     /// Ask before human-only actions (default in a loop is deny).
@@ -3545,8 +3552,11 @@ struct AutoArgs {
     /// approval is one attempt at a time — each human-only call
     /// asks with its exact scope, and a retry asks again.
     /// Standing approval never covers a read/grep outside the
-    /// working directory: that always needs a fresh approval
-    /// (asked interactively, denied non-interactively).
+    /// working directory, or a deletion whose target is not
+    /// literally visible (glob, variable, substitution,
+    /// search/stdin-selected): those always need a fresh
+    /// approval (asked interactively, denied
+    /// non-interactively).
     #[arg(long)]
     approve_all: bool,
     /// Do not attach the tool-output index for this run (auto

@@ -605,6 +605,18 @@ each credential comes from (never the secret).
   never covers it, so standing approval for the human-only list
   is not a blanket licence to read anywhere on disk.
   Inside-workspace reads are unchanged and never prompt.
+  Deletions are a boundary of the same kind: a shell deletion
+  whose target is not literally visible in the command — a glob
+  (`rm -rf *`), a variable or command substitution
+  (`rm -rf "$DIR"`), targets selected by a search
+  (`find . -name '*.tmp' -delete`) or supplied on stdin
+  (`ls | xargs rm`), or a relative target after a directory
+  change (`cd build && rm -rf out`) — needs a fresh one-attempt
+  approval even under `--approve-all`, and is denied when nobody
+  can be asked, because standing approval was given without
+  seeing what would actually be deleted. A deletion naming its
+  exact literal target (`rm -rf build`) keeps its existing
+  behaviour.
 - **Prompt caching** — on the Anthropic API the harness now
   *requests* the caching it already measured: `cache_control`
   breakpoints on the system prompt, the tool schemas, and a

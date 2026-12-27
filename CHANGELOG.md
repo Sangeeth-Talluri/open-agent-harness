@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.7.32 — 2026-12-27
+
+A deletion is only as reviewable as its target. `rm -rf build`
+names exactly what goes; `rm -rf *` does not — and standing
+approval given earlier cannot have seen what a glob, variable,
+or search will select at run time.
+
+- **Non-literal deletion boundary** (`src/tools.rs`): a shell
+  deletion whose target is not literally visible in the
+  command now needs a fresh one-attempt approval, exactly like
+  an outside-workspace read — asked interactively, denied when
+  nobody can be asked, and never covered by the standing
+  `--approve-all` opt-in. Covered shapes: glob targets
+  (`rm -rf *`, `rm *.log`), variable and command substitution
+  (`rm -rf "$DIR"`, `rm -rf $(cat list)`), the home directory
+  itself (`rm -rf ~`), a relative target after a directory
+  change (`cd build && rm -rf out`), targets selected by a
+  search (`find . -name '*.tmp' -delete`, `-exec rm {} +`) or
+  supplied on stdin (`ls | xargs rm`), a whole-tree
+  `git clean` with no pathspec, and the same shapes nested in
+  `sh -c`, `eval`, command/process substitution, and behind
+  wrappers (`sudo`, `env`, `timeout`, ...). The denial names
+  the reason and the way out: name the exact target(s)
+  literally, or have the human approve that exact command.
+- **Literal targets unchanged**: `rm -rf build` keeps its
+  existing behaviour (human-only list, standing approval
+  covers it unasked), as do quoted literals (`rm -rf '*'`),
+  mentions (`echo rm -rf *`), comments, heredoc bodies, and
+  `argv` words, which run without a shell and are literal by
+  construction. One fresh decision covers a call that is both
+  non-literal and human-only; it is never asked about twice,
+  and a retry asks again.
+- **Honest limits**: this is a text analysis of the command,
+  not a shell. Deletion hidden in another language's code, an
+  alias or function body defined elsewhere, or a script file
+  is not seen here — the human-only list remains the bound
+  for those — and an unusual shape that still names a
+  deletion command with an expansion in it asks rather than
+  runs. Guardrails strengthened, none weakened
+  (`docs/GUARDRAILS.md` item 1 now names this boundary).
+- 657 tests (1 ignored).
+
 ## 0.7.31 — 2026-12-26
 
 The loop now stops when it is going in circles successfully.

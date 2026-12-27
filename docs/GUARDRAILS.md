@@ -30,8 +30,15 @@ change itself. When in doubt, the item stays.
    outside the working directory always needs a fresh
    one-attempt approval (asked interactively, denied
    non-interactively), and `--approve-all` must never be
-   widened to cover it silently. Interactive-auth blocks
-   pause for a human (`docs/HUMAN-WAITS.md`); the harness never runs a sign-in
+   widened to cover it silently. The same holds for a shell
+   deletion whose target is not literally visible in the
+   command (glob, variable or command substitution,
+   search/stdin-selected targets, a relative target after a
+   directory change): fresh one-attempt approval, denied
+   non-interactively, never covered by standing approval —
+   while a deletion naming its exact literal target keeps
+   the human-only list's existing behaviour.
+   Interactive-auth blocks pause for a human (`docs/HUMAN-WAITS.md`); the harness never runs a sign-in
    itself and never touches credential material.
    *Where:* the tool registry's gate (`src/tools.rs` and the
    registry setup in `src/main.rs`), `src/humanwait.rs`.

@@ -17,7 +17,14 @@
 //! and in non-interactive mode the default decision is *deny*.
 //! Reads are a boundary too: a `read`/`grep` target outside the
 //! working directory needs a fresh one-attempt approval, and the
-//! standing `--approve-all` opt-in does not cover it.
+//! standing `--approve-all` opt-in does not cover it. Deletions
+//! are a boundary of the same kind: a shell deletion whose target
+//! is not literally visible in the command (a glob, a variable or
+//! command substitution, targets selected by a search or supplied
+//! on stdin, a relative target after a directory change) needs a
+//! fresh approval even under `--approve-all`, and is denied when
+//! nobody can be asked. A deletion naming its exact literal
+//! target keeps the existing behaviour.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -135,7 +142,8 @@ impl ApprovalWriteScope {
 /// the explicit `--approve-all` opt-in ([`AllowGate`]), and it
 /// covers only requests that allow it: a request with
 /// `standing_approval_allowed: false` (a read outside the
-/// workspace) always needs a fresh decision for that attempt.
+/// workspace, a deletion whose target is not literally
+/// visible) always needs a fresh decision for that attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
     /// The tool making the call (e.g. `bash`, `write`, `team`).
@@ -158,8 +166,9 @@ pub struct ApprovalRequest {
     /// Whether the standing `--approve-all` opt-in may cover
     /// this request without asking. `true` for ordinary
     /// human-only actions. `false` marks a boundary the user
-    /// never pre-approved in bulk — currently a `read`/`grep`
-    /// target outside the working directory — so [`AllowGate`]
+    /// never pre-approved in bulk — a `read`/`grep` target
+    /// outside the working directory, or a shell deletion
+    /// whose target is not literally visible — so [`AllowGate`]
     /// denies it and [`StandingGate`] delegates it to a fresh
     /// per-attempt decision instead of allowing it silently.
     pub standing_approval_allowed: bool,
@@ -232,9 +241,11 @@ impl ApprovalGate for DenyGate {
 /// without asking. Only constructed for the explicit
 /// `--approve-all` opt-in; the default paths ask per attempt
 /// or deny. A request that forbids standing approval (a read
-/// outside the workspace) is denied here, never silently
-/// covered: `--approve-all` was given for the human-only
-/// list, not as a blanket licence to read anywhere on disk.
+/// outside the workspace, a deletion whose target is not
+/// literally visible) is denied here, never silently covered:
+/// `--approve-all` was given for the human-only list, not as
+/// a blanket licence to read anywhere on disk or to delete
+/// whatever a glob, variable, or search happens to select.
 pub struct AllowGate;
 impl ApprovalGate for AllowGate {
     fn approve(&self, request: &ApprovalRequest) -> Approval {
@@ -251,7 +262,8 @@ impl ApprovalGate for AllowGate {
 /// requests it may not cover are delegated to the wrapped
 /// gate for a one-attempt decision. This is `--approve-all`
 /// in an interactive front end — the human-only list runs
-/// unasked, but an outside-workspace read still prompts.
+/// unasked, but an outside-workspace read and a deletion with
+/// a non-literal target still prompt.
 /// Without a human to delegate to, the front end uses plain
 /// [`AllowGate`] and such reads are denied.
 pub struct StandingGate {
@@ -455,6 +467,1137 @@ fn outside_workspace_read_target(
     }
 }
 
+// ---------------- non-literal deletion boundary ----------------
+//
+// A deletion is only as reviewable as its target. `rm -rf build`
+// names exactly what goes; `rm -rf *`, `rm -rf "$DIR"`,
+// `rm -rf $(cat list)`, `find . -name '*.tmp' -delete`, and
+// `ls | xargs rm` do not — what actually gets deleted is decided
+// by the filesystem, the environment, or another command's
+// output at run time, none of which the human approving (or the
+// standing `--approve-all` opt-in given earlier) can see. So a
+// shell deletion whose target is not literally visible in the
+// command needs a fresh one-attempt approval, exactly like an
+// outside-workspace read: asked interactively, denied when
+// nobody can be asked, never covered by standing approval.
+// Literal-target deletions keep their existing behaviour (the
+// human-only list still governs `rm -rf <literal>`).
+//
+// This is a text analysis of the command, not a shell: it
+// tokenizes respecting quotes and escapes (so `rm -rf '*'` and
+// `echo rm -rf *` are not flagged), recurses into command and
+// process substitutions and nested `sh -c`/`eval`, and fails
+// safe — an unrecognized shape that still names a deletion
+// command with an expansion in it asks, rather than running.
+// Deletion hidden inside another language's code, an alias, or
+// a script file is not seen here; the human-only list remains
+// the bound for those.
+
+const DELETE_GLOB: &str = "glob pattern in the deletion target";
+const DELETE_EXPANSION: &str = "variable or command substitution in the deletion target";
+const DELETE_HOME: &str = "the home directory itself as the deletion target";
+const DELETE_AFTER_CD: &str = "relative deletion target after a directory change";
+const DELETE_STDIN: &str = "deletion targets supplied on standard input, not named";
+const DELETE_SEARCH: &str = "deletion targets selected by a search, not named";
+const DELETE_WHOLE_TREE: &str = "deletion target not named — the whole tree is in scope";
+const DELETE_NESTED: &str = "nested shell command too deep to inspect";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellTokKind {
+    Word,
+    Sep,
+    Redirect,
+}
+
+/// One shell token as the boundary analysis sees it: the word
+/// text with quotes removed, plus the ways its run-time value
+/// can differ from that text. `inner` holds command/process
+/// substitution bodies, which execute and are analyzed too.
+#[derive(Debug, Clone)]
+struct ShellTok {
+    text: String,
+    kind: ShellTokKind,
+    expansion: bool,
+    glob: bool,
+    tilde_home: bool,
+    inner: Vec<String>,
+    /// Redirect only: the following word is the redirect's
+    /// target, not an argument of the command.
+    consumes_next: bool,
+}
+
+impl ShellTok {
+    fn word() -> Self {
+        ShellTok {
+            text: String::new(),
+            kind: ShellTokKind::Word,
+            expansion: false,
+            glob: false,
+            tilde_home: false,
+            inner: Vec::new(),
+            consumes_next: false,
+        }
+    }
+
+    fn literal(text: &str) -> Self {
+        ShellTok {
+            text: text.to_string(),
+            ..ShellTok::word()
+        }
+    }
+
+    /// Why this word's run-time value is not literally visible,
+    /// if it is not.
+    fn nonliteral_reason(&self) -> Option<&'static str> {
+        if self.expansion {
+            Some(DELETE_EXPANSION)
+        } else if self.glob {
+            Some(DELETE_GLOB)
+        } else if self.tilde_home {
+            Some(DELETE_HOME)
+        } else {
+            None
+        }
+    }
+}
+
+/// Consume a balanced `(...)` starting at `chars[*i] == '('`,
+/// returning the inner text. Quotes and escapes inside are
+/// honoured so a paren in a quoted string does not close it.
+fn consume_balanced(chars: &[char], i: &mut usize) -> String {
+    let mut inner = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    while *i < chars.len() {
+        let c = chars[*i];
+        *i += 1;
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' && *i < chars.len() {
+                    inner.push(c);
+                    inner.push(chars[*i]);
+                    *i += 1;
+                } else {
+                    if c == q {
+                        quote = None;
+                    }
+                    inner.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    inner.push(c);
+                }
+                '\\' if *i < chars.len() => {
+                    inner.push(c);
+                    inner.push(chars[*i]);
+                    *i += 1;
+                }
+                '(' => {
+                    depth += 1;
+                    if depth > 1 {
+                        inner.push(c);
+                    }
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return inner;
+                    }
+                    inner.push(c);
+                }
+                _ => inner.push(c),
+            },
+        }
+    }
+    inner
+}
+
+/// Consume a `${...}` starting at `chars[*i] == '{'`, returning
+/// the inner text.
+fn consume_braced(chars: &[char], i: &mut usize) -> String {
+    let mut inner = String::new();
+    let mut depth = 0usize;
+    while *i < chars.len() {
+        let c = chars[*i];
+        *i += 1;
+        match c {
+            '{' => {
+                depth += 1;
+                if depth > 1 {
+                    inner.push(c);
+                }
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return inner;
+                }
+                inner.push(c);
+            }
+            '\\' if *i < chars.len() => {
+                inner.push(c);
+                inner.push(chars[*i]);
+                *i += 1;
+            }
+            _ => inner.push(c),
+        }
+    }
+    inner
+}
+
+/// Consume a `$...` expansion starting at `chars[*i] == '$'`
+/// into `tok`, marking it expanded and keeping any substitution
+/// body for recursive analysis. A lone `$` is literal.
+fn consume_dollar(chars: &[char], i: &mut usize, tok: &mut ShellTok) {
+    let next = chars.get(*i + 1).copied();
+    match next {
+        Some('(') => {
+            *i += 1; // at '('
+            let inner = consume_balanced(chars, i);
+            tok.expansion = true;
+            tok.text.push_str("$(...)");
+            tok.inner.push(inner);
+        }
+        Some('{') => {
+            *i += 1; // at '{'
+            let inner = consume_braced(chars, i);
+            tok.expansion = true;
+            tok.text.push_str("${...}");
+            // `${x:-$(...)}` runs the substitution; keep the
+            // body so the recursion sees it.
+            if inner.contains("$(") || inner.contains('`') {
+                tok.inner.push(inner);
+            }
+        }
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => {
+            tok.expansion = true;
+            tok.text.push('$');
+            *i += 1;
+            while *i < chars.len()
+                && (chars[*i].is_ascii_alphanumeric() || chars[*i] == '_')
+            {
+                tok.text.push(chars[*i]);
+                *i += 1;
+            }
+        }
+        Some(c) if "@*#?$!-_".contains(c) => {
+            tok.expansion = true;
+            tok.text.push('$');
+            tok.text.push(c);
+            *i += 2;
+        }
+        _ => {
+            tok.text.push('$');
+            *i += 1;
+        }
+    }
+}
+
+/// Consume a backtick substitution starting at
+/// `chars[*i] == '`'` into `tok`.
+fn consume_backtick(chars: &[char], i: &mut usize, tok: &mut ShellTok) {
+    *i += 1;
+    let mut inner = String::new();
+    while *i < chars.len() && chars[*i] != '`' {
+        if chars[*i] == '\\' && *i + 1 < chars.len() {
+            inner.push(chars[*i + 1]);
+            *i += 2;
+        } else {
+            inner.push(chars[*i]);
+            *i += 1;
+        }
+    }
+    *i = (*i + 1).min(chars.len()); // closing backtick, if any
+    tok.expansion = true;
+    tok.text.push_str("`...`");
+    tok.inner.push(inner);
+}
+
+/// Is the `~` at `chars[i]` the home directory itself (`~`,
+/// `~/`, `~user`, `~+`, `~-`) rather than a literal path under
+/// it (`~/cache/build` names its target well enough)?
+fn tilde_is_home_itself(chars: &[char], i: usize) -> bool {
+    match chars.get(i + 1).copied() {
+        Some('+') | Some('-') => true,
+        _ => {
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '-')
+            {
+                j += 1;
+            }
+            match chars.get(j).copied() {
+                None => true,
+                Some('/') => match chars.get(j + 1).copied() {
+                    None => true,
+                    Some(c) => c.is_whitespace() || ";|&()<>".contains(c),
+                },
+                Some(c) => c.is_whitespace() || ";|&()<>".contains(c),
+            }
+        }
+    }
+}
+
+/// Does the `[` at `chars[i]` open a bracket glob (`[ab]`,
+/// `[!a-z]`) rather than being a literal bracket?
+fn bracket_is_glob(chars: &[char], i: usize) -> bool {
+    let mut j = i + 1;
+    if matches!(chars.get(j), Some('!') | Some('^')) {
+        j += 1;
+    }
+    if chars.get(j) == Some(&']') {
+        j += 1;
+    }
+    let start = j;
+    while j < chars.len() && chars[j] != ']' {
+        if chars[j].is_whitespace() || ";|&()<>".contains(chars[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    j < chars.len() && j > start
+}
+
+/// Tokenize a shell command for the deletion analysis: words
+/// (quotes removed, expansion/glob/home flags set), separators
+/// (`;`, `&`, `|`, newline, parens, standalone braces), and
+/// redirections. Comments and heredoc bodies are data, not
+/// commands, and are skipped.
+fn tokenize_shell(command: &str) -> Vec<ShellTok> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut toks: Vec<ShellTok> = Vec::new();
+    let mut cur: Option<ShellTok> = None;
+    // Heredocs whose bodies start after the next newline:
+    // (delimiter, strip leading tabs).
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    let mut expecting_heredoc: Option<bool> = None;
+    let mut i = 0usize;
+
+    macro_rules! flush {
+        () => {
+            if let Some(tok) = cur.take() {
+                if let Some(strip) = expecting_heredoc.take() {
+                    heredocs.push((tok.text.clone(), strip));
+                }
+                toks.push(tok);
+            }
+        };
+    }
+    macro_rules! ensure {
+        () => {
+            if cur.is_none() {
+                cur = Some(ShellTok::word());
+            }
+        };
+    }
+
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            ' ' | '\t' | '\r' => {
+                flush!();
+                i += 1;
+            }
+            '\n' => {
+                flush!();
+                toks.push(ShellTok {
+                    text: "\n".to_string(),
+                    kind: ShellTokKind::Sep,
+                    ..ShellTok::word()
+                });
+                i += 1;
+                // Heredoc bodies are data until their delimiter
+                // line; a deletion spelled inside one is text
+                // being written, not a command being run.
+                for (delim, strip) in std::mem::take(&mut heredocs) {
+                    loop {
+                        if i >= chars.len() {
+                            break;
+                        }
+                        let start = i;
+                        while i < chars.len() && chars[i] != '\n' {
+                            i += 1;
+                        }
+                        let line: String = chars[start..i].iter().collect();
+                        if i < chars.len() {
+                            i += 1; // the newline
+                        }
+                        let line = line.trim_end_matches('\r');
+                        let line = if strip {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line
+                        };
+                        if line == delim {
+                            break;
+                        }
+                    }
+                }
+            }
+            '#' if cur.is_none() => {
+                // Comment: skip to the newline (which still
+                // separates commands).
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ';' | '|' | '(' | ')' => {
+                flush!();
+                toks.push(ShellTok {
+                    text: c.to_string(),
+                    kind: ShellTokKind::Sep,
+                    ..ShellTok::word()
+                });
+                i += 1;
+                // `||`, `|&`, `;;` are one separator.
+                if (c == '|' || c == ';')
+                    && matches!(chars.get(i), Some('&') | Some('|') | Some(';'))
+                {
+                    i += 1;
+                }
+            }
+            '&' if chars.get(i + 1) != Some(&'>') => {
+                flush!();
+                toks.push(ShellTok {
+                    text: "&".to_string(),
+                    kind: ShellTokKind::Sep,
+                    ..ShellTok::word()
+                });
+                i += 1;
+                if chars.get(i) == Some(&'&') {
+                    i += 1;
+                }
+            }
+            '<' | '>' | '&' => {
+                // Process substitution `<(...)` / `>(...)`: a
+                // word whose body executes.
+                if (c == '<' || c == '>') && chars.get(i + 1) == Some(&'(') {
+                    ensure!();
+                    i += 1; // at '('
+                    let inner = consume_balanced(&chars, &mut i);
+                    let tok = cur.as_mut().unwrap();
+                    tok.expansion = true;
+                    tok.text.push_str("<(...)");
+                    tok.inner.push(inner);
+                    continue;
+                }
+                flush!();
+                let mut op = String::new();
+                let mut consumes_next = true;
+                if c == '&' {
+                    // `&>file` / `&>>file`
+                    op.push('&');
+                    i += 1;
+                    while chars.get(i) == Some(&'>') {
+                        op.push('>');
+                        i += 1;
+                    }
+                } else {
+                    op.push(c);
+                    i += 1;
+                    if chars.get(i) == Some(&c) {
+                        op.push(c);
+                        i += 1;
+                        if c == '<' && chars.get(i) == Some(&'<') {
+                            op.push('<'); // herestring `<<<`
+                            i += 1;
+                        } else if c == '<' {
+                            // Heredoc `<<[-]DELIM`
+                            let strip = chars.get(i) == Some(&'-');
+                            if strip {
+                                op.push('-');
+                                i += 1;
+                            }
+                            expecting_heredoc = Some(strip);
+                        }
+                    } else if c == '>' && chars.get(i) == Some(&'|') {
+                        op.push('|'); // `>|` clobber
+                        i += 1;
+                    }
+                    if chars.get(i) == Some(&'&') {
+                        // `>&1`, `<&-` name a descriptor, not a
+                        // following word; `>&file` redirects
+                        // both streams to the following word.
+                        let after = chars.get(i + 1).copied();
+                        if matches!(after, Some(d) if d.is_ascii_digit() || d == '-') {
+                            op.push('&');
+                            i += 1;
+                            while matches!(chars.get(i), Some(d) if d.is_ascii_digit() || *d == '-')
+                            {
+                                op.push(chars[i]);
+                                i += 1;
+                            }
+                            consumes_next = false;
+                        } else {
+                            op.push('&');
+                            i += 1;
+                        }
+                    }
+                }
+                toks.push(ShellTok {
+                    text: op,
+                    kind: ShellTokKind::Redirect,
+                    consumes_next,
+                    ..ShellTok::word()
+                });
+            }
+            '\'' => {
+                ensure!();
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    cur.as_mut().unwrap().text.push(chars[i]);
+                    i += 1;
+                }
+                i = (i + 1).min(chars.len());
+            }
+            '"' => {
+                ensure!();
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    match chars[i] {
+                        '\\'
+                            if matches!(
+                                chars.get(i + 1),
+                                Some('$') | Some('`') | Some('"') | Some('\\')
+                            ) =>
+                        {
+                            cur.as_mut().unwrap().text.push(chars[i + 1]);
+                            i += 2;
+                        }
+                        '$' => {
+                            let mut tok = cur.take().unwrap();
+                            consume_dollar(&chars, &mut i, &mut tok);
+                            cur = Some(tok);
+                        }
+                        '`' => {
+                            let mut tok = cur.take().unwrap();
+                            consume_backtick(&chars, &mut i, &mut tok);
+                            cur = Some(tok);
+                        }
+                        ch => {
+                            cur.as_mut().unwrap().text.push(ch);
+                            i += 1;
+                        }
+                    }
+                }
+                i = (i + 1).min(chars.len());
+            }
+            '\\' => {
+                if chars.get(i + 1) == Some(&'\n') {
+                    i += 2; // line continuation
+                } else if i + 1 < chars.len() {
+                    ensure!();
+                    cur.as_mut().unwrap().text.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    ensure!();
+                    cur.as_mut().unwrap().text.push('\\');
+                    i += 1;
+                }
+            }
+            '$' => {
+                ensure!();
+                let mut tok = cur.take().unwrap();
+                consume_dollar(&chars, &mut i, &mut tok);
+                cur = Some(tok);
+            }
+            '`' => {
+                ensure!();
+                let mut tok = cur.take().unwrap();
+                consume_backtick(&chars, &mut i, &mut tok);
+                cur = Some(tok);
+            }
+            '*' | '?' => {
+                ensure!();
+                let tok = cur.as_mut().unwrap();
+                tok.glob = true;
+                tok.text.push(c);
+                i += 1;
+            }
+            '[' => {
+                ensure!();
+                let tok = cur.as_mut().unwrap();
+                if bracket_is_glob(&chars, i) {
+                    tok.glob = true;
+                }
+                tok.text.push(c);
+                i += 1;
+            }
+            '~' => {
+                ensure!();
+                let tok = cur.as_mut().unwrap();
+                if tok.text.is_empty() && tilde_is_home_itself(&chars, i) {
+                    tok.tilde_home = true;
+                }
+                tok.text.push(c);
+                i += 1;
+            }
+            '{' | '}'
+                if cur.is_none()
+                    && matches!(
+                        chars.get(i + 1),
+                        None | Some(' ')
+                            | Some('\t')
+                            | Some('\n')
+                            | Some(';')
+                            | Some('&')
+                            | Some('|')
+                    ) =>
+            {
+                toks.push(ShellTok {
+                    text: c.to_string(),
+                    kind: ShellTokKind::Sep,
+                    ..ShellTok::word()
+                });
+                i += 1;
+            }
+            _ => {
+                ensure!();
+                cur.as_mut().unwrap().text.push(c);
+                i += 1;
+            }
+        }
+    }
+    flush!();
+    toks
+}
+
+fn shell_basename(text: &str) -> &str {
+    text.rsplit('/').next().unwrap_or(text)
+}
+
+fn is_env_assignment(text: &str) -> bool {
+    match text.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        None => false,
+    }
+}
+
+/// Skip flag words starting at `*idx`; a flag listed in
+/// `arg_flags` also skips the word after it. `--` ends flags.
+fn skip_shell_flags(words: &[&ShellTok], idx: &mut usize, arg_flags: &[&str]) {
+    while *idx < words.len() {
+        let text = words[*idx].text.as_str();
+        if text == "--" {
+            *idx += 1;
+            return;
+        }
+        if !text.starts_with('-') || text == "-" {
+            return;
+        }
+        *idx += if arg_flags.contains(&text) { 2 } else { 1 };
+    }
+}
+
+/// The script of a `sh -c '...'`-shaped word list (command word
+/// first), if it has one.
+fn shell_c_script<'a>(words: &[&'a ShellTok]) -> Option<&'a str> {
+    let mut idx = 1;
+    while idx < words.len() {
+        let text = words[idx].text.as_str();
+        if text == "-c"
+            || (text.starts_with('-')
+                && !text.starts_with("--")
+                && text.len() > 1
+                && text[1..].contains('c'))
+        {
+            return words.get(idx + 1).map(|w| w.text.as_str());
+        }
+        if !text.starts_with('-') || text == "--" {
+            return None;
+        }
+        idx += 1;
+    }
+    None
+}
+
+const DELETION_COMMANDS: &[&str] = &["rm", "rmdir", "unlink", "shred"];
+const SHELL_COMMANDS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "ash"];
+
+/// Judge the operands of a deletion command (`rm`, `git rm`,
+/// ...): flags are skipped (an expansion among them can smuggle
+/// `-rf` in, so it counts), every operand must be literal, and
+/// a relative operand after a directory change no longer names
+/// where it lands. `arg_flags` take a separate value word that
+/// is not an operand.
+fn deletion_operands_reason(
+    rest: &[&ShellTok],
+    cd_seen: bool,
+    arg_flags: &[&str],
+) -> Option<&'static str> {
+    let mut seen_dashdash = false;
+    let mut idx = 0;
+    while idx < rest.len() {
+        let word = rest[idx];
+        idx += 1;
+        if !seen_dashdash && word.text == "--" {
+            seen_dashdash = true;
+            continue;
+        }
+        if !seen_dashdash && word.text.starts_with('-') && word.text.len() > 1 {
+            if let Some(reason) = word.nonliteral_reason() {
+                return Some(reason);
+            }
+            if arg_flags.contains(&word.text.as_str()) {
+                idx += 1; // its value is not an operand
+            }
+            continue;
+        }
+        if let Some(reason) = word.nonliteral_reason() {
+            return Some(reason);
+        }
+        if cd_seen && !word.text.starts_with('/') {
+            return Some(DELETE_AFTER_CD);
+        }
+    }
+    None
+}
+
+/// Analyze one simple command (words between separators).
+/// Returns the boundary reason, if any, and whether the command
+/// changes the working directory for what follows.
+fn analyze_simple_command(
+    words_in: &[ShellTok],
+    cd_seen: bool,
+    depth: usize,
+) -> (Option<&'static str>, bool) {
+    // Redirections and their targets are not arguments.
+    let mut words: Vec<&ShellTok> = Vec::new();
+    let mut skip_next = false;
+    for tok in words_in {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if tok.kind == ShellTokKind::Redirect {
+            skip_next = tok.consumes_next;
+            continue;
+        }
+        words.push(tok);
+    }
+
+    // Strip leading keywords, assignments, and wrappers until
+    // the command word itself stands first.
+    let mut idx = 0usize;
+    loop {
+        if idx >= words.len() {
+            return (None, false);
+        }
+        let word = words[idx];
+        let base = shell_basename(&word.text);
+        if matches!(
+            base,
+            "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "time"
+        ) {
+            idx += 1;
+            continue;
+        }
+        if matches!(base, "for" | "case" | "select") {
+            // Loop/case header: the body is a later simple
+            // command and is judged there.
+            return (None, false);
+        }
+        if is_env_assignment(&word.text) {
+            idx += 1;
+            continue;
+        }
+        match base {
+            "sudo" => {
+                idx += 1;
+                skip_shell_flags(
+                    &words,
+                    &mut idx,
+                    &["-u", "-g", "-h", "-p", "-C", "-T", "-t", "--user", "--group"],
+                );
+            }
+            "env" => {
+                idx += 1;
+                loop {
+                    if idx >= words.len() {
+                        return (None, false);
+                    }
+                    let text = words[idx].text.as_str();
+                    if text == "-S" || text == "--split-string" {
+                        // The next word is split and run as a
+                        // command line of its own.
+                        return match words.get(idx + 1) {
+                            Some(script) => {
+                                (analyze_shell(&script.text, cd_seen, depth + 1), false)
+                            }
+                            None => (None, false),
+                        };
+                    }
+                    if let Some(script) = text.strip_prefix("--split-string=") {
+                        return (analyze_shell(script, cd_seen, depth + 1), false);
+                    }
+                    if is_env_assignment(text) {
+                        idx += 1;
+                    } else if text == "-u" || text == "--unset" {
+                        idx += 2;
+                    } else if text.starts_with('-') && text.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" | "builtin" => {
+                // `command -v rm` prints a path; it runs
+                // nothing.
+                let mut j = idx + 1;
+                while j < words.len() && words[j].text.starts_with('-') {
+                    if words[j].text.contains('v') || words[j].text.contains('V') {
+                        return (None, false);
+                    }
+                    j += 1;
+                }
+                idx += 1;
+                skip_shell_flags(&words, &mut idx, &[]);
+            }
+            "exec" => {
+                idx += 1;
+                skip_shell_flags(&words, &mut idx, &["-a"]);
+            }
+            "nohup" | "setsid" | "busybox" => {
+                idx += 1;
+                if base != "busybox" {
+                    skip_shell_flags(&words, &mut idx, &[]);
+                }
+            }
+            "nice" => {
+                idx += 1;
+                skip_shell_flags(&words, &mut idx, &["-n", "--adjustment"]);
+            }
+            "timeout" => {
+                idx += 1;
+                skip_shell_flags(
+                    &words,
+                    &mut idx,
+                    &["-k", "-s", "--kill-after", "--signal"],
+                );
+                // The duration operand (`5`, `1m`, `inf`) is
+                // not the command.
+                if idx < words.len()
+                    && (words[idx].text == "inf"
+                        || words[idx]
+                            .text
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit()))
+                {
+                    idx += 1;
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                skip_shell_flags(
+                    &words,
+                    &mut idx,
+                    &["-i", "-o", "-e", "--input", "--output", "--error"],
+                );
+            }
+            _ => break,
+        }
+    }
+    if idx >= words.len() {
+        return (None, false);
+    }
+    let command = words[idx];
+    let base = shell_basename(&command.text);
+    let rest = &words[idx + 1..];
+
+    if matches!(base, "cd" | "pushd" | "popd") {
+        return (None, true);
+    }
+    if DELETION_COMMANDS.contains(&base) {
+        let arg_flags: &[&str] = if base == "shred" {
+            &["-n", "--iterations", "-s", "--size"]
+        } else {
+            &[]
+        };
+        return (deletion_operands_reason(rest, cd_seen, arg_flags), false);
+    }
+    match base {
+        "find" => {
+            for (j, word) in rest.iter().enumerate() {
+                if word.text == "-delete" {
+                    return (Some(DELETE_SEARCH), false);
+                }
+                if word.text == "-exec" || word.text == "-execdir" {
+                    if let Some(exec_cmd) = rest.get(j + 1) {
+                        let exec_base = shell_basename(&exec_cmd.text);
+                        if DELETION_COMMANDS.contains(&exec_base) {
+                            return (Some(DELETE_SEARCH), false);
+                        }
+                        if SHELL_COMMANDS.contains(&exec_base) {
+                            if let Some(script) = shell_c_script(&rest[j + 1..]) {
+                                let reason = analyze_shell(script, cd_seen, depth + 1);
+                                if reason.is_some() {
+                                    return (reason, false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (None, false)
+        }
+        "xargs" => {
+            // Find the command xargs would run; its operands
+            // arrive on stdin, so a deletion there never names
+            // its targets in the command.
+            let mut j = 0usize;
+            while j < rest.len() {
+                let text = rest[j].text.as_str();
+                if text == "--" {
+                    j += 1;
+                    break;
+                }
+                if let Some(long) = text.strip_prefix("--") {
+                    if long.contains('=') {
+                        j += 1;
+                    } else if matches!(
+                        long,
+                        "max-args"
+                            | "max-procs"
+                            | "delimiter"
+                            | "arg-file"
+                            | "eof"
+                            | "max-chars"
+                            | "max-lines"
+                            | "replace"
+                    ) {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if text.starts_with('-') && text.len() > 1 {
+                    // Short flags, some taking a value attached
+                    // (`-n1`, `-I{}`) or separate (`-n 1`).
+                    let mut advance = 1;
+                    for (k, flag) in text[1..].char_indices() {
+                        if "InPdaEsL".contains(flag) {
+                            if k + 1 == text.len() - 1 {
+                                advance = 2; // value is the next word
+                            }
+                            break;
+                        }
+                    }
+                    j += advance;
+                    continue;
+                }
+                break;
+            }
+            match rest.get(j) {
+                None => (None, false), // default command is echo
+                Some(cmd) => {
+                    let cmd_base = shell_basename(&cmd.text);
+                    if DELETION_COMMANDS.contains(&cmd_base)
+                        || (cmd_base == "git"
+                            && matches!(
+                                rest.get(j + 1).map(|w| w.text.as_str()),
+                                Some("rm") | Some("clean")
+                            ))
+                    {
+                        (Some(DELETE_STDIN), false)
+                    } else if SHELL_COMMANDS.contains(&cmd_base) {
+                        match shell_c_script(&rest[j..]) {
+                            Some(script) => {
+                                (analyze_shell(script, cd_seen, depth + 1), false)
+                            }
+                            None => (None, false),
+                        }
+                    } else {
+                        (None, false)
+                    }
+                }
+            }
+        }
+        "git" => {
+            // Skip git's global options to the subcommand.
+            let mut j = 0usize;
+            while j < rest.len() {
+                let text = rest[j].text.as_str();
+                if matches!(
+                    text,
+                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+                        | "--exec-path"
+                ) {
+                    j += 2;
+                } else if text.starts_with('-') && text.len() > 1 {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let Some(sub) = rest.get(j) else {
+                return (None, false);
+            };
+            let args = &rest[j + 1..];
+            match sub.text.as_str() {
+                "rm" => (deletion_operands_reason(args, cd_seen, &[]), false),
+                "clean" => {
+                    // A dry run deletes nothing. Without a
+                    // pathspec, everything untracked is in
+                    // scope and none of it is named.
+                    let mut operands: Vec<&ShellTok> = Vec::new();
+                    let mut seen_dashdash = false;
+                    let mut k = 0usize;
+                    while k < args.len() {
+                        let word = args[k];
+                        k += 1;
+                        if !seen_dashdash && word.text == "--" {
+                            seen_dashdash = true;
+                            continue;
+                        }
+                        if !seen_dashdash
+                            && word.text.starts_with('-')
+                            && word.text.len() > 1
+                        {
+                            if word.text == "--dry-run"
+                                || (!word.text.starts_with("--")
+                                    && word.text[1..].contains('n'))
+                            {
+                                return (None, false);
+                            }
+                            if word.text == "-e" || word.text == "--exclude" {
+                                k += 1; // its pattern is no pathspec
+                            }
+                            continue;
+                        }
+                        operands.push(word);
+                    }
+                    if operands.is_empty() {
+                        return (Some(DELETE_WHOLE_TREE), false);
+                    }
+                    for operand in operands {
+                        if let Some(reason) = operand.nonliteral_reason() {
+                            return (Some(reason), false);
+                        }
+                        if cd_seen && !operand.text.starts_with('/') {
+                            return (Some(DELETE_AFTER_CD), false);
+                        }
+                    }
+                    (None, false)
+                }
+                _ => (None, false),
+            }
+        }
+        _ if SHELL_COMMANDS.contains(&base) => match shell_c_script(&words[idx..]) {
+            Some(script) => (analyze_shell(script, cd_seen, depth + 1), false),
+            None => (None, false),
+        },
+        "eval" => {
+            // `eval` runs its arguments joined; an expansion
+            // among them means the command itself is not
+            // literally visible.
+            if rest.iter().any(|w| w.expansion) {
+                return (Some(DELETE_EXPANSION), false);
+            }
+            let joined = rest
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (analyze_shell(&joined, cd_seen, depth + 1), false)
+        }
+        _ => (None, false),
+    }
+}
+
+/// Analyze a whole shell command line. `cd_seen` carries a
+/// directory change from an enclosing command into a nested
+/// `sh -c`; a subshell's `cd` does not leak back out.
+fn analyze_shell(command: &str, cd_seen: bool, depth: usize) -> Option<&'static str> {
+    if depth > 4 {
+        return Some(DELETE_NESTED);
+    }
+    let toks = tokenize_shell(command);
+    let mut cd_seen = cd_seen;
+    let mut cd_stack: Vec<bool> = Vec::new();
+    let mut current: Vec<ShellTok> = Vec::new();
+
+    // Judge one simple command: substitution bodies first (they
+    // execute whatever the outer command is), then the command.
+    macro_rules! judge {
+        () => {
+            if !current.is_empty() {
+                for tok in &current {
+                    for inner in &tok.inner {
+                        if let Some(reason) = analyze_shell(inner, cd_seen, depth + 1) {
+                            return Some(reason);
+                        }
+                    }
+                }
+                let (reason, is_cd) = analyze_simple_command(&current, cd_seen, depth);
+                if reason.is_some() {
+                    return reason;
+                }
+                if is_cd {
+                    cd_seen = true;
+                }
+                current.clear();
+            }
+        };
+    }
+
+    for tok in toks {
+        if tok.kind == ShellTokKind::Sep {
+            judge!();
+            match tok.text.as_str() {
+                "(" => cd_stack.push(cd_seen),
+                ")" => {
+                    if let Some(previous) = cd_stack.pop() {
+                        cd_seen = previous;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            current.push(tok);
+        }
+    }
+    judge!();
+    let _ = cd_seen;
+    None
+}
+
+/// Why this `bash` call's deletion target is not literally
+/// visible, if it deletes anything non-literally. `argv` runs
+/// without a shell, so its words are literal by construction —
+/// `argv: ["rm", "-rf", "*"]` names a file called `*` — except
+/// a nested shell, a search, or stdin-fed targets, which are
+/// judged the same as in a command string.
+fn nonliteral_deletion_reason(name: &str, input: &Value) -> Option<&'static str> {
+    if name != "bash" {
+        return None;
+    }
+    if let Some(argv) = input.get("argv").and_then(|a| a.as_array()) {
+        let words: Vec<ShellTok> = argv
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(ShellTok::literal)
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        return analyze_simple_command(&words, false, 0).0;
+    }
+    let command = get_str(input, "command")?;
+    analyze_shell(command, false, 0)
+}
+
 // ---------------- bash ----------------
 
 /// Environment defaults for pipe-backed shell commands (the `bash`
@@ -532,7 +1675,7 @@ impl Tool for BashTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "bash".to_string(),
-            description: "Run a shell command in the working directory; return combined stdout+stderr and exit code. Prefer argv (no shell); command runs under `bash -c`. Timeout default 120s. Non-interactive: stdin closed, TERM=dumb, NO_COLOR=1, no prompts/editors/pagers; `env` overrides per call. Long output is truncated from the middle.".to_string(),
+            description: "Run a shell command in the working directory; return combined stdout+stderr and exit code. Prefer argv (no shell); command runs under `bash -c`. Timeout default 120s. Non-interactive: stdin closed, TERM=dumb, NO_COLOR=1, no prompts/editors/pagers; `env` overrides per call. Long output is truncated from the middle. A deletion whose target is not literally visible (glob, variable, substitution, search/stdin-selected, relative after cd) needs fresh human approval for that attempt; --approve-all does not cover it — name exact literal targets to keep existing behaviour.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1526,6 +2669,38 @@ impl ToolRegistry {
                     ctx.cwd.display()
                 ));
             }
+        } else if let Some(reason) = nonliteral_deletion_reason(name, input) {
+            // A deletion whose target is not literally visible
+            // is a boundary of its own, stricter than the
+            // human-only list: standing approval was given
+            // without seeing what this command will actually
+            // delete, so it cannot cover it. One fresh decision
+            // covers the call — a non-literal deletion that also
+            // matches a human-only pattern is not asked about
+            // twice. Literal-target deletions never reach here
+            // and keep their existing behaviour.
+            let subject = tool.gate_subject(input);
+            let request = self.approval_request(
+                ctx,
+                name,
+                subject.clone(),
+                format!(
+                    "deletion target not literally visible: {reason} (boundary rule, not the human-only list)"
+                ),
+                false,
+            );
+            if let Some(unestablished) = request.unestablished_reason() {
+                return ToolOutput::err(format!(
+                    "non-literal deletion blocked: the approval scope cannot be established ({unestablished}), so there is nothing exact for a human to approve. It was not executed."
+                ));
+            }
+            // Consulted fresh for this attempt; no approval is
+            // cached, so an identical retry asks again.
+            if self.gate.approve(&request) == Approval::Deny {
+                return ToolOutput::err(format!(
+                    "non-literal deletion blocked: '{subject}' deletes a target that is not literally visible ({reason}). This needs a fresh human approval for this one attempt — standing approval (--approve-all) does not cover it, and non-interactive runs deny by default. It was not executed; name the exact target(s) literally, or have the human approve this exact command."
+                ));
+            }
         } else if let Some(pat) = self.human_only_match(name, input) {
             let subject = tool.gate_subject(input);
             let request =
@@ -2164,6 +3339,235 @@ mod tests {
             .execute(&ctx, "bash", &json!({"command": "echo git push"}))
             .await;
         assert!(!human_only.is_error, "{}", human_only.content);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn nonliteral_deletion_targets_are_detected() {
+        // Targets decided at run time — by the filesystem, the
+        // environment, another command, or a shifted working
+        // directory — are not literally visible and must ask
+        // fresh, however the deletion is spelled.
+        let flagged = [
+            "rm -rf *",
+            "rm *.log",
+            "rm -rf build/*",
+            "rm -rf ?.txt",
+            "rm -rf [ab].txt",
+            "rm -rf $DIR",
+            "rm -rf ${DIR}/build",
+            "rm -rf \"$DIR/build\"",
+            "rm -rf $(cat list.txt)",
+            "rm -rf `cat list.txt`",
+            "rm -rf ~",
+            "rm -rf ~/",
+            "cd build && rm -rf *",
+            "cd build && rm -rf out",
+            "(cd build; rm -rf out)",
+            "sudo rm -rf *",
+            "env FOO=1 rm -rf $X",
+            "timeout 5 rm -rf *",
+            "rm -$FLAGS build",
+            "rm -rf -- *",
+            "for f in *.log; do rm \"$f\"; done",
+            "ls *.log | xargs rm -rf",
+            "xargs -0 rm < list.txt",
+            "find . -name '*.tmp' -delete",
+            "find build -delete",
+            "find . -exec rm -rf {} +",
+            "bash -c 'rm -rf *'",
+            "sh -lc \"rm -rf $DIR\"",
+            "eval rm -rf '*'", // joined, the glob is live again
+            "echo $(rm -rf *)",
+            "git clean -fdx",
+            "git clean -fd -- *.log",
+            "git rm -rf *",
+            "unlink $FILE",
+            "shred -u *.key",
+        ];
+        for command in flagged {
+            assert!(
+                nonliteral_deletion_reason("bash", &json!({"command": command})).is_some(),
+                "should ask fresh: {command}"
+            );
+        }
+
+        // Literal targets keep existing behaviour, and merely
+        // mentioning a deletion is not deleting.
+        let clean = [
+            "rm -rf build",
+            "rm file.txt",
+            "rm -rf /tmp/build",
+            "rm -rf './build dir'",
+            "rm -rf '*'",
+            "rm -rf '$DIR'",
+            "rm -rf \\*",
+            "rm -rf ~/cache/build",
+            "rm -rf file.{txt,md}",
+            "echo rm -rf *",
+            "echo \"rm -rf *\"",
+            "# rm -rf *\nls",
+            "ls *",
+            "grep -r pattern *",
+            "cd build && rm -rf /tmp/out",
+            "cd build && ls *",
+            "(cd build; ls); rm -rf out",
+            "git clean -n",
+            "git clean -fd build",
+            "git rm --cached file.txt",
+            "find . -name '*.tmp' -print",
+            "find . -exec echo {} +",
+            "xargs echo",
+            "cat <<EOF\nrm -rf *\nEOF",
+            "rm -rf build 2>/dev/null",
+            "command -v rm",
+        ];
+        for command in clean {
+            assert_eq!(
+                nonliteral_deletion_reason("bash", &json!({"command": command})),
+                None,
+                "should keep existing behaviour: {command}"
+            );
+        }
+
+        // argv runs without a shell: its words are literal, so
+        // a `*` there names a file called `*`. A nested shell
+        // or stdin-fed targets are judged as in a command.
+        assert_eq!(
+            nonliteral_deletion_reason(
+                "bash",
+                &json!({"argv": ["rm", "-rf", "*"]})
+            ),
+            None
+        );
+        assert!(
+            nonliteral_deletion_reason(
+                "bash",
+                &json!({"argv": ["bash", "-c", "rm -rf *"]})
+            )
+            .is_some()
+        );
+        assert!(
+            nonliteral_deletion_reason("bash", &json!({"argv": ["xargs", "rm"]}))
+                .is_some()
+        );
+        // Other tools keep their existing bounds.
+        assert_eq!(
+            nonliteral_deletion_reason("read", &json!({"path": "*"})),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn nonliteral_deletion_asks_fresh_and_approve_all_does_not_cover() {
+        let root =
+            std::env::temp_dir().join(format!("oah-delete-boundary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("literaldir")).unwrap();
+        std::fs::write(root.join("a.log"), "a").unwrap();
+        std::fs::write(root.join("b.log"), "b").unwrap();
+        std::fs::write(root.join("sub/inner.txt"), "inner").unwrap();
+        std::fs::write(root.join("literaldir/file.txt"), "x").unwrap();
+        let ctx = ToolContext {
+            cwd: root.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+
+        // Standing approval (--approve-all) does not silently
+        // cover a glob, a variable, or a relative target after
+        // a directory change — and nothing is deleted.
+        let allow = ToolRegistry::new(Arc::new(AllowGate));
+        for command in [
+            "rm -rf *.log",
+            "rm *.log",
+            "rm -rf \"$DIR\"",
+            "cd sub && rm -rf inner.txt",
+        ] {
+            let out = allow
+                .execute(&ctx, "bash", &json!({"command": command}))
+                .await;
+            assert!(out.is_error, "{command}: {}", out.content);
+            assert!(
+                out.content.contains("non-literal deletion blocked"),
+                "{command}: {}",
+                out.content
+            );
+            assert!(
+                out.content.contains("--approve-all) does not cover it"),
+                "{command}: {}",
+                out.content
+            );
+        }
+        assert!(root.join("a.log").exists());
+        assert!(root.join("b.log").exists());
+        assert!(root.join("sub/inner.txt").exists());
+
+        // A literal-target delete keeps existing behaviour:
+        // standing approval covers `rm -rf <literal>` unasked.
+        let out = allow
+            .execute(&ctx, "bash", &json!({"command": "rm -rf literaldir"}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(!root.join("literaldir").exists());
+
+        // Non-interactive default: denied, files untouched.
+        let deny = ToolRegistry::new(Arc::new(DenyGate));
+        let out = deny
+            .execute(&ctx, "bash", &json!({"command": "rm *.log"}))
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("non-interactive runs deny by default"),
+            "{}",
+            out.content
+        );
+        assert!(root.join("a.log").exists());
+
+        // --approve-all with a human present: the literal
+        // human-only delete runs unasked, the glob delete asks
+        // the fresh gate — once per attempt, never cached.
+        let fresh = Arc::new(CountingGate {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let reg = ToolRegistry::new(Arc::new(StandingGate::new(fresh.clone())));
+        std::fs::create_dir_all(root.join("literal2")).unwrap();
+        let out = reg
+            .execute(&ctx, "bash", &json!({"command": "rm -rf literal2"}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            fresh.requests.lock().unwrap().len(),
+            0,
+            "standing approval must not ask about literal human-only actions"
+        );
+        for _ in 0..2 {
+            std::fs::write(root.join("a.log"), "a").unwrap();
+            let out = reg
+                .execute(&ctx, "bash", &json!({"command": "rm *.log"}))
+                .await;
+            assert!(!out.is_error, "{}", out.content);
+            assert!(!root.join("a.log").exists());
+        }
+        let requests = fresh.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "a retry must ask again");
+        for request in requests.iter() {
+            assert_eq!(request.tool, "bash");
+            assert!(
+                request.pattern.contains("not literally visible"),
+                "{}",
+                request.pattern
+            );
+            assert!(!request.standing_approval_allowed, "{request:?}");
+            let shown = request.describe_scope();
+            assert!(
+                shown.contains("standing approval (--approve-all) does not cover this"),
+                "{shown}"
+            );
+            assert!(shown.contains("this one attempt only"), "{shown}");
+        }
+        drop(requests);
         std::fs::remove_dir_all(&root).ok();
     }
 
