@@ -9,7 +9,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use open_agent_harness::session::{SessionEvent, SessionWriter};
+use open_agent_harness::humanwait::HumanBlock;
+use open_agent_harness::session::{list_sessions_in, SessionEvent, SessionWriter};
 use open_agent_harness::types::Message;
 
 fn oah_bin() -> PathBuf {
@@ -354,5 +355,111 @@ fn chat_resume_interrupted_turn_warns_once_and_records_it() {
     let text = combined(&out);
     assert!(out.status.success(), "{text}");
     assert!(!text.contains("ended mid-turn"), "{text}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+fn wait_event(tool: &str, command: &str) -> SessionEvent {
+    SessionEvent::HumanWait {
+        block: HumanBlock {
+            tool: tool.to_string(),
+            command: command.to_string(),
+            input: serde_json::json!({ "command": command }),
+            instructions: "sign in, then resume".to_string(),
+            reason: "test".to_string(),
+            detail: "reauthentication required".to_string(),
+        },
+    }
+}
+
+#[test]
+fn sessions_list_surfaces_pending_decisions_until_answered() {
+    // A session paused on a human must say so in the list —
+    // count and kind only, never the blocked command — and a
+    // resolved wait must stop showing. A re-presented wait
+    // (a second HumanWait for the same decision) is still
+    // one pending decision, and one resolution closes it.
+    let (root, home, data) = fixture("pending");
+    let sessions = data.join("oah").join("sessions");
+    let base = 1_796_000_000u64;
+    write_session(
+        &sessions,
+        "session-waiting.jsonl",
+        &[
+            msg(Message::user_text("deploy it")),
+            wait_event("bash", "secret-tool deploy --token hunter2"),
+        ],
+        base + 500,
+    );
+    write_session(
+        &sessions,
+        "session-answered.jsonl",
+        &[
+            msg(Message::user_text("deploy it too")),
+            wait_event("bash", "secret-tool deploy"),
+            SessionEvent::HumanWaitResolved {
+                resolution: "done".to_string(),
+            },
+        ],
+        base + 600,
+    );
+    write_session(
+        &sessions,
+        "session-represented.jsonl",
+        &[
+            msg(Message::user_text("same wall twice")),
+            wait_event("bash", "blocked once"),
+            wait_event("bash", "blocked again on retry"),
+        ],
+        base + 700,
+    );
+
+    // Library surface: count + kind, settled sessions quiet.
+    let entries = list_sessions_in(&sessions);
+    let by_name = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e.path.file_name().unwrap() == name)
+            .unwrap_or_else(|| panic!("{name} listed"))
+    };
+    let waiting = by_name("session-waiting.jsonl");
+    assert_eq!(waiting.pending.count, 1);
+    assert_eq!(waiting.pending.kinds, vec!["human_wait:bash"]);
+    assert_eq!(waiting.pending.summary(), "1 pending (human_wait:bash)");
+    let answered = by_name("session-answered.jsonl");
+    assert_eq!(answered.pending.count, 0);
+    assert_eq!(answered.pending.summary(), "");
+    let represented = by_name("session-represented.jsonl");
+    assert_eq!(
+        represented.pending.count, 1,
+        "a re-presented wait is one decision, not two"
+    );
+    assert_eq!(by_name("session-a.jsonl").pending.count, 0);
+
+    // CLI surface (piped/plain): pending marker on the waiting
+    // lines, a waiting summary, and no blocked-command content
+    // anywhere in the listing.
+    let out = oah(&home, &data, &home).arg("sessions").output().unwrap();
+    let text = combined(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("[1 pending (human_wait:bash)]"),
+        "pending marker:\n{text}"
+    );
+    assert!(
+        text.contains("2 sessions are waiting on a human decision"),
+        "waiting summary:\n{text}"
+    );
+    assert!(
+        !text.contains("hunter2") && !text.contains("secret-tool"),
+        "listing must never carry wait content:\n{text}"
+    );
+    let answered_line = text
+        .lines()
+        .find(|l| l.contains("session-answered.jsonl"))
+        .expect("answered session listed");
+    assert!(
+        !answered_line.contains("pending"),
+        "resolved wait no longer shows: {answered_line}"
+    );
     std::fs::remove_dir_all(&root).ok();
 }

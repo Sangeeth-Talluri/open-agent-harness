@@ -482,6 +482,58 @@ pub fn default_session_path() -> Result<PathBuf> {
     Ok(sessions_dir()?.join(format!("session-{ts}.jsonl")))
 }
 
+/// Human decisions a session is still waiting on: waits that
+/// were recorded and never resolved. A pending decision must
+/// stay visible wherever sessions are listed — a run paused
+/// on a human must not read as merely old or finished, and
+/// the human must not have to open the transcript to learn
+/// something is waiting on them. Only the count and the kind
+/// are carried here, never the blocked command, instructions,
+/// or any other content of the wait.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingDecisions {
+    /// How many decisions are waiting. A run pauses on its
+    /// wait, so today this is 0 or 1 per session; the count
+    /// is carried explicitly so listings never have to infer
+    /// it from the kinds.
+    pub count: usize,
+    /// The kind of each pending decision (e.g.
+    /// `human_wait:bash`).
+    pub kinds: Vec<String>,
+}
+
+impl PendingDecisions {
+    /// One-line summary for listings, e.g.
+    /// `1 pending (human_wait:bash)`. Empty when nothing is
+    /// pending, so listings stay quiet for settled sessions.
+    pub fn summary(&self) -> String {
+        if self.count == 0 {
+            return String::new();
+        }
+        format!("{} pending ({})", self.count, self.kinds.join(", "))
+    }
+}
+
+/// The listing kind of one human wait: the wait type plus the
+/// blocked tool's name when that name is a plain identifier.
+/// The tool name comes from the session file, so anything that
+/// is not a short `[a-z0-9_-]` identifier is dropped rather
+/// than echoed — a listing shows the kind of decision, never
+/// file content that could carry a command or a secret.
+fn pending_kind(block: &crate::humanwait::HumanBlock) -> String {
+    let tool = block.tool.trim();
+    let plain = !tool.is_empty()
+        && tool.len() <= 32
+        && tool
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if plain {
+        format!("human_wait:{tool}")
+    } else {
+        "human_wait".to_string()
+    }
+}
+
 /// One session file in the sessions list (`oah sessions`).
 /// Entries are numbered from 1 in list order (newest first);
 /// the number is how `oah sessions resume <n>` and
@@ -507,24 +559,57 @@ pub struct SessionEntry {
     /// typed reason (zero for sessions written before error
     /// events existed).
     pub errors: ErrorTotals,
+    /// Human decisions still waiting on an answer in this
+    /// session (count and kind only — see
+    /// [`PendingDecisions`]). A wait found before a corrupt
+    /// line is still reported: known-pending beats unknown.
+    pub pending: PendingDecisions,
 }
 
 /// Scan one session file for the list: the message count a
 /// resume would replay (message events, with rewind events
-/// truncating), and the first user message's text. Any
-/// unreadable or unparseable non-empty line marks the file
-/// corrupt: the count becomes unknown, but a snippet found
+/// truncating), the first user message's text, and any human
+/// decisions still pending. Any unreadable or unparseable
+/// non-empty line marks the file corrupt: the count becomes
+/// unknown, but a snippet — and a pending decision — found
 /// before the damage is kept.
 fn scan_session(
     path: &Path,
-) -> (Option<usize>, Option<String>, UsageTotals, ErrorTotals) {
+) -> (
+    Option<usize>,
+    Option<String>,
+    UsageTotals,
+    ErrorTotals,
+    PendingDecisions,
+) {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return (None, None, UsageTotals::default(), ErrorTotals::default());
+        return (
+            None,
+            None,
+            UsageTotals::default(),
+            ErrorTotals::default(),
+            PendingDecisions::default(),
+        );
     };
     let usage = usage_totals(path);
     let errors = error_totals(path);
     let mut count = 0usize;
     let mut snippet: Option<String> = None;
+    // The one decision this session may be waiting on. A
+    // re-presented wait (the retry hit the same wall) records
+    // a fresh `HumanWait` for the SAME decision, and one
+    // resolution closes it — exactly the rule
+    // `pending_human_wait` applies on resume, so the list and
+    // the resume never disagree. A run pauses on its wait, so
+    // a session holds at most one pending decision at a time.
+    let mut wait_kind: Option<String> = None;
+    let pending = |wait_kind: &Option<String>| match wait_kind {
+        Some(kind) => PendingDecisions {
+            count: 1,
+            kinds: vec![kind.clone()],
+        },
+        None => PendingDecisions::default(),
+    };
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
@@ -543,11 +628,17 @@ fn scan_session(
             Ok(SessionEvent::Rewind { keep_messages, .. }) => {
                 count = count.min(keep_messages);
             }
+            Ok(SessionEvent::HumanWait { block }) => {
+                wait_kind = Some(pending_kind(&block));
+            }
+            Ok(SessionEvent::HumanWaitResolved { .. }) => {
+                wait_kind = None;
+            }
             Ok(_) => {}
-            Err(_) => return (None, snippet, usage, errors),
+            Err(_) => return (None, snippet, usage, errors, pending(&wait_kind)),
         }
     }
-    (Some(count), snippet, usage, errors)
+    (Some(count), snippet, usage, errors, pending(&wait_kind))
 }
 
 /// List the sessions in `dir`, newest first (ties broken by
@@ -568,7 +659,7 @@ pub fn list_sessions_in(dir: &Path) -> Vec<SessionEntry> {
             let modified = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            let (message_count, first_user_snippet, usage, errors) =
+            let (message_count, first_user_snippet, usage, errors, pending) =
                 scan_session(&path);
             SessionEntry {
                 path,
@@ -577,6 +668,7 @@ pub fn list_sessions_in(dir: &Path) -> Vec<SessionEntry> {
                 first_user_snippet,
                 usage,
                 errors,
+                pending,
             }
         })
         .collect();
@@ -1860,5 +1952,23 @@ mod tests {
         assert!(h.contains("permission denied"));
         assert!(h.contains("agent-written claim"), "summary labelled: {h}");
         assert!(h.contains("Stop reason: budget"));
+    }
+
+    #[test]
+    fn pending_kind_never_echoes_file_content() {
+        let block = |tool: &str| crate::humanwait::HumanBlock {
+            tool: tool.to_string(),
+            command: "deploy --token hunter2".to_string(),
+            input: serde_json::json!({}),
+            instructions: "sign in".to_string(),
+            reason: "test".to_string(),
+            detail: String::new(),
+        };
+        assert_eq!(pending_kind(&block("bash")), "human_wait:bash");
+        // A tool name that is not a plain identifier (crafted
+        // or corrupt file) is dropped, never echoed.
+        assert_eq!(pending_kind(&block("bash; rm -rf /")), "human_wait");
+        assert_eq!(pending_kind(&block("")), "human_wait");
+        assert_eq!(pending_kind(&block(&"x".repeat(64))), "human_wait");
     }
 }

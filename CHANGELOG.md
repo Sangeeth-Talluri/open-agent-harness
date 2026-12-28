@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.7.33 — 2026-12-28
+
+A decision waiting on a human must stay visible. A session
+paused on a human action used to look, in `oah sessions`,
+exactly like a finished one — the pending decision was only
+discoverable by resuming it or reading the transcript.
+
+- **Pending decisions in the sessions list**
+  (`src/session.rs`, `src/main.rs`): each listed session now
+  carries its unresolved human waits as a count and kind
+  (`1 pending (human_wait:bash)`), shown in the rich table's
+  new `pending` column and as a `[…]` marker on plain lines,
+  with a closing line counting how many sessions are waiting
+  on a human decision. The marker stays until the decision
+  is answered; a resolved wait stops showing. Only count and
+  kind are ever shown — never the blocked command, its
+  instructions, or any other wait content, and a tool name
+  that is not a plain identifier is dropped rather than
+  echoed from the file. A wait recorded before a corrupt
+  line in the file is still reported.
+- **Same rule as resume**: the list applies the exact rule
+  resume already used — the latest wait with no resolution
+  after it is pending, and a re-presented wait (the retry
+  hit the same wall) is still one decision, not two — so
+  the list and the resume can never disagree about whether
+  a session is waiting.
+- **Unchanged**: the approval gate, sandbox, and write-scope
+  are untouched; this only makes an already-recorded wait
+  visible in listings. Settled sessions list exactly as
+  before.
+
 ## 0.7.32 — 2026-12-27
 
 A deletion is only as reviewable as its target. `rm -rf build`

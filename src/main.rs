@@ -10122,6 +10122,8 @@ fn cmd_artifacts(action: Option<ArtifactsAction>) -> Result<i32> {
 /// numbered from 1; the number is the handle `resume` (and
 /// `oah chat --resume <n>`) takes. Corrupt session files are
 /// listed with an unknown message count rather than dropped.
+/// A session still waiting on a human decision says so on its
+/// line (count and kind only) until the decision is answered.
 fn cmd_sessions_list() -> Result<i32> {
     let entries = session::list_sessions()?;
     if entries.is_empty() {
@@ -10167,6 +10169,11 @@ fn cmd_sessions_list() -> Result<i32> {
                     when(e),
                     count,
                     ui::truncate(&snippet, 44),
+                    if e.pending.count > 0 {
+                        u.paint(ui::Role::Warn, &e.pending.summary())
+                    } else {
+                        String::new()
+                    },
                     if e.errors.total > 0 {
                         e.errors.summary()
                     } else {
@@ -10179,10 +10186,31 @@ fn cmd_sessions_list() -> Result<i32> {
         println!(
             "{}",
             u.table(
-                &["#", "when", "messages", "first message", "errors", "file"],
+                &[
+                    "#",
+                    "when",
+                    "messages",
+                    "first message",
+                    "pending",
+                    "errors",
+                    "file",
+                ],
                 &rows,
             )
         );
+        let waiting = entries.iter().filter(|e| e.pending.count > 0).count();
+        if waiting > 0 {
+            println!(
+                "{}",
+                u.paint(
+                    ui::Role::Warn,
+                    &format!(
+                        "{waiting} session{} waiting on a human decision — resume to answer",
+                        if waiting == 1 { " is" } else { "s are" }
+                    ),
+                )
+            );
+        }
         println!("resume one with: oah sessions resume <n>  (or: oah chat --resume <n>)");
     } else {
         for (i, e) in entries.iter().enumerate() {
@@ -10218,15 +10246,31 @@ fn cmd_sessions_list() -> Result<i32> {
             } else {
                 String::new()
             };
+            // A decision still waiting on the human stays on
+            // the line until it is answered — count and kind
+            // only, never the blocked command or instructions.
+            let pending = if e.pending.count > 0 {
+                format!("  [{}]", e.pending.summary())
+            } else {
+                String::new()
+            };
             println!(
-                "{}  {}  {} msgs  {}  {}{}{}",
+                "{}  {}  {} msgs  {}  {}{}{}{}",
                 i + 1,
                 when(e),
                 count,
                 ui::truncate(&snippet, 60),
                 file_name(e),
                 usage,
-                errors
+                errors,
+                pending
+            );
+        }
+        let waiting = entries.iter().filter(|e| e.pending.count > 0).count();
+        if waiting > 0 {
+            println!(
+                "{waiting} session{} waiting on a human decision — resume to answer",
+                if waiting == 1 { " is" } else { "s are" }
             );
         }
     }

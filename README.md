@@ -796,7 +796,12 @@ each credential comes from (never the secret).
   `rate_limit`, `auth`, `context_length`, `network`,
   `provider`, `tool`, `unknown`) — `oah sessions` shows the
   per-type error summary when a session has any, so a run
-  that died on quota never reads as a neutral completion.
+  that died on quota never reads as a neutral completion. A
+  session still waiting on a human decision (a recorded
+  human wait with no resolution) is marked in the list with
+  its pending count and kind — `1 pending (human_wait:bash)`,
+  never the blocked command — until the decision is
+  answered, so a paused run is never buried as merely old.
 - **Traces** — every run exports an
   [OpenAgentEval](https://github.com/Sangeeth-Talluri/open-agent-eval)
   canonical trace. Verified against the real thing:

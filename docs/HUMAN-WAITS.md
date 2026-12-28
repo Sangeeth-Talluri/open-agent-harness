@@ -155,6 +155,14 @@ retries and workarounds; a pause does not.
 
 ## Resuming
 
+A pending wait stays visible until it is answered: `oah
+sessions` marks every session still waiting on a human
+decision with its pending count and kind (e.g. `1 pending
+(human_wait:bash)` — never the blocked command or its
+instructions) and ends the list with how many sessions are
+waiting, so a paused run is never buried in the list as
+merely old or finished.
+
 The wait state lives in the session file, so the existing
 resume paths are the unpause paths:
 
