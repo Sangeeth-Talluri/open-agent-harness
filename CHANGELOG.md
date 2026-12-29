@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.7.34 — 2026-12-29
+
+Pattern matching is boundary code. A glob pattern comes from
+the model, and the matcher behind `glob` and `grep`'s file
+filter was naive recursion: every `*` re-tried every split, so
+`*a*a*a*…b` against a long run of `a`s took time exponential
+in the number of stars, and a long pattern recursed as deep
+as it was long. One crafted pattern could hang a file listing.
+
+- **Bounded glob matching** (`src/tools.rs`): patterns are
+  capped at 1,024 bytes and paths matched against them at
+  4,096 bytes (`MAX_GLOB_PATTERN_BYTES` /
+  `MAX_GLOB_PATH_BYTES`); past either, matching fails closed.
+  The matcher itself is now iterative — each (pattern position,
+  path position) pair decided once, from the end backwards, in
+  a four-row ring — so its work is proportional to
+  pattern × path with no recursion depth to exhaust. What
+  matches is unchanged (`*` inside one segment, `**` across
+  `/`, `**/` collapses, `?` one byte), pinned by an exhaustive
+  small-case equivalence test against the old semantics.
+- **Refused by name, never silently empty**: the `glob` tool
+  and `grep`'s glob filter reject an over-limit pattern before
+  scanning, naming its size and the limit — counts only, the
+  pattern itself is never echoed — instead of reporting a
+  clean "no files matched" / "no matches" for a pattern that
+  was never really tried. Both tool descriptions state the
+  limit.
+- **Write-scope entries bounded the same way**
+  (`src/surgical.rs`): a declared ownership entry past the
+  pattern limit, or a path past the path limit, matches
+  nothing — out of scope, failing closed — instead of making
+  the scope check scan without bound.
+- **Unchanged**: the approval gate, sandbox, and write-scope
+  rules are untouched; this bounds the matcher those checks
+  and tools rely on. Guardrails strengthened, none weakened.
+- 663 tests (1 ignored).
+
 ## 0.7.33 — 2026-12-28
 
 A decision waiting on a human must stay visible. A session

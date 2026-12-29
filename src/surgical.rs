@@ -83,6 +83,17 @@ pub fn owned_match(path: &str, owned: &str) -> bool {
     if owned.is_empty() {
         return false;
     }
+    // Pattern matching is boundary code: an ownership entry past
+    // the glob pattern limit, or a path past the glob path limit,
+    // matches nothing — out of scope, never silently in scope —
+    // so a crafted entry cannot make the write-scope check scan
+    // or allocate without bound. Same limits as the tool glob
+    // matcher (`crate::tools::glob_match`).
+    if owned.len() > crate::tools::MAX_GLOB_PATTERN_BYTES
+        || path.len() > crate::tools::MAX_GLOB_PATH_BYTES
+    {
+        return false;
+    }
     if owned.contains('*') {
         return glob_match(owned, path);
     }
@@ -215,6 +226,18 @@ mod tests {
         assert!(owned_match("docs/guide.md", "docs/*.md"));
         assert!(!owned_match("docs/guide.txt", "docs/*.md"));
         assert!(!owned_match("src/other.rs", "src/verify.rs"));
+    }
+
+    #[test]
+    fn over_limit_ownership_matches_nothing() {
+        // Fail closed: an entry past the pattern limit is out of
+        // scope for everything, even a path it would have matched
+        // unbounded; same for a path past the path limit.
+        let over = format!("src/{}*", "a".repeat(crate::tools::MAX_GLOB_PATTERN_BYTES));
+        assert!(!owned_match("src/anything.rs", &over));
+        let long_path = format!("src/{}.rs", "a".repeat(crate::tools::MAX_GLOB_PATH_BYTES));
+        assert!(!owned_match(&long_path, "src/*.rs"));
+        assert!(owned_match("src/lib.rs", "src/*.rs"));
     }
 
     #[test]

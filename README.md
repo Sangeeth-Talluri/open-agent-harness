@@ -673,6 +673,17 @@ each credential comes from (never the secret).
   in the result — a capped scan says coverage was incomplete
   instead of reporting a clean "no matches" or end of file
   it never reached.
+- **Bounded pattern matching** — glob patterns are
+  model-supplied input at a boundary, so they are treated like
+  one: at most 1,024 bytes (paths matched against them at most
+  4,096), matched iteratively in pattern × path time. A crafted
+  pattern with many stars (`*a*a*a*…b` against a long run of
+  `a`s) cannot hang the harness or exhaust its stack, an
+  over-limit pattern is refused by name with its size — never
+  echoed, never silently matching nothing — and an over-limit
+  write-scope entry matches nothing, failing closed. What
+  matches is unchanged: `*` stays inside one path segment,
+  `**` crosses `/`, and `**/` collapses.
 - **Write-scope enforcement** — declared ownership is now a
   control, not just a report: `oah run --scope 'src/**'`
   (repeatable) or an orchestrate contract's ownership makes the

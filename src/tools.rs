@@ -24,7 +24,13 @@
 //! on stdin, a relative target after a directory change) needs a
 //! fresh approval even under `--approve-all`, and is denied when
 //! nobody can be asked. A deletion naming its exact literal
-//! target keeps the existing behaviour.
+//! target keeps the existing behaviour. Pattern matching is
+//! boundary code too: glob patterns (model-supplied, via `glob`
+//! and `grep`'s file filter) are length-bounded and matched in
+//! time proportional to pattern × path, so a crafted pattern
+//! cannot make the harness spin or recurse without limit, and
+//! an over-limit pattern is refused by name instead of silently
+//! matching nothing.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -2184,7 +2190,7 @@ impl Tool for GrepTool {
                 "properties": {
                     "pattern": {"type": "string"},
                     "path": {"type": "string", "description": "File or directory (default: working directory)"},
-                    "glob": {"type": "string", "description": "Only files whose name matches this glob, e.g. *.rs"},
+                    "glob": {"type": "string", "description": "Only files whose name matches this glob, e.g. *.rs (at most 1024 bytes)"},
                     "max_results": {"type": "integer"}
                 },
                 "required": ["pattern"]
@@ -2203,6 +2209,9 @@ impl Tool for GrepTool {
         };
         let root = resolve(ctx, get_str(input, "path").unwrap_or("."));
         let glob = get_str(input, "glob").unwrap_or("");
+        if let Some(e) = glob_pattern_error("grep", glob) {
+            return ToolOutput::err(e);
+        }
         let max = input
             .get("max_results")
             .and_then(|v| v.as_u64())
@@ -2320,7 +2329,7 @@ impl Tool for GlobTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "glob".to_string(),
-            description: "Find files matching a glob pattern (supports *, ?, **), relative to the working directory.".to_string(),
+            description: "Find files matching a glob pattern (supports *, ?, **; at most 1024 bytes), relative to the working directory.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2337,6 +2346,9 @@ impl Tool for GlobTool {
             Some(p) => p.to_string(),
             None => return ToolOutput::err("glob: missing `pattern`"),
         };
+        if let Some(e) = glob_pattern_error("glob", &pattern) {
+            return ToolOutput::err(e);
+        }
         let root = resolve(ctx, get_str(input, "path").unwrap_or("."));
         let mut files = Vec::new();
         collect_files(&root, &mut files);
@@ -2424,44 +2436,106 @@ pub fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Glob matching with `*`, `?`, and `**` (matches across `/`).
-pub fn glob_match(pattern: &str, path: &str) -> bool {
-    glob_inner(pattern.as_bytes(), path.as_bytes())
+/// Longest glob pattern the tools accept, in bytes. Patterns are
+/// model-supplied input at a boundary (the `glob` tool, `grep`'s
+/// file filter, declared write-scope entries), so their size is
+/// bounded like every other intake: past this, matching refuses
+/// (fails closed) and the tools name the limit instead of
+/// silently matching nothing. Real patterns are tens of bytes;
+/// 1 KiB is generous headroom, not a working constraint.
+pub const MAX_GLOB_PATTERN_BYTES: usize = 1024;
+
+/// Longest path a glob is matched against, in bytes. Paths come
+/// from the filesystem or git, but the bound keeps the matcher's
+/// work proportional to a known ceiling whatever it is handed;
+/// past it, matching fails closed.
+pub const MAX_GLOB_PATH_BYTES: usize = 4096;
+
+/// The refusal for an over-limit glob pattern, naming the tool,
+/// the size, and the limit — counts only, never the pattern
+/// itself. `None` when the pattern is within bounds.
+fn glob_pattern_error(tool: &str, pattern: &str) -> Option<String> {
+    (pattern.len() > MAX_GLOB_PATTERN_BYTES).then(|| {
+        format!(
+            "{tool}: glob pattern is {} bytes, over the {MAX_GLOB_PATTERN_BYTES}-byte limit; shorten the pattern",
+            pattern.len()
+        )
+    })
 }
 
-fn glob_inner(p: &[u8], s: &[u8]) -> bool {
-    if p.is_empty() {
-        return s.is_empty();
-    }
-    if p[0] == b'*' {
-        if p.len() >= 2 && p[1] == b'*' {
-            // `**` matches any run including '/'; also collapses `**/`.
-            let rest = if p.len() >= 3 && p[2] == b'/' { &p[3..] } else { &p[2..] };
-            for i in 0..=s.len() {
-                if glob_inner(rest, &s[i..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        // `*` matches any run except '/'.
-        for i in 0..=s.len() {
-            if i > 0 && s[i - 1] == b'/' {
-                break;
-            }
-            if glob_inner(&p[1..], &s[i..]) {
-                return true;
-            }
-        }
+/// Glob matching with `*`, `?`, and `**` (matches across `/`;
+/// `**/` also collapses, so `**/x` matches `x`).
+///
+/// Matching is boundary code, so it is bounded three ways: the
+/// pattern and path lengths are capped ([`MAX_GLOB_PATTERN_BYTES`],
+/// [`MAX_GLOB_PATH_BYTES`]; over either, the answer is `false`),
+/// the algorithm is iterative (no recursion depth for a long
+/// pattern to exhaust), and its work is proportional to
+/// pattern × path. The naive recursive matcher this replaced
+/// re-tried every split at every `*`, so a pattern like
+/// `*a*a*a*…b` against a long run of `a`s took time exponential
+/// in the number of stars — a model-supplied pattern could hang
+/// the harness on a file listing. Here each (pattern position,
+/// path position) pair is decided once, from the end backwards:
+/// a row per pattern position, kept in a four-row ring because a
+/// row only ever reads the next three (`*` reads one ahead, `**`
+/// two, `**/` three), and a star's "any split works" question is
+/// answered with prefix counts over the row it reads instead of
+/// a scan per split.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let p = pattern.as_bytes();
+    let s = path.as_bytes();
+    if p.len() > MAX_GLOB_PATTERN_BYTES || s.len() > MAX_GLOB_PATH_BYTES {
         return false;
     }
-    if s.is_empty() {
-        return false;
+    let width = s.len() + 1;
+    // slash_limit[si]: the furthest a single `*` starting at si
+    // may reach — the first `/` at or after si, or the end.
+    let mut slash_limit = vec![s.len(); width];
+    for si in (0..s.len()).rev() {
+        slash_limit[si] = if s[si] == b'/' { si } else { slash_limit[si + 1] };
     }
-    if p[0] == b'?' || p[0] == s[0] {
-        return glob_inner(&p[1..], &s[1..]);
+    // rows[pi % 4][si]: does p[pi..] match s[si..]? The base row
+    // (empty pattern) matches only the empty path.
+    let mut rows = vec![vec![false; width]; 4];
+    rows[p.len() % 4][s.len()] = true;
+    for pi in (0..p.len()).rev() {
+        let mut row = vec![false; width];
+        if p[pi] == b'*' {
+            let (rest, slash_bounded) = if pi + 1 < p.len() && p[pi + 1] == b'*' {
+                // `**` matches any run including '/'; `**/`
+                // collapses, skipping the slash as well.
+                let rest = if pi + 2 < p.len() && p[pi + 2] == b'/' {
+                    pi + 3
+                } else {
+                    pi + 2
+                };
+                (rest, false)
+            } else {
+                // `*` matches any run except '/'.
+                (pi + 1, true)
+            };
+            // Prefix counts over the row this star reads, so
+            // "does the rest match at any split in range" is a
+            // subtraction, not a rescan.
+            let target = &rows[rest % 4];
+            let mut prefix = vec![0usize; width + 1];
+            for i in 0..width {
+                prefix[i + 1] = prefix[i] + usize::from(target[i]);
+            }
+            for si in 0..width {
+                let end = if slash_bounded { slash_limit[si] } else { s.len() };
+                row[si] = prefix[end + 1] > prefix[si];
+            }
+        } else {
+            let next = &rows[(pi + 1) % 4];
+            for si in 0..s.len() {
+                row[si] = (p[pi] == b'?' || p[pi] == s[si]) && next[si + 1];
+            }
+        }
+        rows[pi % 4] = row;
     }
-    false
+    rows[0][0]
 }
 
 /// Cap a tool result to the configured character budget, marking the
@@ -2781,6 +2855,104 @@ mod tests {
         assert!(glob_match("src/**/*.rs", "src/a/b.rs"));
         assert!(glob_match("**/*.md", "docs/x/y.md"));
         assert!(glob_match("src/*.rs", "src/lib.rs"));
+        // `**/` collapses: it also matches with no directory.
+        assert!(glob_match("**/*.md", "x.md"));
+        assert!(glob_match("src/**/*.rs", "src/lib.rs"));
+        assert!(glob_match("", ""));
+        assert!(!glob_match("", "a"));
+        assert!(glob_match("?", "a"));
+        assert!(glob_match("?", "/"));
+        assert!(glob_match("**", "a/b/c"));
+        assert!(glob_match("*", ""));
+        assert!(!glob_match("*", "a/b"));
+    }
+
+    /// The bounded matcher must agree with the naive recursive
+    /// semantics it replaced on every small pattern/path pair —
+    /// the speedup must not change what matches.
+    #[test]
+    fn glob_matching_agrees_with_naive_semantics() {
+        fn naive(p: &[u8], s: &[u8]) -> bool {
+            if p.is_empty() {
+                return s.is_empty();
+            }
+            if p[0] == b'*' {
+                if p.len() >= 2 && p[1] == b'*' {
+                    let rest = if p.len() >= 3 && p[2] == b'/' { &p[3..] } else { &p[2..] };
+                    return (0..=s.len()).any(|i| naive(rest, &s[i..]));
+                }
+                for i in 0..=s.len() {
+                    if i > 0 && s[i - 1] == b'/' {
+                        break;
+                    }
+                    if naive(&p[1..], &s[i..]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            !s.is_empty() && (p[0] == b'?' || p[0] == s[0]) && naive(&p[1..], &s[1..])
+        }
+        fn all(alphabet: &[u8], max_len: usize) -> Vec<Vec<u8>> {
+            let mut out = vec![Vec::new()];
+            let mut frontier = vec![Vec::new()];
+            for _ in 0..max_len {
+                let mut next = Vec::new();
+                for base in &frontier {
+                    for &c in alphabet {
+                        let mut v = base.clone();
+                        v.push(c);
+                        next.push(v);
+                    }
+                }
+                out.extend(next.iter().cloned());
+                frontier = next;
+            }
+            out
+        }
+        let patterns = all(b"ab/*?", 4);
+        let paths = all(b"ab/", 4);
+        for p in &patterns {
+            for s in &paths {
+                let (p, s) = (std::str::from_utf8(p).unwrap(), std::str::from_utf8(s).unwrap());
+                assert_eq!(glob_match(p, s), naive(p.as_bytes(), s.as_bytes()), "{p:?} vs {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn glob_matching_is_bounded_and_fails_closed() {
+        // The exponential shape for a naive matcher: many stars,
+        // a long run that almost matches, a final miss. This
+        // returns at once; the old recursion would not finish.
+        let pattern = format!("{}b", "*a".repeat(24));
+        assert!(!glob_match(&pattern, &"a".repeat(200)));
+        assert!(glob_match(&"*a".repeat(24), &"a".repeat(200)));
+        let pattern = format!("{}b", "**/a".repeat(16));
+        assert!(!glob_match(&pattern, &"a/".repeat(100)));
+        // Over-limit inputs fail closed, even when they would
+        // otherwise match; at-limit inputs still match.
+        let over = "*".repeat(MAX_GLOB_PATTERN_BYTES + 1);
+        assert!(!glob_match(&over, ""));
+        assert!(!glob_match("**", &"a".repeat(MAX_GLOB_PATH_BYTES + 1)));
+        let at_limit = format!("*{}", "a".repeat(MAX_GLOB_PATTERN_BYTES - 1));
+        assert!(glob_match(&at_limit, &"a".repeat(MAX_GLOB_PATTERN_BYTES - 1)));
+    }
+
+    #[tokio::test]
+    async fn glob_tools_refuse_over_limit_patterns_by_name() {
+        let ctx = ToolContext::default();
+        let over = "*".repeat(MAX_GLOB_PATTERN_BYTES + 1);
+        let out = GlobTool.run(&ctx, &json!({"pattern": over})).await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("over the 1024-byte limit"), "{}", out.content);
+        // Counts only: the pattern itself is never echoed back.
+        assert!(!out.content.contains("***"), "{}", out.content);
+        let out = GrepTool
+            .run(&ctx, &json!({"pattern": "x", "glob": "*".repeat(MAX_GLOB_PATTERN_BYTES + 1)}))
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("over the 1024-byte limit"), "{}", out.content);
     }
 
     #[test]
