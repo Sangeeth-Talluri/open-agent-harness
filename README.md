@@ -594,6 +594,11 @@ each credential comes from (never the secret).
   with unknowns named as unknown. Nothing is cached, so a retry of
   the identical call asks again; an action whose scope cannot be
   established (e.g. an empty subject) is denied without asking.
+  A denial records why: declined at the prompt, approval input
+  closed (EOF) or errored before a decision, no approval channel
+  in a non-interactive run, or standing approval not covering the
+  request — a broken or absent approval channel always denies,
+  never approves, and is never recorded as a human saying no.
   Pattern matching normalizes separators, so a gated command
   re-issued as data through a wrapper tool is still caught — a fix
   made after live testing proved the wrapped form could evade the

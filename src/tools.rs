@@ -93,11 +93,62 @@ impl Default for ToolContext {
     }
 }
 
+/// Why an approval was denied. A denial is never just "no":
+/// a human declining at the prompt, the approval input closing
+/// or erroring before any decision, and there being no approval
+/// channel at all are different facts, and the recorded denial
+/// names which one happened — an audit that cannot tell "the
+/// human said no" from "nobody was ever asked" cannot be
+/// trusted. Every variant denies; there is no path where a
+/// broken or absent approval channel becomes an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialReason {
+    /// A human was asked and did not approve (any answer other
+    /// than an explicit yes, including a bare Enter).
+    Declined,
+    /// The approval input closed (EOF) before a decision was
+    /// given — the channel went away, so the answer is no.
+    InputClosed,
+    /// Reading the approval input failed before a decision was
+    /// given — a broken channel denies, never approves.
+    InputError,
+    /// No approval channel exists for this run (the
+    /// non-interactive default): nobody could be asked.
+    NoApprovalChannel,
+    /// Standing approval (`--approve-all`) was the only channel
+    /// and it does not cover this request.
+    StandingApprovalNotCovered,
+}
+
+impl DenialReason {
+    /// The recorded wording for this reason, used verbatim in
+    /// every denial result so the trace and the model see the
+    /// same fact.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            DenialReason::Declined => "declined at the approval prompt",
+            DenialReason::InputClosed => {
+                "approval input closed (EOF) before a decision was given"
+            }
+            DenialReason::InputError => {
+                "approval input errored before a decision was given"
+            }
+            DenialReason::NoApprovalChannel => {
+                "no approval channel is available in this run (non-interactive)"
+            }
+            DenialReason::StandingApprovalNotCovered => {
+                "standing approval (--approve-all) does not cover this request"
+            }
+        }
+    }
+}
+
 /// Decision from the approval gate for a human-only action.
+/// A denial always carries its [`DenialReason`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approval {
     Allow,
-    Deny,
+    Deny(DenialReason),
 }
 
 /// The declared write scope as an approval request can honestly
@@ -239,7 +290,7 @@ pub trait ApprovalGate: Send + Sync {
 pub struct DenyGate;
 impl ApprovalGate for DenyGate {
     fn approve(&self, _request: &ApprovalRequest) -> Approval {
-        Approval::Deny
+        Approval::Deny(DenialReason::NoApprovalChannel)
     }
 }
 
@@ -258,7 +309,7 @@ impl ApprovalGate for AllowGate {
         if request.standing_approval_allowed {
             Approval::Allow
         } else {
-            Approval::Deny
+            Approval::Deny(DenialReason::StandingApprovalNotCovered)
         }
     }
 }
@@ -2736,11 +2787,12 @@ impl ToolRegistry {
             }
             // Consulted fresh for this attempt; no approval is
             // cached, so an identical retry asks again.
-            if self.gate.approve(&request) == Approval::Deny {
+            if let Approval::Deny(reason) = self.gate.approve(&request) {
                 return ToolOutput::err(format!(
-                    "outside-workspace read blocked: '{}' is outside the working directory '{}'. Reading outside the workspace needs a fresh human approval for this one attempt — standing approval (--approve-all) does not cover it, and non-interactive runs deny by default. It was not executed; work inside the workspace, or have the human approve this exact read.",
+                    "outside-workspace read blocked: '{}' is outside the working directory '{}'. Reading outside the workspace needs a fresh human approval for this one attempt — standing approval (--approve-all) does not cover it, and non-interactive runs deny by default. Approval denied: {}. It was not executed; work inside the workspace, or have the human approve this exact read.",
                     target.display(),
-                    ctx.cwd.display()
+                    ctx.cwd.display(),
+                    reason.describe()
                 ));
             }
         } else if let Some(reason) = nonliteral_deletion_reason(name, input) {
@@ -2770,9 +2822,10 @@ impl ToolRegistry {
             }
             // Consulted fresh for this attempt; no approval is
             // cached, so an identical retry asks again.
-            if self.gate.approve(&request) == Approval::Deny {
+            if let Approval::Deny(denial) = self.gate.approve(&request) {
                 return ToolOutput::err(format!(
-                    "non-literal deletion blocked: '{subject}' deletes a target that is not literally visible ({reason}). This needs a fresh human approval for this one attempt — standing approval (--approve-all) does not cover it, and non-interactive runs deny by default. It was not executed; name the exact target(s) literally, or have the human approve this exact command."
+                    "non-literal deletion blocked: '{subject}' deletes a target that is not literally visible ({reason}). This needs a fresh human approval for this one attempt — standing approval (--approve-all) does not cover it, and non-interactive runs deny by default. Approval denied: {}. It was not executed; name the exact target(s) literally, or have the human approve this exact command.",
+                    denial.describe()
                 ));
             }
         } else if let Some(pat) = self.human_only_match(name, input) {
@@ -2788,9 +2841,10 @@ impl ToolRegistry {
             // cached, so an identical retry asks again.
             match self.gate.approve(&request) {
                 Approval::Allow => {}
-                Approval::Deny => {
+                Approval::Deny(reason) => {
                     return ToolOutput::err(format!(
-                        "human-only action blocked: '{subject}' matches human-only pattern '{pat}'. This action needs a human; it was not executed."
+                        "human-only action blocked: '{subject}' matches human-only pattern '{pat}'. This action needs a human; approval denied: {}. It was not executed.",
+                        reason.describe()
                     ));
                 }
             }
@@ -3294,6 +3348,77 @@ mod tests {
             assert!(shown.contains("write scope: declared [src/**]"), "{shown}");
             assert!(shown.contains("this one attempt only"), "{shown}");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A denial records *why*: a run with no approval channel,
+    /// standing approval that does not cover the request, and a
+    /// closed approval input are different facts in the blocked
+    /// result — never one generic "no", and never an approval.
+    #[tokio::test]
+    async fn denial_records_its_reason() {
+        let dir = std::env::temp_dir().join(format!("oah-deny-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+        // No channel (non-interactive default): human-only call
+        // denied, reason recorded, command not run.
+        let reg = ToolRegistry::new(Arc::new(DenyGate));
+        let out = reg
+            .execute(&ctx, "bash", &json!({"command": "echo git push"}))
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains(
+                "approval denied: no approval channel is available in this run (non-interactive)"
+            ),
+            "{}",
+            out.content
+        );
+        // Standing approval only: an outside-workspace read is
+        // denied as not covered, not as a human decline.
+        let outside = dir.join("..").join("oah-deny-outside.txt");
+        let reg = ToolRegistry::new(Arc::new(AllowGate));
+        let out = reg
+            .execute(
+                &ctx,
+                "read",
+                &json!({"path": outside.to_string_lossy()}),
+            )
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains(
+                "Approval denied: standing approval (--approve-all) does not cover this request"
+            ),
+            "{}",
+            out.content
+        );
+        // A gate whose channel closed mid-decision: the denial
+        // says the input closed, so nobody reads it later as a
+        // human refusing.
+        struct ClosedGate;
+        impl ApprovalGate for ClosedGate {
+            fn approve(&self, _request: &ApprovalRequest) -> Approval {
+                Approval::Deny(DenialReason::InputClosed)
+            }
+        }
+        let reg = ToolRegistry::new(Arc::new(ClosedGate));
+        let out = reg
+            .execute(&ctx, "bash", &json!({"command": "echo git push"}))
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains(
+                "approval denied: approval input closed (EOF) before a decision was given"
+            ),
+            "{}",
+            out.content
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -20,7 +20,12 @@ change itself. When in doubt, the item stays.
    may never do alone — pushes, publishes, credential and
    sign-in steps, and the other configured patterns — are denied
    in the tool layer, before execution, and the denial is
-   recorded. Approval is one attempt with its exact scope shown
+   recorded with its reason: declined at the prompt, approval
+   input closed or errored before a decision, no approval
+   channel in the run, or standing approval not covering the
+   request. A closed, errored, or absent approval channel
+   always denies — it never becomes an approval, and it is
+   never recorded as a human decline. Approval is one attempt with its exact scope shown
    (tool, action, matched pattern, working directory, sandbox,
    write scope; unknowns named as unknown) and is never cached —
    a retry asks again. The only standing approval is the user's

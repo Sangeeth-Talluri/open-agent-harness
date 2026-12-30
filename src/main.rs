@@ -37,7 +37,8 @@ use open_agent_harness::skills::{SkillCatalog, SkillTool};
 use open_agent_harness::spec;
 use open_agent_harness::tools::{
     mcp::{McpClient, McpServerConfig},
-    AllowGate, Approval, ApprovalGate, ApprovalRequest, DenyGate, StandingGate,
+    AllowGate, Approval, ApprovalGate, ApprovalRequest, DenialReason, DenyGate,
+    StandingGate,
     ToolRegistry,
 };
 use open_agent_harness::types::{Message, Usage};
@@ -921,39 +922,57 @@ impl ApprovalGate for PromptGate {
             // keypress landed and what it decided.
             match decision {
                 Approval::Allow => eprintln!("\n[oah] approved — running it once"),
-                Approval::Deny => eprintln!("\n[oah] denied"),
+                Approval::Deny(reason) => {
+                    eprintln!("\n[oah] denied — {}", reason.describe())
+                }
             }
             return decision;
         }
         let mut line = String::new();
         let stdin = std::io::stdin();
         let mut lock = stdin.lock();
-        match lock.read_line(&mut line) {
-            Ok(_) => {
-                let a = line.trim().to_ascii_lowercase();
-                if a == "y" || a == "yes" {
-                    Approval::Allow
-                } else {
-                    Approval::Deny
-                }
+        approval_from_line_read(lock.read_line(&mut line), &line)
+    }
+}
+
+/// The gate's line-input contract as a pure mapping: only an
+/// explicit y/yes allows. Any other line — including a bare
+/// Enter — is a decline. Input that closes (EOF, zero bytes
+/// read) or errors before a line arrives also denies, but is
+/// recorded as what it is — a channel that went away, not a
+/// human who said no. A broken approval channel never becomes
+/// an approval.
+fn approval_from_line_read(read: std::io::Result<usize>, line: &str) -> Approval {
+    match read {
+        Ok(0) => Approval::Deny(DenialReason::InputClosed),
+        Ok(_) => {
+            let a = line.trim().to_ascii_lowercase();
+            if a == "y" || a == "yes" {
+                Approval::Allow
+            } else {
+                Approval::Deny(DenialReason::Declined)
             }
-            Err(_) => Approval::Deny,
         }
+        Err(_) => Approval::Deny(DenialReason::InputError),
     }
 }
 
 /// The gate's keypress contract as a pure mapping (unix raw
 /// mode): only an explicit y/Y allows. Every other character
 /// key denies — n, Enter, Ctrl+C (byte 0x03 with ISIG off),
-/// any stray key — and so do a bare Esc and the end of input.
-/// Escape *sequences* (arrow keys, function keys) are not
-/// decisions: the gate keeps waiting.
+/// any stray key — and so does a bare Esc; those are declines.
+/// The end of input denies too, recorded as a closed channel,
+/// not a decline. Escape *sequences* (arrow keys, function
+/// keys) are not decisions: the gate keeps waiting.
 #[cfg(unix)]
 fn gate_key_decision(key: ui::PromptKey) -> Option<Approval> {
     use ui::PromptKey;
     match key {
         PromptKey::Char(b'y') | PromptKey::Char(b'Y') => Some(Approval::Allow),
-        PromptKey::Char(_) | PromptKey::Esc | PromptKey::Eof => Some(Approval::Deny),
+        PromptKey::Char(_) | PromptKey::Esc => {
+            Some(Approval::Deny(DenialReason::Declined))
+        }
+        PromptKey::Eof => Some(Approval::Deny(DenialReason::InputClosed)),
         PromptKey::Sequence => None,
     }
 }
@@ -11461,14 +11480,50 @@ mod tests {
         for b in [b'n', b'N', b'\r', b'\n', 0x03, 0x04, b'x', b' '] {
             assert_eq!(
                 gate_key_decision(PromptKey::Char(b)),
-                Some(Approval::Deny),
-                "byte {b:#04x} must deny"
+                Some(Approval::Deny(DenialReason::Declined)),
+                "byte {b:#04x} must deny as a decline"
             );
         }
-        assert_eq!(gate_key_decision(PromptKey::Esc), Some(Approval::Deny));
-        assert_eq!(gate_key_decision(PromptKey::Eof), Some(Approval::Deny));
+        assert_eq!(
+            gate_key_decision(PromptKey::Esc),
+            Some(Approval::Deny(DenialReason::Declined))
+        );
+        // End of input denies as a closed channel, never as a
+        // human decline — and never as an approval.
+        assert_eq!(
+            gate_key_decision(PromptKey::Eof),
+            Some(Approval::Deny(DenialReason::InputClosed))
+        );
         // Arrow keys and friends are sequences, not decisions.
         assert_eq!(gate_key_decision(PromptKey::Sequence), None);
+    }
+
+    #[test]
+    fn approval_line_read_fails_closed_with_its_reason() {
+        // Only an explicit yes allows.
+        assert_eq!(approval_from_line_read(Ok(2), "y\n"), Approval::Allow);
+        assert_eq!(approval_from_line_read(Ok(4), "Yes\n"), Approval::Allow);
+        // Any other line, bare Enter included, is a decline.
+        for line in ["n\n", "\n", "maybe\n"] {
+            assert_eq!(
+                approval_from_line_read(Ok(line.len()), line),
+                Approval::Deny(DenialReason::Declined),
+                "{line:?} must deny as a decline"
+            );
+        }
+        // Closed input (EOF) and a read error deny too, each
+        // recorded as the channel failure it is.
+        assert_eq!(
+            approval_from_line_read(Ok(0), ""),
+            Approval::Deny(DenialReason::InputClosed)
+        );
+        assert_eq!(
+            approval_from_line_read(
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed")),
+                ""
+            ),
+            Approval::Deny(DenialReason::InputError)
+        );
     }
 
     #[test]

@@ -3203,8 +3203,9 @@ impl Agent {
                 // is cached, so an identical retry asks again.
                 return match self.tools.gate.approve(&request) {
                     Approval::Allow => None,
-                    Approval::Deny => Some(format!(
-                        "human-only action blocked: '{subject}' matches human-only pattern '{pat}'. This action needs a human; it was not executed."
+                    Approval::Deny(reason) => Some(format!(
+                        "human-only action blocked: '{subject}' matches human-only pattern '{pat}'. This action needs a human; approval denied: {}. It was not executed.",
+                        reason.describe()
                     )),
                 };
             }

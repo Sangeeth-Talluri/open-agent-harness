@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.7.35 — 2026-12-30
+
+Approval channels fail closed, and a denial says why. The
+gate already denied when its input closed or errored, but the
+recorded denial was one generic "no" — an audit could not tell
+"the human declined" from "the channel went away" or "nobody
+could be asked at all".
+
+- **Denials carry their reason** (`src/tools.rs`):
+  `Approval::Deny` now carries a `DenialReason` — declined at
+  the prompt, approval input closed (EOF) before a decision,
+  approval input errored before a decision, no approval
+  channel in a non-interactive run, or standing approval
+  (`--approve-all`) not covering the request. Every blocked
+  result records it verbatim ("approval denied: …"): the
+  human-only gate, the outside-workspace read boundary, the
+  non-literal deletion boundary, and the loop-tool gate in
+  `src/agent.rs` all thread the same reason through.
+- **Prompt input mapped honestly** (`src/main.rs`): the line
+  prompt's contract is now a pure, tested mapping — only an
+  explicit y/yes allows, any other line (bare Enter included)
+  is a decline, EOF is a closed channel, and a read error is
+  an errored channel. The raw-mode keypress path likewise
+  records end-of-input as a closed channel instead of a
+  decline. The terminal confirmation prints the reason too.
+- **Unchanged**: who is asked, what standing approval covers,
+  and the one-attempt rule are untouched; no approval path
+  widened. Guardrails strengthened, none weakened
+  (`docs/GUARDRAILS.md` item 1 now names the recorded reason).
+- 665 tests (1 ignored).
+
 ## 0.7.34 — 2026-12-29
 
 Pattern matching is boundary code. A glob pattern comes from
