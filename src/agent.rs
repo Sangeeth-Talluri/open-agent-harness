@@ -1090,6 +1090,20 @@ impl Agent {
                 "spec gate: this run requires a spec (require_spec is set) but none was provided. Write the spec first — what the change does, how you will know it works, what it must not break — then run again."
             ));
         }
+        // Hook advisory accounting is per top-level run: reset it
+        // here so each distinct hook warning shows once in this
+        // run. Subagents and team members share the runner (and
+        // this accounting) instead of resetting it mid-run, so
+        // their repeats land in the top-level run's summary.
+        // Repeats that fired after the previous run's summary —
+        // a team member still running, a post-run event — come
+        // back as carried lines and join this run's warnings
+        // below, never silently dropped.
+        let carried_hook_summaries = if self.depth == 0 {
+            self.hooks.begin_run()
+        } else {
+            Vec::new()
+        };
         let mut messages = initial_messages;
         let task_text = messages
             .iter()
@@ -1193,7 +1207,7 @@ impl Agent {
         // must not convert a finished final step into a budget stop.
         query_budget.max_steps = None;
         let mut subagents_spawned = 0usize;
-        let mut warnings = Vec::new();
+        let mut warnings = carried_hook_summaries;
         if self.config.cost_budget_usd.is_some() {
             warnings.push(
                 "a cost budget is set; it can only be enforced for models with known prices"
@@ -2396,6 +2410,15 @@ impl Agent {
             active_provider.id(),
             &active_model,
         );
+        // Repeated identical hook advisories were shown once and
+        // counted after that; surface the counts with the run's
+        // final warnings so no repeat is silently dropped. Only
+        // the top-level run summarizes: a subagent's or team
+        // member's warnings are not the record anyone reads, and
+        // their firings share this runner's accounting.
+        if self.depth == 0 {
+            warnings.extend(self.hooks.take_repeated_warning_summaries());
+        }
         let cost_unknown = total_cost.is_none();
         let trace = builder.finish(
             stop.trace_status(),
@@ -4792,6 +4815,71 @@ mod tests {
             2,
             "both hook failures surface as warnings: {:?}",
             out.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_hook_advisory_shown_once_with_its_count() {
+        // The same failing pre_tool hook fires on every tool
+        // call: the run's warnings carry it once, plus one
+        // summary line naming the total — never three copies,
+        // never a silent drop. Every firing still lands in the
+        // trace.
+        let step = |arg: &str| ScriptStep {
+            text: Some("working".into()),
+            tool_calls: vec![ScriptToolCall {
+                name: "bash".into(),
+                input: json!({"argv": ["echo", arg]}),
+            }],
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd: Some(0.001),
+        };
+        let mut agent = agent_with(
+            vec![
+                step("one"),
+                step("two"),
+                step("three"),
+                ScriptStep {
+                    text: Some("done".into()),
+                    tool_calls: vec![],
+                    input_tokens: 20,
+                    output_tokens: 5,
+                    cost_usd: Some(0.001),
+                },
+            ],
+            AgentConfig::default(),
+        );
+        agent.hooks = hook_runner(vec![("pre_tool", "exit 1")]);
+        let out = agent
+            .run("ev-4", vec![Message::user_text("x")], None, &mut NullEvents)
+            .await
+            .unwrap();
+        assert_eq!(out.stop, AgentStop::Completed);
+        let hook_warnings: Vec<&String> = out
+            .warnings
+            .iter()
+            .filter(|w| w.contains("hook for pre_tool"))
+            .collect();
+        assert_eq!(
+            hook_warnings.len(),
+            2,
+            "one warning plus its repeat summary: {:?}",
+            out.warnings
+        );
+        assert_eq!(
+            hook_warnings[0], "hook for pre_tool ('exit 1') exited 1",
+            "the first warning is unchanged"
+        );
+        assert!(
+            hook_warnings[1].contains("repeated 3 times"),
+            "the summary names the total: {:?}",
+            out.warnings
+        );
+        assert_eq!(
+            out.trace.spans.iter().filter(|s| s.name == "pre_tool").count(),
+            3,
+            "every firing is still traced"
         );
     }
 

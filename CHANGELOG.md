@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.7.36 — 2026-12-31
+
+A broken hook fails the same way on every event, and the
+run's warnings used to say so every time — the same advisory
+printed once per tool call, burying the warnings that were
+new. Identical hook advisories now show once per run, with
+the repeats counted and reported, never silently dropped.
+
+- **Advisories deduped by exact text, counted**
+  (`src/hooks.rs`): `HookRunner` keeps interior tallies keyed
+  by the warning text (it is shared through an `Arc` by a
+  run's subagents and team members, so the count covers the
+  whole run). The first occurrence surfaces exactly as
+  before; repeats are suppressed from `HookOutcome.warnings`
+  and tallied in first-seen order.
+- **The count is surfaced before the run finishes**
+  (`src/agent.rs`, `src/main.rs`): a top-level run resets the
+  tallies at its start and appends one summary line per
+  repeated advisory to its final warnings ("hook advisory
+  repeated N times in total: …"). Taking a summary advances
+  a reported watermark, so repeats arriving after it — a
+  post-run `eval_finished` hook, a team member still
+  running — are reported by the next summary or carried
+  into the next run's warnings instead of being dropped or
+  printed twice.
+- **Unchanged**: deny behavior (a `pre_tool` exit-2 denial is
+  a decision, never deduped), trace spans and captured hook
+  output for every firing, and the first warning's text.
+  Guardrails untouched.
+- 671 tests (1 ignored).
+
 ## 0.7.35 — 2026-12-30
 
 Approval channels fail closed, and a denial says why. The

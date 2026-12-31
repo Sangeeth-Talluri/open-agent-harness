@@ -3374,6 +3374,12 @@ async fn cmd_run(mut args: RunArgs, interactive: bool) -> Result<i32> {
         for w in &eval_event.warnings {
             eprintln!("[oah] warning: {w}");
         }
+        // A repeat of an advisory already shown in the run is
+        // counted, not re-printed; surface counts that arrived
+        // after the run's own summary instead of dropping them.
+        for w in setup.hooks.take_repeated_warning_summaries() {
+            eprintln!("[oah] warning: {w}");
+        }
         let mut event_span = Span::new("other", "eval_finished");
         event_span.inputs = eval_payload;
         if !eval_event.outputs.is_empty() {

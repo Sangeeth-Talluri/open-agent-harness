@@ -542,7 +542,10 @@ each credential comes from (never the secret).
   can act on the model and its context, not just the tool. A
   failing or slow hook warns and never crashes the run — except
   a `pre_tool` hook exiting with code 2, which denies that tool
-  call (the model sees the denial, the run continues). Hooks can
+  call (the model sees the denial, the run continues). An
+  identical hook warning is shown once per run; repeats are
+  counted and the count is reported with the run's warnings,
+  never silently dropped. Hooks can
   only deny, never approve: they exist only in your own config,
   never in a skill or agent definition the model can write.
 - **Auto-evals** — `oah run --eval` grades the run's own trace with
