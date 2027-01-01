@@ -625,6 +625,19 @@ each credential comes from (never the secret).
   seeing what would actually be deleted. A deletion naming its
   exact literal target (`rm -rf build`) keeps its existing
   behaviour.
+  Agent instruction files are a boundary of the same kind:
+  writing or editing `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or
+  `.cursorrules` — at any depth, so `pkg/CLAUDE.md` and
+  `.claude/CLAUDE.md` count, and through a symlink that
+  resolves to one — changes the rules future agents in that
+  tree work under, so it needs a fresh one-attempt approval
+  even under `--approve-all`, and is denied when nobody can
+  be asked. Shell commands that clearly write to one (an
+  output redirection onto it, `tee` naming it, `sed -i`
+  editing it, a `cp`/`mv` destination) are the same boundary.
+  Reading one is unchanged: `cat`/`grep` of `CLAUDE.md`,
+  copying away from it, and ordinary file writes never
+  prompt.
 - **Prompt caching** — on the Anthropic API the harness now
   *requests* the caching it already measured: `cache_control`
   breakpoints on the system prompt, the tool schemas, and a

@@ -42,7 +42,16 @@ change itself. When in doubt, the item stays.
    directory change): fresh one-attempt approval, denied
    non-interactively, never covered by standing approval —
    while a deletion naming its exact literal target keeps
-   the human-only list's existing behaviour.
+   the human-only list's existing behaviour. The same holds
+   for writing or editing an agent instruction file
+   (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules` at
+   any depth, including through a symlink, and shell commands
+   that clearly write to one — output redirection, `tee`,
+   `sed -i`, a `cp`/`mv` destination): it changes the rules
+   future agents work under, so it always needs a fresh
+   one-attempt approval, denied non-interactively, never
+   covered by standing approval — while reading one and
+   ordinary file writes keep their existing behaviour.
    Interactive-auth blocks pause for a human (`docs/HUMAN-WAITS.md`); the harness never runs a sign-in
    itself and never touches credential material.
    *Where:* the tool registry's gate (`src/tools.rs` and the

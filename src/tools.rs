@@ -24,7 +24,15 @@
 //! on stdin, a relative target after a directory change) needs a
 //! fresh approval even under `--approve-all`, and is denied when
 //! nobody can be asked. A deletion naming its exact literal
-//! target keeps the existing behaviour. Pattern matching is
+//! target keeps the existing behaviour. Agent instruction files
+//! (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`, at any
+//! depth) are a boundary of the same kind: writing or editing
+//! one changes the rules future agents in that tree work under,
+//! so it needs a fresh one-attempt approval and standing
+//! approval never covers it — including shell commands that
+//! clearly write to one (output redirection, `tee`, `sed -i`,
+//! a `cp`/`mv` destination). Reading one is unchanged. Pattern
+//! matching is
 //! boundary code too: glob patterns (model-supplied, via `glob`
 //! and `grep`'s file filter) are length-bounded and matched in
 //! time proportional to pattern × path, so a crafted pattern
@@ -200,7 +208,8 @@ impl ApprovalWriteScope {
 /// covers only requests that allow it: a request with
 /// `standing_approval_allowed: false` (a read outside the
 /// workspace, a deletion whose target is not literally
-/// visible) always needs a fresh decision for that attempt.
+/// visible, a write to an agent instruction file) always
+/// needs a fresh decision for that attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
     /// The tool making the call (e.g. `bash`, `write`, `team`).
@@ -224,8 +233,9 @@ pub struct ApprovalRequest {
     /// this request without asking. `true` for ordinary
     /// human-only actions. `false` marks a boundary the user
     /// never pre-approved in bulk — a `read`/`grep` target
-    /// outside the working directory, or a shell deletion
-    /// whose target is not literally visible — so [`AllowGate`]
+    /// outside the working directory, a shell deletion whose
+    /// target is not literally visible, or a write to an agent
+    /// instruction file — so [`AllowGate`]
     /// denies it and [`StandingGate`] delegates it to a fresh
     /// per-attempt decision instead of allowing it silently.
     pub standing_approval_allowed: bool,
@@ -299,10 +309,12 @@ impl ApprovalGate for DenyGate {
 /// `--approve-all` opt-in; the default paths ask per attempt
 /// or deny. A request that forbids standing approval (a read
 /// outside the workspace, a deletion whose target is not
-/// literally visible) is denied here, never silently covered:
-/// `--approve-all` was given for the human-only list, not as
-/// a blanket licence to read anywhere on disk or to delete
-/// whatever a glob, variable, or search happens to select.
+/// literally visible, a write to an agent instruction file)
+/// is denied here, never silently covered: `--approve-all`
+/// was given for the human-only list, not as a blanket
+/// licence to read anywhere on disk, to delete whatever a
+/// glob, variable, or search happens to select, or to change
+/// the rules future agents work under.
 pub struct AllowGate;
 impl ApprovalGate for AllowGate {
     fn approve(&self, request: &ApprovalRequest) -> Approval {
@@ -319,8 +331,9 @@ impl ApprovalGate for AllowGate {
 /// requests it may not cover are delegated to the wrapped
 /// gate for a one-attempt decision. This is `--approve-all`
 /// in an interactive front end — the human-only list runs
-/// unasked, but an outside-workspace read and a deletion with
-/// a non-literal target still prompt.
+/// unasked, but an outside-workspace read, a deletion with a
+/// non-literal target, and an instruction-file write still
+/// prompt.
 /// Without a human to delegate to, the front end uses plain
 /// [`AllowGate`] and such reads are denied.
 pub struct StandingGate {
@@ -1655,6 +1668,547 @@ fn nonliteral_deletion_reason(name: &str, input: &Value) -> Option<&'static str>
     analyze_shell(command, false, 0)
 }
 
+// ---------------- agent instruction file boundary ----------------
+//
+// An instruction file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
+// `.cursorrules` — the names `discover.rs` loads and
+// `agentfiles.rs` audits) is not ordinary project content: it
+// is loaded into every future agent run in that tree, so
+// writing or editing one changes the rules future agents work
+// under, including agents that never saw this run. That is a
+// rule change, not a file change, and standing approval given
+// earlier for the human-only list cannot cover it: the human
+// who opted into `--approve-all` never saw these new rules.
+// So a `write`/`edit` whose target is an instruction file —
+// at any depth, so `pkg/CLAUDE.md` and `.claude/CLAUDE.md`
+// count, and through a symlink that resolves to one — needs a
+// fresh one-attempt approval, exactly like an
+// outside-workspace read: asked interactively, denied when
+// nobody can be asked, never covered by standing approval.
+// Shell commands that clearly write to such a file are the
+// same boundary: an output redirection onto it, `tee` naming
+// it, `sed -i` editing it, or `cp`/`mv` landing on it (as the
+// destination, or into a destination directory under its
+// instruction name). Reading one is unchanged — `cat`/`grep`/
+// `head` of `CLAUDE.md`, a redirection that merely reads it,
+// `cp` away from it, and mentioning its name in a quoted
+// string never reach the gate. This is a text analysis of the
+// command, not a shell: a write hidden inside another
+// language's code, behind a variable target, an alias, or a
+// script file is not seen here; the human-only list remains
+// the bound for those.
+
+/// Is `name` (a bare file name, no directories) an agent
+/// instruction file? The loaded names from `discover.rs`, plus
+/// `.cursorrules` from the `agentfiles.rs` audit list.
+fn is_instruction_file_name(name: &str) -> bool {
+    crate::discover::INSTRUCTION_FILES.contains(&name) || name == ".cursorrules"
+}
+
+/// The final component of a shell-spelled path.
+fn shell_path_basename(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+}
+
+/// Does this shell word literally name an instruction file as
+/// its final component? An expansion or glob in the directory
+/// part (`$HOME/CLAUDE.md`, `*/AGENTS.md`) still lands on that
+/// exact name, so it counts; an expansion or glob in the name
+/// itself (`CLAUDE.md$SUFFIX`, `CLAUDE.*`) does not clearly
+/// name one, so it does not.
+fn word_names_instruction_file(tok: &ShellTok) -> bool {
+    is_instruction_file_name(shell_path_basename(&tok.text))
+}
+
+/// The instruction file an output redirection in this simple
+/// command writes to, if any. Input redirections (`<`, `<<`,
+/// `<<<`) only read and never count, and neither does a
+/// descriptor duplication (`>&2`, which the tokenizer marks as
+/// consuming no following word).
+fn redirect_instruction_target(words_in: &[ShellTok]) -> Option<String> {
+    for (i, tok) in words_in.iter().enumerate() {
+        if tok.kind != ShellTokKind::Redirect || !tok.consumes_next {
+            continue;
+        }
+        if !matches!(
+            tok.text.as_str(),
+            ">" | ">>" | ">|" | ">&" | ">>&" | "&>" | "&>>"
+        ) {
+            continue;
+        }
+        if let Some(target) = words_in.get(i + 1) {
+            if target.kind == ShellTokKind::Word && word_names_instruction_file(target) {
+                return Some(target.text.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Analyze one simple command for a clear write to an agent
+/// instruction file, returning the target as spelled. Wrapper
+/// stripping mirrors the deletion analysis: keywords,
+/// assignments, `sudo`/`env`/`timeout`-style prefixes do not
+/// hide the command word.
+fn simple_command_instruction_target(
+    words_in: &[ShellTok],
+    cwd: &Path,
+    depth: usize,
+) -> Option<String> {
+    if let Some(target) = redirect_instruction_target(words_in) {
+        return Some(target);
+    }
+    // Redirections and their targets are not arguments.
+    let mut words: Vec<&ShellTok> = Vec::new();
+    let mut skip_next = false;
+    for tok in words_in {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if tok.kind == ShellTokKind::Redirect {
+            skip_next = tok.consumes_next;
+            continue;
+        }
+        words.push(tok);
+    }
+
+    let mut idx = 0usize;
+    loop {
+        if idx >= words.len() {
+            return None;
+        }
+        let word = words[idx];
+        let base = shell_basename(&word.text);
+        if matches!(
+            base,
+            "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "time"
+        ) {
+            idx += 1;
+            continue;
+        }
+        if matches!(base, "for" | "case" | "select") {
+            // Loop/case header: the body is a later simple
+            // command and is judged there.
+            return None;
+        }
+        if is_env_assignment(&word.text) {
+            idx += 1;
+            continue;
+        }
+        match base {
+            "sudo" => {
+                idx += 1;
+                skip_shell_flags(
+                    &words,
+                    &mut idx,
+                    &["-u", "-g", "-h", "-p", "-C", "-T", "-t", "--user", "--group"],
+                );
+            }
+            "env" => {
+                idx += 1;
+                loop {
+                    if idx >= words.len() {
+                        return None;
+                    }
+                    let text = words[idx].text.as_str();
+                    if text == "-S" || text == "--split-string" {
+                        return words.get(idx + 1).and_then(|script| {
+                            analyze_shell_instruction_target(&script.text, cwd, depth + 1)
+                        });
+                    }
+                    if let Some(script) = text.strip_prefix("--split-string=") {
+                        return analyze_shell_instruction_target(script, cwd, depth + 1);
+                    }
+                    if is_env_assignment(text) {
+                        idx += 1;
+                    } else if text == "-u" || text == "--unset" {
+                        idx += 2;
+                    } else if text.starts_with('-') && text.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" | "builtin" => {
+                // `command -v tee` prints a path; it runs
+                // nothing.
+                let mut j = idx + 1;
+                while j < words.len() && words[j].text.starts_with('-') {
+                    if words[j].text.contains('v') || words[j].text.contains('V') {
+                        return None;
+                    }
+                    j += 1;
+                }
+                idx += 1;
+                skip_shell_flags(&words, &mut idx, &[]);
+            }
+            "exec" => {
+                idx += 1;
+                skip_shell_flags(&words, &mut idx, &["-a"]);
+            }
+            "nohup" | "setsid" | "busybox" => {
+                idx += 1;
+                if base != "busybox" {
+                    skip_shell_flags(&words, &mut idx, &[]);
+                }
+            }
+            "nice" => {
+                idx += 1;
+                skip_shell_flags(&words, &mut idx, &["-n", "--adjustment"]);
+            }
+            "timeout" => {
+                idx += 1;
+                skip_shell_flags(
+                    &words,
+                    &mut idx,
+                    &["-k", "-s", "--kill-after", "--signal"],
+                );
+                if idx < words.len()
+                    && (words[idx].text == "inf"
+                        || words[idx]
+                            .text
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit()))
+                {
+                    idx += 1;
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                skip_shell_flags(
+                    &words,
+                    &mut idx,
+                    &["-i", "-o", "-e", "--input", "--output", "--error"],
+                );
+            }
+            _ => break,
+        }
+    }
+    if idx >= words.len() {
+        return None;
+    }
+    let base = shell_basename(&words[idx].text);
+    let rest = &words[idx + 1..];
+
+    match base {
+        // Every `tee` operand is a file it writes.
+        "tee" => {
+            let mut seen_dashdash = false;
+            for word in rest {
+                if !seen_dashdash && word.text == "--" {
+                    seen_dashdash = true;
+                    continue;
+                }
+                if !seen_dashdash && word.text.starts_with('-') && word.text.len() > 1 {
+                    continue;
+                }
+                if word_names_instruction_file(word) {
+                    return Some(word.text.clone());
+                }
+            }
+            None
+        }
+        // `sed` writes only in place (`-i`/`--in-place`); the
+        // first operand is the script unless `-e`/`-f` supplied
+        // it, and the remaining operands are the files edited.
+        // A plain `sed 's/a/b/' CLAUDE.md` only reads.
+        "sed" => {
+            let mut in_place = false;
+            let mut script_from_flag = false;
+            let mut operands: Vec<&ShellTok> = Vec::new();
+            let mut seen_dashdash = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let word = rest[i];
+                i += 1;
+                if !seen_dashdash && word.text == "--" {
+                    seen_dashdash = true;
+                    continue;
+                }
+                if !seen_dashdash && word.text.starts_with("--") {
+                    if word.text == "--in-place" || word.text.starts_with("--in-place=") {
+                        in_place = true;
+                    } else if word.text == "--expression" || word.text == "--file" {
+                        script_from_flag = true;
+                        i += 1; // its value is not a file operand
+                    } else if word.text.starts_with("--expression=")
+                        || word.text.starts_with("--file=")
+                    {
+                        script_from_flag = true;
+                    }
+                    continue;
+                }
+                if !seen_dashdash && word.text.starts_with('-') && word.text.len() > 1 {
+                    let cluster = &word.text[1..];
+                    let mut consumed_next = false;
+                    for (k, ch) in cluster.char_indices() {
+                        match ch {
+                            // The rest of the cluster is the
+                            // optional backup suffix (`-i.bak`).
+                            'i' => {
+                                in_place = true;
+                                break;
+                            }
+                            'e' | 'f' => {
+                                script_from_flag = true;
+                                if k + ch.len_utf8() == cluster.len() {
+                                    consumed_next = true;
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if consumed_next {
+                        i += 1;
+                    }
+                    continue;
+                }
+                operands.push(word);
+            }
+            if !in_place {
+                return None;
+            }
+            let files: &[&ShellTok] = if script_from_flag {
+                &operands
+            } else if operands.is_empty() {
+                &[]
+            } else {
+                &operands[1..]
+            };
+            files
+                .iter()
+                .find(|w| word_names_instruction_file(w))
+                .map(|w| w.text.clone())
+        }
+        // `cp`/`mv` write their destination: the last operand,
+        // a `-t` target directory, or a destination directory
+        // (spelled with a trailing slash, or an existing
+        // directory) joined with each source's name. Copying
+        // *away* from an instruction file only reads it.
+        "cp" | "mv" => {
+            let mut operands: Vec<&ShellTok> = Vec::new();
+            let mut target_dir: Option<String> = None;
+            let mut seen_dashdash = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let word = rest[i];
+                i += 1;
+                if !seen_dashdash && word.text == "--" {
+                    seen_dashdash = true;
+                    continue;
+                }
+                if !seen_dashdash && word.text.starts_with("--") {
+                    if let Some(value) = word.text.strip_prefix("--target-directory=") {
+                        target_dir = Some(value.to_string());
+                    } else if word.text == "--target-directory" {
+                        target_dir = rest.get(i).map(|w| w.text.clone());
+                        i += 1;
+                    } else if word.text == "--suffix" {
+                        i += 1; // its value is not an operand
+                    }
+                    continue;
+                }
+                if !seen_dashdash && word.text.starts_with('-') && word.text.len() > 1 {
+                    let cluster = &word.text[1..];
+                    let mut consumed_next = false;
+                    for (k, ch) in cluster.char_indices() {
+                        if ch == 't' || ch == 'S' {
+                            let after = &cluster[k + ch.len_utf8()..];
+                            if after.is_empty() {
+                                if ch == 't' {
+                                    target_dir = rest.get(i).map(|w| w.text.clone());
+                                }
+                                consumed_next = true;
+                            } else if ch == 't' {
+                                target_dir = Some(after.to_string());
+                            }
+                            break;
+                        }
+                    }
+                    if consumed_next {
+                        i += 1;
+                    }
+                    continue;
+                }
+                operands.push(word);
+            }
+            if let Some(dir) = target_dir {
+                return operands
+                    .iter()
+                    .find(|src| word_names_instruction_file(src))
+                    .map(|src| {
+                        format!(
+                            "{}/{}",
+                            dir.trim_end_matches('/'),
+                            shell_path_basename(&src.text)
+                        )
+                    });
+            }
+            if operands.len() < 2 {
+                return None;
+            }
+            let dest = operands[operands.len() - 1];
+            if word_names_instruction_file(dest) {
+                return Some(dest.text.clone());
+            }
+            let dest_path = Path::new(&dest.text);
+            let dest_abs = if dest_path.is_absolute() {
+                dest_path.to_path_buf()
+            } else {
+                cwd.join(dest_path)
+            };
+            if dest.text.ends_with('/') || dest_abs.is_dir() {
+                return operands[..operands.len() - 1]
+                    .iter()
+                    .find(|src| word_names_instruction_file(src))
+                    .map(|src| {
+                        format!(
+                            "{}/{}",
+                            dest.text.trim_end_matches('/'),
+                            shell_path_basename(&src.text)
+                        )
+                    });
+            }
+            None
+        }
+        _ if SHELL_COMMANDS.contains(&base) => shell_c_script(&words[idx..])
+            .and_then(|script| analyze_shell_instruction_target(script, cwd, depth + 1)),
+        "eval" => {
+            let joined = rest
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            analyze_shell_instruction_target(&joined, cwd, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+/// Analyze a whole shell command line for a clear write to an
+/// agent instruction file. Substitution bodies execute whatever
+/// the outer command is, so they are judged too.
+fn analyze_shell_instruction_target(
+    command: &str,
+    cwd: &Path,
+    depth: usize,
+) -> Option<String> {
+    if depth > 4 {
+        // Too deep to inspect: fail safe only when an
+        // instruction file is literally named in the text.
+        for name in crate::discover::INSTRUCTION_FILES {
+            if command.contains(name) {
+                return Some(name.to_string());
+            }
+        }
+        if command.contains(".cursorrules") {
+            return Some(".cursorrules".to_string());
+        }
+        return None;
+    }
+    let toks = tokenize_shell(command);
+    let mut current: Vec<ShellTok> = Vec::new();
+    macro_rules! judge {
+        () => {
+            if !current.is_empty() {
+                for tok in &current {
+                    for inner in &tok.inner {
+                        if let Some(target) =
+                            analyze_shell_instruction_target(inner, cwd, depth + 1)
+                        {
+                            return Some(target);
+                        }
+                    }
+                }
+                if let Some(target) =
+                    simple_command_instruction_target(&current, cwd, depth)
+                {
+                    return Some(target);
+                }
+                current.clear();
+            }
+        };
+    }
+    for tok in toks {
+        if tok.kind == ShellTokKind::Sep {
+            judge!();
+        } else {
+            current.push(tok);
+        }
+    }
+    judge!();
+    None
+}
+
+/// The agent instruction file this call would write, if it
+/// clearly writes one: a `write`/`edit` target (at any depth,
+/// or a symlink resolving to one), or a `bash` command that
+/// clearly writes to one (redirection, `tee`, `sed -i`,
+/// `cp`/`mv` destination). Reads and ordinary file writes
+/// return `None` and keep their existing behaviour. `argv`
+/// runs without a shell, so its words are judged as one simple
+/// command with no redirections.
+fn instruction_file_write_target(
+    ctx: &ToolContext,
+    name: &str,
+    input: &Value,
+) -> Option<String> {
+    match name {
+        "write" | "edit" => {
+            let path_str = get_str(input, "path")?;
+            if path_str.trim().is_empty() {
+                return None;
+            }
+            let abs = resolve(ctx, path_str);
+            if abs
+                .file_name()
+                .is_some_and(|n| is_instruction_file_name(&n.to_string_lossy()))
+            {
+                return Some(abs.display().to_string());
+            }
+            // A symlink whose target is an instruction file:
+            // the write lands on the rules, whatever the link
+            // is called.
+            if let Ok(canon) = std::fs::canonicalize(&abs) {
+                if canon
+                    .file_name()
+                    .is_some_and(|n| is_instruction_file_name(&n.to_string_lossy()))
+                {
+                    return Some(format!(
+                        "{} (resolves to {})",
+                        abs.display(),
+                        canon.display()
+                    ));
+                }
+            }
+            None
+        }
+        "bash" => {
+            if let Some(argv) = input.get("argv").and_then(|a| a.as_array()) {
+                let words: Vec<ShellTok> = argv
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(ShellTok::literal)
+                    .collect();
+                if words.is_empty() {
+                    return None;
+                }
+                return simple_command_instruction_target(&words, &ctx.cwd, 0);
+            }
+            let command = get_str(input, "command")?;
+            analyze_shell_instruction_target(command, &ctx.cwd, 0)
+        }
+        _ => None,
+    }
+}
+
 // ---------------- bash ----------------
 
 /// Environment defaults for pipe-backed shell commands (the `bash`
@@ -1732,7 +2286,7 @@ impl Tool for BashTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "bash".to_string(),
-            description: "Run a shell command in the working directory; return combined stdout+stderr and exit code. Prefer argv (no shell); command runs under `bash -c`. Timeout default 120s. Non-interactive: stdin closed, TERM=dumb, NO_COLOR=1, no prompts/editors/pagers; `env` overrides per call. Long output is truncated from the middle. A deletion whose target is not literally visible (glob, variable, substitution, search/stdin-selected, relative after cd) needs fresh human approval for that attempt; --approve-all does not cover it — name exact literal targets to keep existing behaviour.".to_string(),
+            description: "Run a shell command in the working directory; return combined stdout+stderr and exit code. Prefer argv (no shell); command runs under `bash -c`. Timeout default 120s. Non-interactive: stdin closed, TERM=dumb, NO_COLOR=1, no prompts/editors/pagers; `env` overrides per call. Long output is truncated from the middle. A deletion whose target is not literally visible (glob, variable, substitution, search/stdin-selected, relative after cd) needs fresh human approval for that attempt; --approve-all does not cover it — name exact literal targets to keep existing behaviour. Writing an agent instruction file (CLAUDE.md, AGENTS.md, GEMINI.md, .cursorrules at any depth) by redirection, tee, sed -i, or a cp/mv destination needs fresh human approval for that attempt; --approve-all does not cover it. Reading one is unchanged.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2113,7 +2667,7 @@ impl Tool for WriteTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "write".to_string(),
-            description: "Write a text file, creating parent directories. Overwrites existing content.".to_string(),
+            description: "Write a text file, creating parent directories. Overwrites existing content. Writing an agent instruction file (CLAUDE.md, AGENTS.md, GEMINI.md, .cursorrules at any depth) changes the rules future agents work under and needs fresh human approval for that attempt; --approve-all does not cover it.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2163,7 +2717,7 @@ impl Tool for EditTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "edit".to_string(),
-            description: "Replace an exact text match in a file. The match must be unique unless replace_all is true.".to_string(),
+            description: "Replace an exact text match in a file. The match must be unique unless replace_all is true. Editing an agent instruction file (CLAUDE.md, AGENTS.md, GEMINI.md, .cursorrules at any depth) changes the rules future agents work under and needs fresh human approval for that attempt; --approve-all does not cover it.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2825,6 +3379,39 @@ impl ToolRegistry {
             if let Approval::Deny(denial) = self.gate.approve(&request) {
                 return ToolOutput::err(format!(
                     "non-literal deletion blocked: '{subject}' deletes a target that is not literally visible ({reason}). This needs a fresh human approval for this one attempt — standing approval (--approve-all) does not cover it, and non-interactive runs deny by default. Approval denied: {}. It was not executed; name the exact target(s) literally, or have the human approve this exact command.",
+                    denial.describe()
+                ));
+            }
+        } else if let Some(target) = instruction_file_write_target(ctx, name, input) {
+            // Writing an agent instruction file is a rule
+            // change, stricter than the human-only list:
+            // standing approval was given without seeing the
+            // new rules future agents would work under, so it
+            // cannot cover this. One fresh decision covers the
+            // call — an instruction-file write that also
+            // matches a human-only pattern is not asked about
+            // twice. Reads and ordinary writes never reach
+            // here and keep their existing behaviour.
+            let subject = tool.gate_subject(input);
+            let request = self.approval_request(
+                ctx,
+                name,
+                subject,
+                format!(
+                    "agent instruction file write: {target} (boundary rule, not the human-only list)"
+                ),
+                false,
+            );
+            if let Some(unestablished) = request.unestablished_reason() {
+                return ToolOutput::err(format!(
+                    "instruction file write blocked: the approval scope cannot be established ({unestablished}), so there is nothing exact for a human to approve. It was not executed."
+                ));
+            }
+            // Consulted fresh for this attempt; no approval is
+            // cached, so an identical retry asks again.
+            if let Approval::Deny(denial) = self.gate.approve(&request) {
+                return ToolOutput::err(format!(
+                    "instruction file write blocked: '{target}' is an agent instruction file — writing it changes the rules future agents in this tree work under, so it is a rule change, not an ordinary file change. This needs a fresh human approval for this one attempt — standing approval (--approve-all) does not cover it, and non-interactive runs deny by default. Approval denied: {}. It was not executed; have the human approve this exact change, or make the rule change themselves.",
                     denial.describe()
                 ));
             }
@@ -3865,6 +4452,335 @@ mod tests {
             assert!(shown.contains("this one attempt only"), "{shown}");
         }
         drop(requests);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn instruction_file_shell_writes_are_detected_reads_are_not() {
+        let ctx = ToolContext::default();
+        // Commands that clearly write to an instruction file,
+        // however the write is spelled.
+        let flagged = [
+            "echo rule > CLAUDE.md",
+            "echo rule >> pkg/AGENTS.md",
+            "echo rule > .claude/CLAUDE.md",
+            "cat notes.txt > GEMINI.md",
+            "echo rule > .cursorrules",
+            "echo rule 2> CLAUDE.md",
+            "echo rule > $HOME/CLAUDE.md",
+            "echo x | tee CLAUDE.md",
+            "echo x | tee -a docs/AGENTS.md notes.txt",
+            "sed -i 's/old/new/' CLAUDE.md",
+            "sed -i.bak -e 's/old/new/' AGENTS.md",
+            "sed --in-place 's/old/new/' GEMINI.md",
+            "sed -ni 's/old/new/p' CLAUDE.md",
+            "cp notes.txt CLAUDE.md",
+            "mv draft.md sub/AGENTS.md",
+            "cp CLAUDE.md pkg/",
+            "cp notes.txt AGENTS.md -t pkg",
+            "sudo cp notes.txt CLAUDE.md",
+            "bash -c 'echo rule > CLAUDE.md'",
+            "echo $(tee CLAUDE.md)",
+            "eval 'echo rule > CLAUDE.md'",
+            "cat > CLAUDE.md <<EOF\nrule\nEOF",
+        ];
+        for command in flagged {
+            assert!(
+                instruction_file_write_target(&ctx, "bash", &json!({"command": command}))
+                    .is_some(),
+                "should ask fresh: {command}"
+            );
+        }
+
+        // Reading an instruction file, copying away from it, or
+        // merely mentioning its name is not a rule change.
+        let clean = [
+            "cat CLAUDE.md",
+            "grep -n rule CLAUDE.md AGENTS.md",
+            "head -20 CLAUDE.md > notes.txt",
+            "echo \"rule > CLAUDE.md\"",
+            "echo 'tee CLAUDE.md'",
+            "sed 's/old/new/' CLAUDE.md",
+            "sed -n p CLAUDE.md > out.txt",
+            "cp CLAUDE.md backup.md",
+            "diff CLAUDE.md AGENTS.md",
+            "echo x | tee notes.txt",
+            "cp notes.txt other.md",
+            "ls CLAUDE.md",
+            "grep CLAUDE.md notes.txt",
+            "echo CLAUDE.md > notes.txt",
+            "cat <<EOF\n> CLAUDE.md\nEOF",
+            "# echo rule > CLAUDE.md\nls",
+        ];
+        for command in clean {
+            assert_eq!(
+                instruction_file_write_target(&ctx, "bash", &json!({"command": command})),
+                None,
+                "should keep existing behaviour: {command}"
+            );
+        }
+
+        // argv runs without a shell; its words are one simple
+        // command, so a `cp`/`tee` destination still counts
+        // and a `cat` still only reads.
+        assert!(instruction_file_write_target(
+            &ctx,
+            "bash",
+            &json!({"argv": ["cp", "notes.txt", "CLAUDE.md"]})
+        )
+        .is_some());
+        assert!(instruction_file_write_target(
+            &ctx,
+            "bash",
+            &json!({"argv": ["tee", "AGENTS.md"]})
+        )
+        .is_some());
+        assert_eq!(
+            instruction_file_write_target(&ctx, "bash", &json!({"argv": ["cat", "CLAUDE.md"]})),
+            None
+        );
+        // The read/grep tools never write, whatever they name.
+        assert_eq!(
+            instruction_file_write_target(&ctx, "read", &json!({"path": "CLAUDE.md"})),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn instruction_file_write_asks_fresh_and_approve_all_does_not_cover() {
+        let root = std::env::temp_dir()
+            .join(format!("oah-instruction-boundary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "# Rules\n\n- Be careful.\n").unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# Agents\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "notes\n").unwrap();
+        let ctx = ToolContext {
+            cwd: root.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+
+        // Standing approval (--approve-all) does not silently
+        // cover a write, an edit, a nested instruction file,
+        // or a shell redirection onto one — and nothing
+        // changes on disk.
+        let allow = ToolRegistry::new(Arc::new(AllowGate));
+        for (tool, input) in [
+            (
+                "write",
+                json!({"path": "CLAUDE.md", "content": "# New rules\n"}),
+            ),
+            (
+                "edit",
+                json!({"path": "AGENTS.md", "old_text": "# Agents", "new_text": "# Changed"}),
+            ),
+            (
+                "write",
+                json!({"path": "pkg/GEMINI.md", "content": "# Nested\n"}),
+            ),
+            (
+                "write",
+                json!({"path": ".claude/CLAUDE.md", "content": "# Nested\n"}),
+            ),
+            (
+                "bash",
+                json!({"command": "echo '- new rule' >> CLAUDE.md"}),
+            ),
+        ] {
+            let out = allow.execute(&ctx, tool, &input).await;
+            assert!(out.is_error, "{tool} {input}: {}", out.content);
+            assert!(
+                out.content.contains("instruction file write blocked"),
+                "{tool} {input}: {}",
+                out.content
+            );
+            assert!(
+                out.content
+                    .contains("changes the rules future agents in this tree work under"),
+                "{tool} {input}: {}",
+                out.content
+            );
+            assert!(
+                out.content.contains("--approve-all) does not cover it"),
+                "{tool} {input}: {}",
+                out.content
+            );
+            assert!(
+                out.content.contains(
+                    "Approval denied: standing approval (--approve-all) does not cover this request"
+                ),
+                "{tool} {input}: {}",
+                out.content
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
+            "# Rules\n\n- Be careful.\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+            "# Agents\n"
+        );
+        assert!(!root.join("pkg/GEMINI.md").exists());
+        assert!(!root.join(".claude/CLAUDE.md").exists());
+
+        // Non-interactive default: denied, reason recorded,
+        // file untouched.
+        let deny = ToolRegistry::new(Arc::new(DenyGate));
+        let out = deny
+            .execute(
+                &ctx,
+                "write",
+                &json!({"path": "CLAUDE.md", "content": "# New rules\n"}),
+            )
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("non-interactive runs deny by default"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains(
+                "Approval denied: no approval channel is available in this run (non-interactive)"
+            ),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
+            "# Rules\n\n- Be careful.\n"
+        );
+
+        // Ordinary writes and reads of the instruction file
+        // itself are unchanged: a normal file writes under
+        // standing approval, and reading CLAUDE.md never
+        // reaches the gate at all.
+        let out = allow
+            .execute(
+                &ctx,
+                "write",
+                &json!({"path": "notes.txt", "content": "updated\n"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "updated\n"
+        );
+        let out = deny
+            .execute(&ctx, "read", &json!({"path": "CLAUDE.md"}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("Be careful."), "{}", out.content);
+        let out = deny
+            .execute(&ctx, "bash", &json!({"command": "cat CLAUDE.md"}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("Be careful."), "{}", out.content);
+        let out = deny
+            .execute(
+                &ctx,
+                "grep",
+                &json!({"pattern": "careful", "path": "CLAUDE.md"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("careful"), "{}", out.content);
+
+        // --approve-all with a human present: the ordinary
+        // write runs unasked, the instruction-file write asks
+        // the fresh gate — once per attempt, never cached —
+        // and an explicit fresh approval lets it through.
+        let fresh = Arc::new(CountingGate {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let reg = ToolRegistry::new(Arc::new(StandingGate::new(fresh.clone())));
+        let out = reg
+            .execute(
+                &ctx,
+                "write",
+                &json!({"path": "notes.txt", "content": "again\n"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            fresh.requests.lock().unwrap().len(),
+            0,
+            "standing approval must not ask about ordinary writes"
+        );
+        for content in ["# Rules v2\n", "# Rules v3\n"] {
+            let out = reg
+                .execute(
+                    &ctx,
+                    "write",
+                    &json!({"path": "CLAUDE.md", "content": content}),
+                )
+                .await;
+            assert!(!out.is_error, "{}", out.content);
+            assert_eq!(
+                std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
+                content
+            );
+        }
+        let requests = fresh.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "a retry must ask again");
+        for request in requests.iter() {
+            assert_eq!(request.tool, "write");
+            assert!(
+                request.pattern.contains("agent instruction file write"),
+                "{}",
+                request.pattern
+            );
+            assert!(request.pattern.contains("CLAUDE.md"), "{}", request.pattern);
+            assert!(!request.standing_approval_allowed, "{request:?}");
+            let shown = request.describe_scope();
+            assert!(
+                shown.contains("standing approval (--approve-all) does not cover this"),
+                "{shown}"
+            );
+            assert!(shown.contains("this one attempt only"), "{shown}");
+        }
+        drop(requests);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_write_to_an_instruction_file_asks_fresh() {
+        // A symlink with an ordinary name pointing at an
+        // instruction file: the write lands on the rules, so
+        // standing approval does not cover it.
+        let root = std::env::temp_dir()
+            .join(format!("oah-instruction-symlink-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "# Rules\n").unwrap();
+        std::os::unix::fs::symlink(root.join("CLAUDE.md"), root.join("link.md")).unwrap();
+        let ctx = ToolContext {
+            cwd: root.clone(),
+            bash_timeout_secs: 10,
+            checkpoints: None,
+            sandbox: crate::sandbox::SandboxPolicy::off(),
+        };
+        let allow = ToolRegistry::new(Arc::new(AllowGate));
+        let out = allow
+            .execute(
+                &ctx,
+                "write",
+                &json!({"path": "link.md", "content": "# New rules\n"}),
+            )
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("instruction file write blocked"),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
+            "# Rules\n"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.7.37 — 2027-01-01
+
+An agent instruction file is not ordinary project content:
+it is loaded into every future run in that tree, so writing
+one changes the rules future agents work under — including
+agents that never saw this run. That rule change now needs a
+fresh human approval, and standing approval never covers it.
+
+- **Instruction-file writes ask fresh** (`src/tools.rs`): a
+  `write`/`edit` whose target is `CLAUDE.md`, `AGENTS.md`,
+  `GEMINI.md`, or `.cursorrules` — at any depth, so
+  `pkg/CLAUDE.md` and `.claude/CLAUDE.md` count, and through
+  a symlink that resolves to one — is a boundary rule like
+  the outside-workspace read and the non-literal deletion:
+  a fresh one-attempt approval request with
+  `standing_approval_allowed: false`, asked interactively,
+  denied when nobody can be asked, and the denial recorded
+  with its reason. The blocked result names the file and
+  says plainly that writing it changes the rules future
+  agents in the tree work under. `--approve-all` was given
+  for the human-only list, without seeing these new rules,
+  so it does not cover them.
+- **Clear shell writes are the same boundary**: an output
+  redirection onto an instruction file (`>`, `>>`, `&>`,
+  `2>`, …), `tee` naming it, `sed -i`/`--in-place` editing
+  it, or a `cp`/`mv` destination landing on it (the
+  destination itself, a `-t` target directory, or a
+  destination directory joined with the source's instruction
+  name) — including through `sudo`/`env`/`timeout` wrappers,
+  nested `sh -c`/`eval`, and command substitution, judged by
+  the same shell tokenizer as the deletion boundary. It is a
+  text analysis, not a shell: a write hidden in another
+  language's code, behind a variable target, an alias, or a
+  script file is not seen here.
+- **Unchanged**: reading an instruction file (`cat`/`grep`/
+  `head`, the `read`/`grep` tools, copying away from it,
+  mentioning its name in a quoted string) and ordinary file
+  writes never prompt and keep their existing behaviour, as
+  do the human-only list, write scope, checkpoints, and
+  every guardrail. The `bash`/`write`/`edit` tool
+  descriptions, README, and `docs/GUARDRAILS.md` state the
+  boundary where a reader looks for it.
+- 674 tests (1 ignored).
+
 ## 0.7.36 — 2026-12-31
 
 A broken hook fails the same way on every event, and the
